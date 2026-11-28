@@ -119,6 +119,32 @@ def test_watchdog_ladder_and_reset():
     assert dog.level == 0 and dog.check(20 * m) is None and dog.check(22 * m) == "refresh"
 
 
+def test_plan_starvation_pins_red_science_and_ages_real_frontier_work():
+    from brain.upkeep import next_goal
+
+    crew = _crew()
+    crew.plan_starved_since = 0
+    goals = [
+        {"do": "build", "module": "factory", "item": "automation-science-pack", "per_minute": 2.0},
+        {"do": "build", "module": "electric_mine", "resource": "iron-ore", "count": 2},
+    ]
+    crew.closeout_queue = [{"do": "feed", "item": "coal", "reflex": "close-out: tier"}]
+
+    goal, source, waited = next_goal(crew, goals, 8 * 3600)
+    assert source == "aged"
+    assert waited == 8.0
+    assert goal["item"] == "automation-science-pack"
+
+    crew.plan_starved_since = 10 * 3600
+    goals = [{"do": "build", "module": "electric_mine", "resource": "copper-ore", "count": 6}]
+    crew.urgent = [{"do": "build", "module": "steam_power", "engines": 2,
+                    "reflex": "assessor: power"}]
+    goal, source, waited = next_goal(crew, goals, 18 * 3600)
+    assert source == "aged"
+    assert waited == 8.0
+    assert goal["module"] == "electric_mine"
+
+
 def test_book_tries_smaller_then_drops_a_failing_step():
     import json as _j
     from brain.brain import ScriptedStrategist
