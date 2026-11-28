@@ -1,21 +1,20 @@
-"""Stream watchdog: every real hour Claude reviews the live run, and only bothers you when the bot is stuck for good.
+"""Stream watchdog: Copilot reviews the live run and the local monitor handles approvals.
 
     uv run python stream/watchdog.py              # keep running next to the stream
-    uv run python stream/watchdog.py --token      # print the phone app's access token (made on first run)
-    uv run python stream/watchdog.py --packet     # print what the next review would see, no Claude, no alert
+    uv run python stream/watchdog.py --token      # print the optional phone API token
+    uv run python stream/watchdog.py --packet     # print what the next review would see, no Copilot call
     uv run python stream/watchdog.py --check-now  # one review right now, print the verdict, no alert
 
 Loop
   1. Every --interval minutes (60) it builds a review packet from the playing run (runs/watch/reviews/).
-  2. `claude -p` reads it (read-only: it may grep the logs and the code) and answers ok / unsure / stuck.
+  2. Copilot reads it with read-only code tools and answers ok / unsure / problems / stuck.
      ok: nothing happens. unsure: it looks again after --unsure-interval minutes (20). stuck and certain: an alert
-     with a problem analysis goes to the phone app.
-  3. You answer in the app. "Let it run": the alert closes. "Fix it" (+ your text): the stream switches to the
-     Self-Upgrading screen, the run is saved and stopped, and `claude -p` fixes the code (short tests only). The
-     fix report comes back as a new alert: "Let it run" resumes from the save and returns the stream to Live,
-     "Fix it" starts another round with your new text.
+     with the problem analysis appears in the monitor's Upgrades tab.
+  3. "Let it run" closes the alert. "Fix it" (+ your text): the run is saved and stopped, then Copilot may edit only
+     bots/, tests/ and docs/ with scoped tools. It runs relevant tests and the watchdog commits on the current branch.
+     The report appears in the monitor; continue from the save or restart on a new map.
 
-Phone API (for the Android app; bearer token from secrets/phone_token), on 0.0.0.0:--port (8740):
+Optional phone API (enabled with --phone-api; bearer token from secrets/phone_token), on 0.0.0.0:--port (8740):
   GET /api/status · GET /api/alerts?status=open|all · GET /api/alerts/<id> · POST /api/alerts/<id>/reply
   {"decision": "fix"|"run", "text": "..."}
   GET /api/stream · POST /api/stream/start {"countdown_min": 2} · POST /api/stream/stop ·
@@ -41,7 +40,6 @@ import os
 import random
 import re
 import secrets as pysecrets
-import shutil
 import subprocess
 import sys
 import threading
@@ -66,16 +64,6 @@ LOCK = threading.Lock()
 
 SCENE_LIVE, SCENE_UPGRADE, SCENE_BETWEEN = "Live", "Self-Upgrading", "Between Runs"
 OVERLAY_SOURCE = "Factorio Overlay"   # the browser source with /overlay in the Live scene
-
-REVIEW_TOOLS = ["Read", "Grep", "Glob", "Bash(tail:*)", "Bash(wc:*)", "Bash(head:*)"]
-# the fix session changes the bot (and stream tooling), never the game's rules, and only what was approved: the
-# prompt makes it stop and ask (a new alert) for anything beyond that. Never a real game run.
-FIX_TOOLS = ["Read", "Edit", "Write", "Grep", "Glob", "Bash(tail:*)", "Bash(wc:*)",
-             "Bash(uv run python -m pytest:*)", "Bash(uv run --no-sync python -m pytest:*)", "Bash(uv run pytest:*)",
-             "Bash(uv run --no-sync --with obsws-python python stream/obs_setup.py:*)",
-             "Bash(git diff:*)", "Bash(git status:*)", "Bash(git log:*)", "Bash(git add:*)", "Bash(git commit:*)",
-             "Bash(docker ps:*)", "Bash(docker logs:*)"]
-
 
 def secrets_cfg() -> dict:
     """secrets/stream.json; "git_push": true makes an approved resume also push the fix commit."""
@@ -388,10 +376,11 @@ def save_alert(a: dict) -> dict:
     return a
 
 
-def new_alert(run_id: str, kind: str, title: str, summary: str, analysis: str) -> dict:
+def new_alert(run_id: str, kind: str, title: str, summary: str, analysis: str, **details) -> dict:
     aid = time.strftime("%Y%m%d-%H%M%S-") + pysecrets.token_hex(2)
     a = {"id": aid, "created": now_iso(), "run_id": run_id, "kind": kind, "title": title[:80],
          "summary": summary[:300], "analysis": analysis, "status": "open", "reply": None, "result": None}
+    a.update(details)
     with LOCK:
         save_alert(a)
     log(f"ALERT {aid} [{kind}] {title} -- {summary}")
@@ -646,56 +635,296 @@ def flags(p: dict) -> list[str]:
     return f
 
 
-# ------------------------------------------------------------------ Claude
+# ------------------------------------------------------------------ Copilot review and fix tools
 
-def run_claude(prompt: str, tools: list[str], model: str | None, timeout_s: int, edits: bool) -> dict:
-    exe = shutil.which("claude")
-    if not exe:
-        return {"error": "claude CLI not found on PATH"}
-    cmd = [exe, "-p", "--output-format", "json", "--no-session-persistence",
-           "--permission-mode", "acceptEdits" if edits else "default", "--allowedTools", *tools]
-    if not edits:
-        cmd += ["--disallowedTools", "Edit", "Write", "NotebookEdit"]
-    if model:
-        cmd += ["--model", model]
+AGENT_READ_ROOTS = {"bots", "tests", "docs"}
+AGENT_WRITE_ROOTS = {"bots", "tests", "docs"}
+
+
+def _agent_path(root: Path, raw: str, write: bool = False) -> Path:
+    root = root.resolve()
+    rel = Path(str(raw))
+    if rel.is_absolute() or not rel.parts or any(part in ("..", ".") for part in rel.parts):
+        raise ValueError("use a repository-relative path without dot segments")
+    target = (root / rel).resolve()
     try:
-        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8",
-                           cwd=str(ROOT), timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        return {"error": f"claude timed out after {timeout_s} s"}
-    try:
-        outer = json.loads(r.stdout)
-    except ValueError:
-        return {"error": f"claude exit {r.returncode}: {(r.stderr or r.stdout)[-400:]}"}
-    text = outer.get("result") or ""
-    for cand in (text, text[text.find("{"): text.rfind("}") + 1]):
+        relative = target.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("path must stay inside the repository") from exc
+    allowed = AGENT_WRITE_ROOTS if write else AGENT_READ_ROOTS
+    if relative.parts[0] not in allowed and not (not write and relative == Path("README.md")):
+        raise ValueError("Copilot may only access bots/, tests/, docs/ and the root README for reading")
+    if write and (relative.suffix not in (".py", ".md") or relative.parts[0] not in AGENT_WRITE_ROOTS):
+        raise ValueError("Copilot may only edit Python or Markdown files in bots/, tests/ or docs/")
+    return target
+
+
+def _copilot_tool_specs(edits: bool) -> list[dict]:
+    def spec(name, description, properties, required):
+        return {"type": "function", "function": {
+            "name": name, "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required,
+                           "additionalProperties": False},
+        }}
+
+    tools = [
+        spec("read_file", "Read a repository file in bots/, tests/, docs/ or README.md.",
+             {"path": {"type": "string"}}, ["path"]),
+        spec("search_code", "Search literal text in Python and Markdown files within bots/, tests/ or docs/.",
+             {"query": {"type": "string"}, "path": {"type": "string"}}, ["query"]),
+    ]
+    if edits:
+        tools.extend([
+            spec("replace_text", "Replace one exact text occurrence in an allowed bot, test or docs file.",
+                 {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}},
+                 ["path", "old_text", "new_text"]),
+            spec("create_test", "Create a new tests/test_*.py file.",
+                 {"path": {"type": "string"}, "content": {"type": "string"}}, ["path", "content"]),
+            spec("run_tests", "Run selected unit-test files under tests/ (never starts Factorio).",
+                 {"paths": {"type": "array", "items": {"type": "string"}}}, ["paths"]),
+        ])
+    return tools
+
+
+def _copilot_tool_handlers(root: Path, edits: bool, state: dict) -> dict:
+    root = root.resolve()
+
+    def read_file(args):
         try:
-            out = json.loads(cand)
-            out["_cost_usd"] = outer.get("total_cost_usd")
-            return out
-        except ValueError:
-            continue
-    return {"error": "reply was not JSON", "raw": text[-1500:]}
+            path = _agent_path(root, args.get("path", ""))
+            text = path.read_text(encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc)[:240]}
+        return {"path": path.relative_to(root).as_posix(), "content": text[:50000], "truncated": len(text) > 50000}
+
+    def search_code(args):
+        query = str(args.get("query") or "").strip()
+        if not query or len(query) > 200:
+            return {"error": "query must contain 1 to 200 characters"}
+        try:
+            base = _agent_path(root, args.get("path") or "bots")
+        except ValueError as exc:
+            return {"error": str(exc)}
+        if not base.is_dir():
+            return {"error": "search path must be a directory"}
+        found, total = [], 0
+        for path in base.rglob("*"):
+            if not path.is_file() or path.suffix not in (".py", ".md"):
+                continue
+            try:
+                relative = path.resolve().relative_to(root)
+                _agent_path(root, str(relative))
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeError, ValueError):
+                continue
+            for number, line in enumerate(lines, 1):
+                if query.casefold() in line.casefold():
+                    total += 1
+                    if len(found) < 80:
+                        found.append(f"{relative.as_posix()}:{number}: {line[:300]}")
+        return {"matches": found, "total_matches": total, "truncated": total > len(found)}
+
+    handlers = {"read_file": read_file, "search_code": search_code}
+    if not edits:
+        return handlers
+
+    def remember(path):
+        key = path.relative_to(root).as_posix()
+        if key not in state["originals"]:
+            state["originals"][key] = path.read_text(encoding="utf-8") if path.exists() else None
+        state["changed"].add(key)
+
+    def replace_text(args):
+        try:
+            path = _agent_path(root, args.get("path", ""), write=True)
+            old, new = args.get("old_text", ""), args.get("new_text", "")
+            if not old:
+                return {"error": "old_text cannot be empty"}
+            content = path.read_text(encoding="utf-8")
+            count = content.count(old)
+            if count != 1:
+                return {"error": f"expected one exact match, found {count}; reread and narrow the edit"}
+            remember(path)
+            path.write_text(content.replace(old, new, 1), encoding="utf-8")
+            return {"ok": True, "path": path.relative_to(root).as_posix()}
+        except (OSError, UnicodeError, ValueError) as exc:
+            return {"error": str(exc)[:240]}
+
+    def create_test(args):
+        try:
+            path = _agent_path(root, args.get("path", ""), write=True)
+            relative = path.relative_to(root)
+            if relative.parts[0] != "tests" or not path.name.startswith("test_") or path.suffix != ".py":
+                return {"error": "new files are limited to tests/test_*.py"}
+            if path.exists():
+                return {"error": "file already exists; use replace_text to edit it"}
+            path.parent.mkdir(parents=True, exist_ok=True)
+            remember(path)
+            path.write_text(str(args.get("content") or ""), encoding="utf-8")
+            return {"ok": True, "path": relative.as_posix()}
+        except (OSError, UnicodeError, ValueError) as exc:
+            return {"error": str(exc)[:240]}
+
+    def run_tests(args):
+        paths = args.get("paths")
+        if not isinstance(paths, list) or not paths:
+            return {"error": "provide one or more tests/test_*.py paths"}
+        checked = []
+        try:
+            for raw in paths:
+                path = _agent_path(root, raw)
+                relative = path.relative_to(root)
+                if relative.parts[0] != "tests" or not path.name.startswith("test_") or path.suffix != ".py":
+                    raise ValueError("tests may only run from tests/test_*.py")
+                if not path.is_file():
+                    raise ValueError(f"test file does not exist: {relative}")
+                checked.append(str(relative))
+            result = subprocess.run(["uv", "run", "--no-sync", "python", "-m", "pytest", "-q", "-x", *checked],
+                                    cwd=str(root), capture_output=True, text=True, encoding="utf-8", timeout=300)
+        except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+            state["tests_run"], state["tests_passed"] = True, False
+            return {"ok": False, "error": str(exc)[:500]}
+        state["tests_run"], state["tests_passed"] = True, result.returncode == 0
+        return {"ok": result.returncode == 0, "exit_code": result.returncode,
+                "output": ((result.stdout or "") + (result.stderr or ""))[-10000:]}
+
+    handlers.update({"replace_text": replace_text, "create_test": create_test, "run_tests": run_tests})
+    return handlers
 
 
-REVIEW_PROMPT = """You are the hourly reviewer for a live stream where an AI bot plays stock Factorio entirely on its \
+def _restore_copilot_changes(root: Path, state: dict) -> None:
+    for relative, original in state["originals"].items():
+        path = _agent_path(root, relative, write=True)
+        if original is None:
+            if path.exists():
+                path.unlink()
+        else:
+            path.write_text(original, encoding="utf-8")
+
+
+def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
+                state: dict | None = None) -> dict:
+    """Run Copilot through the project's authenticated adapter and narrowly scoped custom tools."""
+    from bots.openai_bot import make_client, parse_args
+
+    state = state if state is not None else {"originals": {}, "changed": set(),
+                                             "tests_run": False, "tests_passed": False}
+    client = None
+    try:
+        client = make_client("copilot", None, None)
+        tools = _copilot_tool_specs(edits)
+        handlers = _copilot_tool_handlers(root, edits, state)
+        messages = [
+            {"role": "system", "content": (
+                "You are the FactorioAI code reviewer/fixer running through the Copilot SDK. "
+                "Use only the supplied tools. You cannot invoke shell commands or access paths outside their limits. "
+                "Return the exact JSON object requested by the user prompt when finished."
+            )},
+            {"role": "user", "content": prompt},
+        ]
+        for _ in range(24):
+            response = client.chat.completions.create(model=model or "auto", messages=messages, tools=tools,
+                                                      tool_choice="auto", parallel_tool_calls=False)
+            message = response.choices[0].message
+            calls = list(message.tool_calls or [])
+            content = message.content or ""
+            if not calls:
+                for candidate in (content, content[content.find("{"):content.rfind("}") + 1]):
+                    try:
+                        result = json.loads(candidate)
+                    except (ValueError, TypeError):
+                        continue
+                    if isinstance(result, dict):
+                        return result
+                return {"error": "Copilot did not return a JSON object", "raw": content[-1500:]}
+            messages.append({"role": "assistant", "content": content, "tool_calls": [
+                {"id": call.id, "type": "function", "function": {
+                    "name": call.function.name,
+                    "arguments": call.function.arguments if isinstance(call.function.arguments, str)
+                    else json.dumps(call.function.arguments),
+                }} for call in calls
+            ]})
+            for call in calls:
+                name = call.function.name
+                try:
+                    args = parse_args(call.function.arguments)
+                    result = handlers[name](args) if name in handlers else {"error": f"unknown tool {name!r}"}
+                except (ValueError, TypeError) as exc:
+                    result = {"error": str(exc)[:300]}
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(result, default=str)})
+        return {"error": "Copilot exceeded the 24-turn tool limit"}
+    except Exception as exc:
+        return {"error": f"Copilot request failed: {str(exc)[:500]}"}
+    finally:
+        if client is not None:
+            client.close()
+
+
+def _upgrade_worktree_error(root: Path) -> str | None:
+    try:
+        result = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all", "--", "bots", "tests",
+                                "docs"], cwd=str(root), capture_output=True, text=True, encoding="utf-8", timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"Could not check the Git worktree: {exc}"
+    if result.returncode:
+        return f"Git status failed: {(result.stderr or result.stdout)[-300:]}"
+    if result.stdout.strip():
+        return "Bot, test, or docs files already have uncommitted changes. Commit or stash them before approving a self-upgrade."
+    return None
+
+
+def _commit_copilot_fix(root: Path, state: dict, number: int, summary: str, report: str) -> tuple[str | None, str | None]:
+    if not state.get("tests_run") or not state.get("tests_passed"):
+        return None, "Copilot did not finish a successful targeted test run; its edits were not committed."
+    paths = sorted(state.get("changed") or [])
+    if not paths:
+        return None, "Copilot reported a fix but made no file changes."
+    try:
+        status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all", "--", "bots", "tests",
+                                "docs"], cwd=str(root), capture_output=True, text=True, encoding="utf-8", timeout=15)
+        if status.returncode:
+            return None, f"Git status failed: {(status.stderr or status.stdout)[-300:]}"
+        dirty = {line[3:].strip().replace("\\", "/") for line in status.stdout.splitlines() if len(line) > 3}
+        if dirty != set(paths):
+            return None, "The changed-file list no longer matches Copilot's edits; no commit was made."
+        check = subprocess.run(["git", "diff", "--check", "--", *paths], cwd=str(root),
+                               capture_output=True, text=True, encoding="utf-8", timeout=15)
+        if check.returncode:
+            return None, f"Git whitespace check failed: {(check.stderr or check.stdout)[-500:]}"
+        subject_summary = re.sub(r"\s+", " ", summary).strip()[:100] or "approved bot fix"
+        subject = f"Self-upgrade #{number}: {subject_summary}"
+        body = re.sub(r"\s+", " ", report).strip()[:1000] or f"Organizer-approved fix for run {number}."
+        commit = subprocess.run(["git", "commit", "--only", "-m", subject, "-m", body,
+                                 "-m", "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>",
+                                 "--", *paths], cwd=str(root), capture_output=True, text=True, encoding="utf-8",
+                                timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"Git commit failed: {exc}"
+    if commit.returncode:
+        return None, f"Git commit failed: {(commit.stderr or commit.stdout)[-500:]}"
+    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(root), capture_output=True,
+                          text=True, encoding="utf-8", timeout=15)
+    return (head.stdout.strip() if head.returncode == 0 else "created"), None
+
+
+REVIEW_PROMPT = """You are the hourly Copilot reviewer for a live stream where an AI bot plays stock Factorio entirely on its \
 own (task freeplay: from nothing to launching a rocket). Review the run the way the organizer's engineer does when \
 asked "go through the run and find everything that went wrong, don't overlook anything": judge how the whole bot \
 performs, not whether it is moving at all.
 
-Read the review packet first: {packet}
+Review packet (all evidence is included here): {packet}
 Its "findings" are facts the watchdog measured (repeated repairs, build loops, goals failing for materials, planned \
 steps starved behind fixes, idle labs, sites standing still, missing fluids, re-polluted belts, milestone droughts). \
-Dig into the run folder {run} as far as you need (bot_live.json = live state with every site's machine states; \
-bot_events.jsonl = goals, plans, overseer notes; actions.jsonl is ~100 MB: only tail or grep it) and the code (bots/).
+Use read_file and search_code to verify suspected root causes in bots/ and tests/. You have read-only tools only; \
+do not propose or make code changes in this review.
 
 Your stance: something can almost always be better. A run that "keeps moving" is not a good run; the question is \
 where the last hour's game time went and how much of it a better bot would have saved. Do not stop at the first \
 explanation that sounds fine: open the data behind it.
 
 Work through ALL of these every time, with numbers:
-1. Time: window.time_by_kind and window.longest_goals. For each of the longest goals, read the bot's log \
-(process_log_tail, and the newest *.log in the run folder) around it and say what the minutes went into (gathering, \
+1. Time: window.time_by_kind and window.longest_goals. For each of the longest goals, use process_log_tail and the \
+events in the packet to say what the minutes went into (gathering, \
 walking, a detour like building power or coal first, retries) and whether that order of work made sense.
 2. Failures: every failed or soft-failed goal. Was the cause found before time was spent? Was the bot's next move \
 the shortest path to the fix, or did the planners order something unneeded (a factory for an item the crew can \
@@ -714,14 +943,14 @@ Verdicts:
 - "ok": only when, after all six checks, nothing you found is worth a self-upgrade (say why for each finding in \
 "analysis"). Expect this to be rare.
 - "problems": anything real, even while it progresses: a systemic issue, a loop, wasted game time, an unneeded \
-detour, a stage that will block, a clear improvement worth a code change. This alerts the organizer's phone with \
-your analysis and plan, exactly as the engineer would report it.
+detour, a stage that will block, a clear improvement worth a code change. The analysis and plan appear in the \
+monitor's Upgrades tab for organizer approval.
 - "stuck": it cannot recover by itself (no progress, its own recovery failing, the process died). "certain": true \
 only if you would bet on it.
 - "unsure": you could not tell from the data; you are asked again in {unsure} minutes.
 
 For "problems" and "stuck", "analysis" (markdown) holds, per problem: 1. Symptom. 2. Evidence (packet fields, \
-events, log lines, numbers). 3. Root cause in the code (file, function). 4. Why it is systemic: where else this class \
+events, log lines, numbers). 3. Root cause in the code (file, function; verify it with read_file/search_code). 4. Why it is systemic: where else this class \
 of failure bites, and why a narrow patch would not be a real fix. 5. Plan: the exact bot-side changes (files, \
 functions, what changes); the organizer approves this plan and nothing outside it changes without asking again. \
 6. Risk. Order problems by how much they cost the run. Fixes belong in the bot (bots/): the point is to beat the \
@@ -730,11 +959,14 @@ it easier. Do not change any files.
 
 Answer with ONLY one JSON object, nothing around it:
 {{"verdict": "ok"|"problems"|"stuck"|"unsure", "certain": true|false, "title": "<= 60 chars", \
-"summary": "<= 200 chars, read on a phone lock screen", "analysis": "markdown", \
+"summary": "<= 200 chars, shown in the monitor", "analysis": "markdown", \
 "improvements": ["the 1-3 changes that would save the most game time, best first, one line each: even with ok"]}}"""
 
 FIX_PROMPT = """The live stream shows the "Self-Upgrading" screen. The bot's run {run_id} is saved and stopped. \
 The organizer read the watchdog's analysis and approved a fix.
+
+## Current run packet
+{packet}
 
 ## Watchdog analysis
 {title}
@@ -745,34 +977,27 @@ The organizer read the watchdog's analysis and approved a fix.
 {text}
 
 ## What to do
-You may change what the fix needs in the bot (bots/), its tests (tests/), the stream tooling (stream/, and OBS \
-through `uv run --no-sync --with obsws-python python stream/obs_setup.py`) and docs. Never change the game, the \
-server's rules or the scenario (arena/, lua/, config/) to help the bot: the point is to beat the stock game. \
-And ONLY what the approved plan above and the organizer's instructions cover. If the real fix needs a change outside \
-that (another subsystem, a bigger redesign, deleting things, anything the organizer did not approve), do not make it: \
-stop and answer with "needs_approval" set, describing exactly what you want to change and why. The organizer is asked \
-and you get another session with their answer.
-1. Confirm the root cause in the code before changing anything (the run folder is {run}; actions.jsonl is huge: tail/grep only).
-2. Fix the systemic cause, not only this instance: the fix must also hold for the other cases the analysis lists. \
-Keep everything else as it is.
-3. The run resumes from a save with the new bot code, so a bot fix applies right away.
-4. Run only short tests: `uv run python -m pytest -q -x <relevant test files>`. Never start a real Factorio game \
-(no `arena local-run`, no ARENA_FACTORIO tests). Do not touch secrets/ or runs/.
-5. If this folder is a git repository, commit your change with a message that starts "Self-upgrade #{n}: " and a \
-one-line summary, then a short body (root cause, what changed). Never push: that happens only after the organizer \
-approves the next step. Never commit secrets/, runs/ or .env.
-6. Decide whether the run should restart from scratch or continue from its save. This is a live stream: the goal is \
+Use read_file/search_code to confirm root cause, replace_text/create_test to make the approved changes, and run_tests \
+for relevant tests. These tools enforce that edits are limited to bots/, tests/ and docs/, and tests are restricted \
+to tests/test_*.py. You have no shell, git, stream, arena, lua or secrets access. Never start a real Factorio game.
+Only make changes covered by the approved plan and organizer's instructions. If the real fix needs another subsystem, \
+a larger redesign, a deletion or anything not approved, stop with "needs_approval" set and describe exactly what you \
+need and why. The changes will be discarded until that scope is approved.
+Fix the systemic cause, not only this instance, and add or update focused tests. Do not commit: after a successful \
+test run the watchdog verifies and commits your allowed changes on the currently checked-out branch. It never pushes \
+until the organizer approves resuming.
+Decide whether the run should restart from scratch or continue from its save. This is a live stream: the goal is \
 steady, watchable progress, not the fastest finish. Viewers should not watch hours of the bot untangling its own mess. \
 Restart when the base is badly tangled (lots of broken, walled-in or churned sites, routing failures piling up), when \
 untangling would take longer than rebuilding to the same point, or when the fix only helps early-game decisions the \
 run is already past. Continue when the base is basically \
-sound and the fix lets it move forward right away. Look at the run's state (bot_live.json: base, upkeep, hints, \
-milestones and their times) to judge this, and weigh how long it took to reach this point.
+sound and the fix lets it move forward right away. Use the packet's base, upkeep, hints, milestones and their times \
+to judge this, and weigh how long it took to reach this point.
 
 Answer with ONLY one JSON object, nothing around it:
 {{"fixed": true|false, "restart": true|false, "restart_reason": "one or two sentences: why restart or continue", \
 "needs_approval": null or "what you want to change beyond the plan, and why", \
-"summary": "<= 250 chars for the phone", "report": "markdown: root cause, what changed (files and functions), why it \
+"summary": "<= 250 chars for the monitor", "report": "markdown: root cause, what changed (files and functions), why it \
 generalizes, tests run and their results, what to watch after resuming"}}"""
 
 
@@ -811,8 +1036,9 @@ class Watchdog:
         pp = REVIEWS / f"{stamp}-{d.name}-packet.json"
         pp.write_text(json.dumps(p, indent=2, default=str), encoding="utf-8")
         log(f"review: {d.name} at game minute {p['game_minute']}, flags: {p['flags'] or 'none'}")
-        out = run_claude(REVIEW_PROMPT.format(packet=pp, run=d, unsure=self.a.unsure_interval),
-                         REVIEW_TOOLS, self.a.model, 30 * 60, edits=False)
+        out = run_copilot(REVIEW_PROMPT.format(packet=json.dumps(p, indent=2, default=str),
+                                               unsure=self.a.unsure_interval),
+                          self.a.model, edits=False)
         (REVIEWS / f"{stamp}-{d.name}-verdict.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
         self.prev[d.name] = p
         if "error" in out:
@@ -845,7 +1071,8 @@ class Watchdog:
             decision, text = al["reply"]["decision"], al["reply"].get("text") or ""
             d = self.runs.find(al["run_id"])
             if decision == "run":
-                if al.get("kind") in ("resume", "failed", "approval") and d is not None:
+                if al.get("kind") in ("resume", "failed", "approval") and d is not None \
+                        and not al.get("run_active"):
                     restart = bool(al.get("restart"))
                     if re.search(r"\brestart\b", text, re.I):
                         restart = True
@@ -875,40 +1102,90 @@ class Watchdog:
             stats(upgrading=False)
 
     def _fix(self, al: dict, d: Path, text: str) -> None:
+        dirty = _upgrade_worktree_error(ROOT)
+        if dirty:
+            update_alert(al["id"], status="closed", result=dirty)
+            new_alert(d.name, "failed", "Self-upgrade paused: worktree not clean", dirty,
+                      "No files were changed. Commit or stash existing bot, test and docs changes, then approve another fix.",
+                      run_active=_running(d), can_resume=bool([s for s in saves(d) if s["complete"]]))
+            return
         obs_scene(SCENE_UPGRADE)
         if _running(d):
             log(f"{al['id']}: stopping the run (it saves at its next safe point)")
-            request_control(d, "stop")
+            request = request_control(d, "stop")
+            if not request.get("ok"):
+                obs_scene(SCENE_LIVE)
+                update_alert(al["id"], status="closed", result=request.get("error", "Could not stop the run"))
+                new_alert(d.name, "failed", "Could not stop the run", request.get("error", "stop request failed"),
+                          "No code changes were made. Let the run continue or try fixing again.",
+                          run_active=_running(d), can_resume=bool([s for s in saves(d) if s["complete"]]))
+                return
             t0 = time.time()
             while _running(d) and time.time() - t0 < 15 * 60:
                 time.sleep(5)
-        log(f"{al['id']}: Claude is fixing ({'run stopped' if not _running(d) else 'run did not stop in 15 min'})")
-        out = run_claude(FIX_PROMPT.format(run_id=d.name, run=d, title=al["title"], analysis=al["analysis"],
-                                           n=stats()["upgrades"],
-                                           text=text or "(no extra instructions)"),
-                         FIX_TOOLS, self.a.model, 60 * 60, edits=True)
+        if _running(d):
+            message = "The run did not stop within 15 minutes; Copilot was not allowed to edit the code."
+            obs_scene(SCENE_LIVE)
+            update_alert(al["id"], status="closed", result=message)
+            new_alert(d.name, "failed", "Self-upgrade cancelled: run still active", message, message,
+                      run_active=True, can_resume=bool([save for save in saves(d) if save["complete"]]))
+            return
+        complete = [save for save in saves(d) if save["complete"]]
+        if not complete:
+            message = "No complete save is available; Copilot was not allowed to edit the code."
+            obs_scene(SCENE_LIVE)
+            update_alert(al["id"], status="closed", result=message)
+            new_alert(d.name, "failed", "Self-upgrade cancelled: no save", message, message,
+                      run_active=False, can_resume=False)
+            return
+        log(f"{al['id']}: Copilot is fixing (run stopped and saved)")
+        state = {"originals": {}, "changed": set(), "tests_run": False, "tests_passed": False}
+        current_packet = packet(d, self.a.interval * 60, self.prev.get(d.name))
+        out = run_copilot(FIX_PROMPT.format(run_id=d.name, packet=json.dumps(current_packet, indent=2, default=str),
+                                            title=al["title"], analysis=al["analysis"],
+                                            text=text or "(no extra instructions)"),
+                          self.a.model, edits=True, state=state)
         (REVIEWS / f"{time.strftime('%Y%m%d-%H%M%S')}-{d.name}-fix.json").write_text(json.dumps(out, indent=2),
                                                                                      encoding="utf-8")
         if "error" in out:
+            _restore_copilot_changes(ROOT, state)
             update_alert(al["id"], status="closed", result="Fix session failed: " + out["error"][:300])
             new_alert(d.name, "failed", "Fix session failed", out["error"][:200],
                       f"The fix session did not finish.\n\n```\n{out.get('raw') or out['error']}\n```\n\n"
-                      "Fix it = try again with your text. Let it run = resume the run unchanged.")
+                      "Copilot's uncommitted edits were discarded. Fix it = retry with your text. Let it run = resume "
+                      "the unchanged code.", can_resume=True)
             return
         update_alert(al["id"], status="closed", result=out.get("summary", ""))
         if out.get("needs_approval"):
+            _restore_copilot_changes(ROOT, state)
             new_alert(d.name, "approval", "Needs your OK: " + (out.get("summary") or "a bigger change")[:60],
                       str(out["needs_approval"])[:280],
                       f"## Asks to change, beyond what you approved\n{out['needs_approval']}\n\n"
                       f"## What it found so far\n{out.get('report') or ''}\n\n---\n"
-                      "Fix it = approve this (add limits in the text). Let it run = no; resume the run as it is.")
+                      "Copilot's uncommitted edits were discarded. Fix it = approve this (add limits in the text). "
+                      "Let it run = no; resume the run as it is.", can_resume=True)
             return
+        if not out.get("fixed"):
+            _restore_copilot_changes(ROOT, state)
+            new_alert(d.name, "failed", "Could not fix it: needs you", out.get("summary", ""),
+                      (out.get("report") or "Copilot did not complete the approved fix.")
+                      + "\n\nUncommitted edits were discarded. Fix it = another round with your text; "
+                      "Continue = resume the run unchanged.", can_resume=True)
+            return
+        number = stats()["upgrades"]
+        commit, commit_error = _commit_copilot_fix(ROOT, state, number, out.get("summary", ""), out.get("report", ""))
+        if commit_error:
+            _restore_copilot_changes(ROOT, state)
+            new_alert(d.name, "failed", "Self-upgrade not committed", commit_error,
+                      f"{commit_error}\n\nCopilot's uncommitted edits were discarded. Fix it = retry after resolving "
+                      "the cause; Continue = resume unchanged.", can_resume=True)
+            return
+        out["report"] = (out.get("report") or "") + f"\n\nCommitted on the current branch as `{commit}`."
         push = ", and push the commit to git" if secrets_cfg().get("git_push") else ""
         restart = bool(out.get("restart"))
         how = "start a fresh run (new run number)" if restart else "continue this run from its save"
-        title = (f"Fix ready: {'restart' if restart else 'continue'} the run?" if out.get("fixed")
-                 else "Could not fix it: needs you")
-        new_alert(d.name, "resume" if out.get("fixed") else "failed", title, out.get("summary", ""),
+        title = f"Fix ready: {'restart' if restart else 'continue'} the run?"
+        new_alert(d.name, "resume", title, out.get("summary", ""),
                   (out.get("report") or "")
                   + f"\n\n## Restart or continue\n**Recommendation: {how}.** {out.get('restart_reason') or ''}\n\n---\n"
                   f"Let it run = {how}{push}, then back to Live. Write \"restart\" or \"continue\" in the text to "
@@ -1415,18 +1692,20 @@ def make_handler(runs: Runs, tok: str, wd: "Watchdog | None" = None):
     return H
 
 
-def serve_api(port: int, wd: "Watchdog | None" = None) -> None:
-    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(Runs(RUNS), token(), wd))
+def serve_api(port: int, wd: "Watchdog | None" = None, host: str = "127.0.0.1") -> None:
+    srv = ThreadingHTTPServer((host, port), make_handler(Runs(RUNS), token(), wd))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    log(f"phone API on port {port} (LAN and Tailscale; token in {TOKEN_FILE})")
+    log(f"watchdog API on {host}:{port} (token in {TOKEN_FILE})")
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Hourly Claude review of the live run, with phone alerts.")
+    p = argparse.ArgumentParser(description="Hourly Copilot review of the live run, with monitor approvals.")
     p.add_argument("--interval", type=float, default=60, help="minutes between reviews (60)")
     p.add_argument("--unsure-interval", type=float, default=20, help="minutes to the next review after 'unsure'")
-    p.add_argument("--model", help="model for claude -p (default: the CLI's default)")
+    p.add_argument("--model", help="Copilot model (default: auto)")
     p.add_argument("--port", type=int, default=8740)
+    p.add_argument("--phone-api", action="store_true",
+                   help="expose the optional token-authenticated phone API on all network interfaces")
     p.add_argument("--now", action="store_true", help="first review right away instead of after one interval")
     p.add_argument("--token", action="store_true", help="print the phone token and exit")
     p.add_argument("--packet", action="store_true", help="print the next review packet and exit")
@@ -1480,7 +1759,7 @@ def main() -> None:
         w.playing_run = lambda: d          # review the newest run even if it has finished
         print("verdict:", w.review(alert=False))
         return
-    serve_api(a.port, w)
+    serve_api(a.port, w, "0.0.0.0" if a.phone_api else "127.0.0.1")
     w.loop()
 
 

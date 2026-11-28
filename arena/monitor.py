@@ -9,11 +9,15 @@ It only reads files the server and the bot already write into each run's folder:
 
     meta.json, result.json    the server: task, map, final score
     actions.jsonl             the server: every API call with its result, budgets and live score
+    GET /api/runs/<id>/python the recent Python-to-server requests and recorded results
     bot_live.json             the brain bot: current goal, activity, strategist, base (bots/brain/telemetry.py)
     bot_events.jsonl          the brain bot: strategist calls, goals, milestones
 
 Organizer-only: it binds to 127.0.0.1 and serves nothing a team sends. Other bots show their API calls,
 budgets and score; the brain bot also shows its thinking.
+
+Self-upgrades: the monitor lists watchdog alerts and accepts organizer approvals locally. The watchdog reads replies
+from the shared alert files; no phone API or LAN access is needed.
 
 Saves (brain bot on the factorio backend): the Saves tab lists runs/<id>/saves and can ask a running bot to
 save, or to save and stop (it writes control.json; the bot takes it between goals), and can carry a stopped run
@@ -340,6 +344,16 @@ class Runs:
         self.root = Path(root)
         self._cache: dict[tuple[Path, str], tuple[float, object]] = {}
 
+    def upgrades(self) -> list[dict]:
+        """Watchdog alerts shared with the local monitor approval page."""
+        folder = self.root / "watch" / "alerts"
+        out = []
+        for path in folder.glob("*.json") if folder.exists() else []:
+            alert = _json(path)
+            if alert:
+                out.append(alert)
+        return sorted(out, key=lambda a: a.get("created") or "", reverse=True)[:100]
+
     def _cached(self, path: Path, kind: str, read):
         """A file's parsed form, read again only when the file changes (the overlay asks every second)."""
         try:
@@ -515,6 +529,18 @@ class Runs:
             "resumable": (d / "launch.json").exists(),
         }
 
+    def python_trace(self, d: Path) -> dict:
+        """The latest Python-to-server calls with their recorded request and response details."""
+        rows = _tail_lines(d / "actions.jsonl")
+        calls = [{
+            "seq": row.get("seq"), "t": row.get("t"), "request_id": row.get("request_id"),
+            "tick_before": row.get("tick_before"), "tick_after": row.get("tick_after"),
+            "request": row.get("action"),
+            "response": {key: row.get(key) for key in
+                         ("ok", "code", "data", "charged", "budgets", "score")},
+        } for row in rows[-80:]]
+        return {"calls": calls, "latest_seq": rows[-1].get("seq", 0) if rows else 0}
+
 
 def _handler(runs: Runs):
     class H(BaseHTTPRequestHandler):
@@ -566,6 +592,15 @@ def _handler(runs: Runs):
                     return self._send(200, json.dumps(runs.stream_counters()).encode(), "application/json")
                 if path == "/api/runs":
                     return self._send(200, json.dumps(runs.listing()).encode(), "application/json")
+                if path == "/api/upgrades":
+                    return self._send(200, json.dumps({"alerts": runs.upgrades()}).encode(), "application/json")
+                python_trace = re.fullmatch(r"/api/runs/([^/]+)/python", path)
+                if python_trace:
+                    d = runs.find(python_trace.group(1))
+                    if d is None:
+                        return self._send(404, b'{"error":"no such run"}', "application/json")
+                    return self._send(200, json.dumps(runs.python_trace(d), default=str).encode(),
+                                      "application/json")
                 if path.startswith("/api/runs/"):
                     d = runs.find(path.rsplit("/", 1)[-1])
                     if d is None:
@@ -582,6 +617,36 @@ def _handler(runs: Runs):
             if self.headers.get("X-Arena-Monitor") != "1" or host not in ("127.0.0.1", "localhost"):
                 return self._send(403, b'{"error":"forbidden"}', "application/json")
             m = re.match(r"^/api/runs/([^/]+)/(control|resume)$", self.path.split("?")[0])
+            upgrade_reply = re.fullmatch(r"/api/upgrades/([A-Za-z0-9_-]{1,64})/reply",
+                                         self.path.split("?")[0])
+            if upgrade_reply:
+                try:
+                    n = min(int(self.headers.get("Content-Length") or 0), 8192)
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                except (ValueError, json.JSONDecodeError):
+                    return self._send(400, b'{"error":"body must be JSON"}', "application/json")
+                decision = body.get("decision")
+                if decision not in ("fix", "run"):
+                    return self._send(400, b'{"error":"decision is fix or run"}', "application/json")
+                folder = runs.root / "watch" / "alerts"
+                alert_path = folder / f"{upgrade_reply.group(1)}.json"
+                alert = _json(alert_path)
+                if not alert:
+                    return self._send(404, b'{"error":"no such upgrade"}', "application/json")
+                if alert.get("status") != "open":
+                    return self._send(409, json.dumps({"error": f"already {alert.get('status')}"}).encode(),
+                                      "application/json")
+                alert.update(status="answered", reply={
+                    "decision": decision, "text": str(body.get("text") or "")[:4000],
+                    "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                })
+                temp_path = alert_path.with_suffix(".tmp")
+                try:
+                    temp_path.write_text(json.dumps(alert, indent=2), encoding="utf-8")
+                    temp_path.replace(alert_path)
+                except OSError as exc:
+                    return self._send(500, json.dumps({"error": str(exc)[:200]}).encode(), "application/json")
+                return self._send(200, json.dumps(alert).encode(), "application/json")
             d = runs.find(m.group(1)) if m else None
             if d is None:
                 return self._send(404, b'{"error":"no such run"}', "application/json")

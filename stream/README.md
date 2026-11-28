@@ -9,17 +9,17 @@ that runs fully automated, with the lights off because nobody is inside.
 |---|---|---|
 | `arena monitor` | Overlay (`/overlay`) and full-screen cards (`/screen?mode=...`) for OBS | 8730 |
 | `stream/relay.py` | OBS streams once to it; ffmpeg copies the stream to Twitch and YouTube | 1935 |
-| `stream/watchdog.py` | Hourly Claude review of the run, phone alerts, fix flow, phone API | 8740 |
+| `stream/watchdog.py` | Hourly Copilot review, monitor approvals and self-upgrade flow | 8740 (localhost) |
 | `stream/obs_setup.py` | Builds the OBS scenes over WebSocket; `--switch NAME` changes the scene | - |
 
-Secrets live in `secrets/` (git-ignored): `stream.json` holds the OBS password and stream keys, and `phone_token`
-holds the phone app's token.
+Secrets live in `secrets/` (git-ignored): `stream.json` holds the OBS password and stream keys. The optional phone API
+creates `phone_token` only when enabled.
 
 ## Show day
 
 1. Start OBS (its WebSocket server is on) and Factorio (spectating, `/cam on`).
 2. Start the bot's run (`arena local-run ...` or Resume on the monitor).
-3. `powershell -ExecutionPolicy Bypass -File stream\start.ps1` starts the watchdog in the background (no window; log in `runs\watch\watchdog.log`). It runs the monitor, relay, bot run and game client itself while the stream is live, and closes them when it ends. `stream\stop.ps1` stops all the tooling.
+3. `powershell -ExecutionPolicy Bypass -File stream\start.ps1` starts the watchdog in the background (no window; log in `runs\watch\watchdog.log`). It runs the monitor, relay, bot run and game client itself while the stream is live, and closes them when it ends. The watchdog API listens on localhost only. `stream\stop.ps1` stops all the tooling.
 4. In OBS: scene **Starting Soon**, then **Start Streaming**, then **Live** when ready.
 
 Check the relay before going live: `uv run --no-sync python stream/relay.py --check` shows where it sends (keys masked).
@@ -30,33 +30,34 @@ Check the relay before going live: `uv run --no-sync python stream/relay.py --ch
 |---|---|
 | Starting Soon | Before going live (10-minute countdown; edit `t=` in the browser source URL) |
 | Live | The game with the overlay |
-| Self-Upgrading | Switched to automatically while Claude fixes the bot |
+| Self-Upgrading | Switched to automatically while Copilot fixes the bot |
 | Fixing Bugs | Manual: something broke on our side |
 | Between Runs | Manual, or automatic for 90 s while a resumed game loads |
 | BRB / Ending | Manual |
 
-## Watchdog and phone
+## Copilot review and monitor approvals
 
-Every hour Claude reads a review packet of the run (`runs/watch/reviews/`) and answers ok, unsure or stuck.
+Every hour Copilot reads a review packet of the run (`runs/watch/reviews/`) and answers ok, unsure, problems or stuck.
 
 - **ok:** nothing happens.
-- **unsure:** Claude looks again after 20 minutes.
-- **stuck, and certain:** you get an alert in the phone app with a problem analysis.
+- **unsure:** Copilot looks again after 20 minutes.
+- **problems, or stuck and certain:** a detailed report appears in the monitor's **Upgrades** tab.
 
-Answer the alert in the app:
+Use the monitor page on the same PC (`http://127.0.0.1:8730`) to respond:
 
 - **Let it run:** the alert closes and the bot carries on.
-- **Fix it (+ text):** the stream switches to Self-Upgrading, the bot saves and stops, and Claude fixes the code
-  (short tests only, never a real game). Its report comes back as a new alert. Answer "Let it run" to resume from
-  the save (the stream goes to Between Runs, then Live), or "Fix it" to start another round.
+- **Fix it (+ instructions):** the bot saves and stops. Copilot gets read/search tools plus narrowly scoped edit and
+  test tools (no shell, Git, secrets, game/server or run-folder access). It can edit only `bots/`, `tests/` and
+  `docs/`, must pass a targeted test run, and the watchdog commits the change on the current branch. If the required
+  change exceeds the approved plan, Copilot's uncommitted changes are discarded and the monitor asks for approval.
+- **Continue from save / Restart on a new map:** shown after a successful fix. This is the human's approval to
+  resume; only then can the optional Git push run (`"git_push": true` in `secrets/stream.json`).
 
-The phone reaches the PC at `http://<this PC's LAN IP>:8740` at home, or over Tailscale (`tailscale up`, then
-`http://<this PC's Tailscale IP>:8740`). Open the port once in an admin PowerShell (a port rule keeps working when uv
-changes which python.exe runs the watchdog; a per-program rule breaks then):
+### Optional phone API
 
-```
-New-NetFirewallRule -DisplayName "Lights Out phone API" -Direction Inbound -Protocol TCP -LocalPort 8740 -Action Allow -Profile Private,Public -RemoteAddress LocalSubnet,100.64.0.0/10
-```
+The old token-authenticated API remains available for phone/remote stream controls, but it is off the network by
+default. Start the watchdog with `--phone-api` to bind it to `0.0.0.0`; only do this on a trusted network and add the
+appropriate firewall rule. It is not needed for watchdog approvals.
 
 **Starting over:** `uv run --no-sync python stream/watchdog.py --reset-next` makes the next stream start reset the
 counters (Run #1, 0 upgrades) and begin a new game on a new map; `--cancel-reset` undoes it. Without it, a start
@@ -64,12 +65,13 @@ carries on the game from its last save.
 
 **After every restart** (a resume, a fresh run, the game starting with the stream) the watchdog checks within 6 minutes
 that the bot plays, the game server is up and, on air, that the client watches, OBS is on Live and the overlay follows
-the run. All fine: a line in the log. Anything missing: an alert on the phone.
+the run. All fine: a line in the log. Anything missing: an alert in the monitor.
 
 Useful commands:
 
 ```
-uv run --no-sync python stream/watchdog.py --token       # the phone app's token
+uv run --no-sync python stream/watchdog.py --token       # token for the optional phone API
+uv run --no-sync python stream/watchdog.py --phone-api   # expose it on the network (trusted network only)
 uv run --no-sync python stream/watchdog.py --packet      # what the next review sees
 uv run --no-sync --with obsws-python python stream/watchdog.py --check-now   # one review now, no alert
 uv run --no-sync --with obsws-python python stream/obs_setup.py --switch "Fixing Bugs"

@@ -4,9 +4,9 @@ An AI that plays Factorio on its own, from an empty inventory toward a rocket la
 **"AI Attempts to Beat Factorio"**. No human touches the game. The AI never sees the screen: it reads the map as
 text, plans, builds through a game API and repairs its own factory.
 
-When it gets truly stuck, the stream switches to a "Self-upgrading" screen. The problem is analysed, the fix is
-approved by a human, and the bot's code is improved here. Every self-upgrade is a commit in this repository, and the
-run either continues from its save or restarts, whichever makes for steadier progress.
+When it gets truly stuck, the watchdog reviews the run with Copilot and posts its analysis in the local monitor.
+The organizer approves any code fix there; Copilot uses restricted tools, runs tests, and the watchdog commits the
+change on the current branch. The run then continues from its save or restarts, whichever makes for steadier progress.
 
 ## How it plays
 
@@ -20,7 +20,7 @@ run either continues from its save or restarts, whichever makes for steadier pro
   [factorio-ai-arena](https://github.com/tesserac-ai/factorio-ai-arena) extended for the whole game (real tech tree,
   milestones up to a rocket launch, save and resume of long runs).
 - **Stream** (`stream/`): OBS scenes, the overlay and screens, a multistream relay with a vertical cut for phones, and
-  the watchdog: every hour Claude reviews the run and only alerts the phone when the bot is stuck for good. See
+  the watchdog: every hour Copilot reviews the run and sends approvals to the local monitor. See
   [stream/README.md](stream/README.md).
 
 ## Run it
@@ -41,15 +41,25 @@ For the Copilot provider, install its optional SDK and sign in once with Copilot
 uv sync --extra copilot
 copilot
 # Sign in to your GitHub account, then exit the CLI.
-uv run python -m arena.cli local-run --backend factorio --task freeplay-green --bot openai --provider copilot --max-turns 50
+uv run python -m arena.cli local-run --backend factorio --task freeplay-green --bot brain --strategist openai --provider copilot
 ```
 
 Copilot usage is charged against the signed-in account's Copilot allowance/AI credits. The bot cannot apply
-its USD `--max-cost` cap to Copilot; use `--max-turns` and configure an AI credits budget in GitHub.
-This provider is currently supported for `--bot openai`, not for the brain/crew model roles.
+its USD `--max-cost` cap to Copilot; configure an AI credits budget in GitHub. Copilot uses its `auto` model
+selection for the brain roles and does not support the overseer's reasoning-effort setting. It is not supported
+for the crew model roles. The monitor reports SDK-measured AI credits and models by role for new runs; runs made
+before this telemetry was added have no historical Copilot usage data.
 
 Watch it in the game: join as a spectator (Factorio 2.1.24, Multiplayer > Connect to `127.0.0.1:34300`, after
 adding your Factorio username to `docker/config/server-whitelist.json`).
+
+On Windows, start Docker Desktop and sign in to Copilot CLI once (`copilot`), then double-click
+`start_bot.bat`. It checks Docker and the Factorio image, syncs the Copilot dependencies, starts the
+`freeplay-green` brain run with its LLM strategist and overseer, and opens the live monitor. Factorio
+spectators have 120 seconds to join after the server starts. Its Python environment is kept under
+`%LOCALAPPDATA%` to avoid Google Drive locking `.venv`.
+Run `.\stop_bot.ps1` to request a saved stop, or `.\stop_bot.ps1 -Force` to terminate the bot immediately
+without guaranteeing a save.
 
 ## The server it plays on (freeplay fork)
 
@@ -149,7 +159,10 @@ against demand, AI spend), and the rest is in tabs:
 | Base | The map with the workshop's cells, the workshop's shortages and stock, plate supply against demand, the foreman and courier, every site, production, inventory |
 | AI | The strategist's last plan and doctrine, the supervisor's alerts and fixes, the fixer's diagnoses, a filterable timeline |
 | Control loop | The live loop graph and its trace |
-| Commands | The raw API log |
+| Commands | Recent API calls, summarized |
+| Python | Expandable request JSON and server-recorded result for recent Python-to-server calls |
+| Upgrades | Copilot's run reviews, approval controls and fix reports |
+| Saves | Save the game and bot state, then resume a stopped run |
 
 ## Recording a run
 

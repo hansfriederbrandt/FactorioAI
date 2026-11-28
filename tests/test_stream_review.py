@@ -75,3 +75,63 @@ def test_a_clean_hour_has_no_findings(tmp_path):
             "foreman": {"problems": []}, "base": [{"id": 1, "kind": "factory", "health": {"working": 4}}]}
     d = _run(tmp_path, ev, live)
     assert w.packet(d, 3600, None)["findings"] == []
+
+
+def test_copilot_review_tools_are_read_only_and_fixer_edits_are_scoped(tmp_path):
+    import watchdog as w
+
+    bot_file = tmp_path / "bots" / "brain" / "crew.py"
+    bot_file.parent.mkdir(parents=True)
+    bot_file.write_text("before\n", encoding="utf-8")
+    review_tools = w._copilot_tool_handlers(tmp_path, False, {})
+    assert set(review_tools) == {"read_file", "search_code"}
+    assert "replace_text" not in {tool["function"]["name"] for tool in w._copilot_tool_specs(False)}
+    assert review_tools["read_file"]({"path": "bots/brain/crew.py"})["content"] == "before\n"
+    assert review_tools["read_file"]({"path": "../secrets/phone_token"})["error"]
+
+    state = {"originals": {}, "changed": set(), "tests_run": False, "tests_passed": False}
+    fix_tools = w._copilot_tool_handlers(tmp_path, True, state)
+    assert fix_tools["replace_text"]({"path": "bots/brain/crew.py", "old_text": "before", "new_text": "after"}) == {
+        "ok": True, "path": "bots/brain/crew.py",
+    }
+    assert fix_tools["replace_text"]({"path": "arena/monitor.py", "old_text": "before", "new_text": "after"})["error"]
+    assert fix_tools["create_test"]({"path": "tests/not_a_test.py", "content": "pass"})["error"]
+    assert fix_tools["create_test"]({"path": "tests/test_upgrade_added.py", "content": "def test_added(): pass\n"})["ok"]
+    assert "tests/test_upgrade_added.py" in state["changed"]
+
+    w._restore_copilot_changes(tmp_path, state)
+    assert bot_file.read_text(encoding="utf-8") == "before\n"
+    assert not (tmp_path / "tests" / "test_upgrade_added.py").exists()
+
+
+def test_self_upgrade_commit_only_commits_its_scoped_files(tmp_path):
+    import subprocess
+    import watchdog as w
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True)
+
+    git("init")
+    git("config", "user.name", "Upgrade Test")
+    git("config", "user.email", "upgrade@example.invalid")
+    bot_file = tmp_path / "bots" / "brain" / "crew.py"
+    bot_file.parent.mkdir(parents=True)
+    bot_file.write_text("before\n", encoding="utf-8")
+    readme = tmp_path / "README.md"
+    readme.write_text("original\n", encoding="utf-8")
+    git("add", "bots", "README.md")
+    git("commit", "-m", "initial")
+
+    bot_file.write_text("after\n", encoding="utf-8")
+    readme.write_text("staged but unrelated\n", encoding="utf-8")
+    git("add", "README.md")
+    commit, error = w._commit_copilot_fix(
+        tmp_path, {"tests_run": True, "tests_passed": True, "changed": {"bots/brain/crew.py"}},
+        3, "Repair the feeder", "Fixed the root cause.",
+    )
+    assert error is None and commit
+    assert git("show", "--format=", "--name-only", "HEAD").stdout.splitlines() == ["bots/brain/crew.py"]
+    assert "Self-upgrade #3: Repair the feeder" in git("show", "-s", "--format=%B", "HEAD").stdout
+    assert "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>" in \
+        git("show", "-s", "--format=%B", "HEAD").stdout
+    assert git("diff", "--cached", "--name-only").stdout.splitlines() == ["README.md"]

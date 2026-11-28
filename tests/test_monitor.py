@@ -29,6 +29,77 @@ def test_monitor_reads_a_run_folder(tmp_path):
     assert v["calls"] == 3 and v["position"] == [1, 2] and v["scan"] == {"patches": [1]}
     assert v["actions"][0]["type"] == "stats" and v["actions"][-1]["args"] == "radius=100"
     assert v["stats"]["milestones"] == {"a": 300} and v["live"] is None
+    trace = runs.python_trace(d)
+    assert trace["latest_seq"] == 3 and len(trace["calls"]) == 3
+    assert trace["calls"][-1]["request"] == {"type": "stats"}
+    assert trace["calls"][-1]["response"]["data"] == {"milestones": {"a": 300}}
+
+
+def test_python_trace_endpoint_serves_detailed_calls(tmp_path):
+    from http.server import ThreadingHTTPServer
+    from threading import Thread
+    from urllib.request import urlopen
+
+    from arena.monitor import Runs, _handler
+
+    d = _run(tmp_path)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(Runs(tmp_path)))
+    worker = Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        with urlopen(f"http://127.0.0.1:{server.server_port}/api/runs/{d.name}/python") as response:
+            trace = json.loads(response.read())
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
+    assert trace["latest_seq"] == 3
+    assert trace["calls"][0]["request"] == {"type": "scan", "radius": 100}
+    assert trace["calls"][0]["response"]["ok"] is True
+
+
+def test_monitor_lists_upgrade_reports_and_records_organizer_replies(tmp_path):
+    from http.server import ThreadingHTTPServer
+    from threading import Thread
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    from arena.monitor import Runs, _handler
+
+    alerts = tmp_path / "watch" / "alerts"
+    alerts.mkdir(parents=True)
+    alert = {"id": "20261128-120000-ab12", "created": "2026-11-28T12:00:00+00:00",
+             "run_id": "20261118-120000-abcdef", "kind": "problems", "title": "Shortage",
+             "summary": "Copper is short.", "analysis": "Verified source issue.", "status": "open", "reply": None}
+    path = alerts / f"{alert['id']}.json"
+    path.write_text(json.dumps(alert), encoding="utf-8")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(Runs(tmp_path)))
+    worker = Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        with urlopen(f"{url}/api/upgrades") as response:
+            assert json.loads(response.read())["alerts"] == [alert]
+        request = Request(f"{url}/api/upgrades/{alert['id']}/reply",
+                          data=json.dumps({"decision": "fix", "text": "Fix the systemic issue."}).encode(),
+                          headers={"Content-Type": "application/json", "X-Arena-Monitor": "1"}, method="POST")
+        with urlopen(request) as response:
+            replied = json.loads(response.read())
+        assert replied["status"] == "answered"
+        assert replied["reply"]["decision"] == "fix"
+        assert replied["reply"]["text"] == "Fix the systemic issue."
+        duplicate = Request(f"{url}/api/upgrades/{alert['id']}/reply",
+                            data=b'{"decision":"run"}',
+                            headers={"Content-Type": "application/json", "X-Arena-Monitor": "1"}, method="POST")
+        try:
+            urlopen(duplicate)
+            assert False, "a report must only be answered once"
+        except HTTPError as exc:
+            assert exc.code == 409
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
 
 
 def test_telemetry_writes_live_state_and_events(tmp_path):
@@ -41,6 +112,64 @@ def test_telemetry_writes_live_state_and_events(tmp_path):
     assert live["status"] == "finished" and live["score"] == 5 and live["events"][0]["kind"] == "plan"
     assert json.loads((tmp_path / "bot_events.jsonl").read_text().splitlines()[0])["note"] == "go"
     assert time.time() - live["updated"] < 5
+
+
+def test_telemetry_writes_copilot_credits_and_models_by_role(tmp_path):
+    from brain.telemetry import Telemetry
+
+    class Client:
+        def __init__(self, summary):
+            self.summary = summary
+
+        def usage_summary(self):
+            return self.summary
+
+    class Strategist:
+        name = "Strategist"
+        doctrine = ""
+        calls = 2
+        cost_usd = 0.0
+        max_cost = 0.0
+        model = "auto"
+        tokens = {}
+        client = Client({"api_calls": 2, "credits": 0.75, "models": {"copilot-model-x": 2},
+                         "requested_model": "auto"})
+
+    class Overseer:
+        name = "Overseer"
+        calls = 1
+        cost_usd = 0.0
+        client = Client({"api_calls": 1, "credits": 0.25, "models": {"copilot-model-y": 1},
+                         "requested_model": "auto"})
+
+    class ClientWrapper:
+        def __init__(self, client):
+            self.client = client
+
+    class Designer:
+        name = "Designer"
+        calls = 1
+        cost_usd = 0.0
+        client = ClientWrapper(Client({"api_calls": 1, "credits": 0.5, "models": {"copilot-model-z": 1},
+                                       "requested_model": "auto"}))
+
+    t = Telemetry(tmp_path)
+    t.bind(None, None, Strategist(), overseer=Overseer(), designer=Designer())
+    t.close(status="finished")
+    live = json.loads((tmp_path / "bot_live.json").read_text())
+    assert live["copilot_usage"] == {
+        "api_calls": 4, "credits": 1.5,
+        "models": {"copilot-model-x": 2, "copilot-model-y": 1, "copilot-model-z": 1},
+        "roles": {
+            "strategist": {"api_calls": 2, "credits": 0.75, "models": {"copilot-model-x": 2},
+                           "requested_model": "auto"},
+            "overseer": {"api_calls": 1, "credits": 0.25, "models": {"copilot-model-y": 1},
+                         "requested_model": "auto"},
+            "designer": {"api_calls": 1, "credits": 0.5, "models": {"copilot-model-z": 1},
+                         "requested_model": "auto"},
+        },
+    }
+    assert live["strategist"]["copilot_usage"]["models"] == {"copilot-model-x": 2}
 
 
 def test_the_stream_overlay_gets_a_light_view_of_the_run_that_is_playing(tmp_path):

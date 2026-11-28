@@ -143,6 +143,13 @@ th { font-weight: 500; color: var(--muted); font-size: 12px; }
 td.n { font-family: var(--f-mono); font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
 td.a { font-family: var(--f-mono); overflow-wrap: anywhere; }
 .tbl { max-height: 640px; overflow: auto; }
+.python-trace { display: grid; gap: 8px; max-height: calc(100vh - 260px); overflow-y: auto; }
+.python-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.python-toolbar h2 { margin: 0; }
+.python-scroll { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.python-call summary { cursor: pointer; color: var(--muted); font-size: 12px; padding: 5px 0; }
+.python-call pre { margin: 6px 0 0; padding: 8px; max-height: 400px; overflow: auto; background: var(--soft);
+  border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font: 11.5px/1.45 var(--f-mono); }
 .okc { color: var(--ok); } .badc { color: var(--bad); }
 .kv { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; font-size: 13px; }
 .kv span:nth-child(even) { font-family: var(--f-mono); font-variant-numeric: tabular-nums; text-align: right; }
@@ -202,6 +209,13 @@ td.a { font-family: var(--f-mono); overflow-wrap: anywhere; }
 .saveact { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
 .savemsg { font: 12px var(--f-mono); color: var(--muted); }
 .savemsg.bad { color: var(--bad); }
+.upgrade-list { display: grid; gap: 12px; }
+.upgrade-analysis { max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  font: 12.5px/1.5 var(--f-body); background: var(--soft); border-radius: 6px; padding: 10px; }
+.upgrade-reply { width: 100%; min-height: 72px; resize: vertical; font: 13px var(--f-body); color: var(--ink);
+  background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px; margin: 8px 0; }
+.upgrade-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.upgrade-status { font: 11px var(--f-mono); text-transform: uppercase; color: var(--muted); }
 @media (max-width: 1100px) { .strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } .strip .tile:first-child { grid-column: 1 / -1; } .grid3 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
 @media (max-width: 800px) { .ovgrid { grid-template-columns: minmax(0, 1fr); } .grid2, .grid3 { grid-template-columns: minmax(0, 1fr); } .brow { grid-template-columns: 96px minmax(0, 1fr) 80px; } }
 </style>
@@ -234,6 +248,8 @@ td.a { font-family: var(--f-mono); overflow-wrap: anywhere; }
     <button role="tab" data-tab="ai" aria-selected="false">AI <span class="badge" id="aiBadge" hidden></span></button>
     <button role="tab" data-tab="loop" aria-selected="false">Control loop</button>
     <button role="tab" data-tab="commands" aria-selected="false">Commands</button>
+    <button role="tab" data-tab="python" aria-selected="false">Python</button>
+    <button role="tab" data-tab="upgrades" aria-selected="false">Upgrades <span class="badge" id="upgradeBadge" hidden></span></button>
     <button role="tab" data-tab="saves" aria-selected="false">Saves</button>
   </div>
 
@@ -282,6 +298,12 @@ td.a { font-family: var(--f-mono); overflow-wrap: anywhere; }
 
   <!-- AI -->
   <div class="pane" id="tab-ai">
+    <section id="copilotUsageSection" hidden>
+      <h2>Copilot credits <small id="copilotUsageMeta"></small></h2>
+      <div class="tbl"><table><thead><tr><th>role</th><th>model calls</th><th>AI credits</th><th>models reported by Copilot</th></tr></thead>
+        <tbody id="copilotUsageRows"></tbody></table></div>
+      <div class="muted" style="font-size:12px;margin-top:8px">Credits and model names are taken from Copilot SDK usage events. Runs from before this telemetry was added cannot show historical usage.</div>
+    </section>
     <section class="agent ovcard"><h2>Overseer <small id="ovMeta"></small></h2>
       <div class="who">every few game minutes a deep-thinking model reads everything the bot knows and gives orders that run before anything else</div>
       <div class="ovgrid">
@@ -358,6 +380,22 @@ td.a { font-family: var(--f-mono); overflow-wrap: anywhere; }
   <div class="pane" id="tab-commands">
     <section><h2>Last commands <small>API calls the server logged, newest first</small></h2><div class="tbl"><table><thead><tr><th>#</th><th>verb</th><th>args</th><th>result</th></tr></thead><tbody id="actions"></tbody></table></div></section>
   </div>
+  <div class="pane" id="tab-python">
+    <section><div class="python-toolbar">
+      <h2>Python → server calls <small id="pythonTraceNote"></small></h2>
+      <label class="python-scroll"><input id="pythonAutoScroll" type="checkbox" checked> Auto-scroll to newest</label>
+    </div>
+      <div class="muted" style="font-size:12px;margin-bottom:10px">Detailed request JSON and the server-recorded result for the latest calls made by the Python bot. Response data follows the server's action-log limits.</div>
+      <div class="python-trace" id="pythonTrace"><div class="empty">Open this tab to load the call trace.</div></div>
+    </section>
+  </div>
+  <div class="pane" id="tab-upgrades">
+    <section>
+      <h2>Self-upgrade approvals <small id="upgradeNote">watchdog reports for this run</small></h2>
+      <div class="muted" style="font-size:13px;margin-bottom:10px">Copilot reviews the run and proposes bot-side fixes. Approving a fix saves and stops the run before editing. Review the report before continuing or restarting.</div>
+      <div class="upgrade-list" id="upgradeList"><div class="empty">Loading watchdog reports…</div></div>
+    </section>
+  </div>
 </div>
 
 <script>
@@ -369,6 +407,12 @@ const store = { get(k) { try { return localStorage.getItem(k); } catch { return 
 const PACK = { "automation-science-pack": ["red", "#c0392b"], "logistic-science-pack": ["green", "#2f7d32"], "chemical-science-pack": ["blue", "#2d6cdf"],
   "production-science-pack": ["purple", "#8e44ad"], "utility-science-pack": ["yellow", "#c9a400"], "military-science-pack": ["grey", "#7f8c8d"], "space-science-pack": ["white", "#bbb"] };
 let current = location.hash.slice(1), runs = [], last = null;
+let pythonTraceState = { run: "", latestSeq: -1, calls: [], loading: false };
+$("pythonAutoScroll").checked = store.get("monitor.pythonAutoScroll") !== "false";
+$("pythonAutoScroll").addEventListener("change", () => {
+  store.set("monitor.pythonAutoScroll", $("pythonAutoScroll").checked);
+  if ($("pythonAutoScroll").checked) $("pythonTrace").scrollTop = 0;
+});
 
 // tabs (remembered per viewer)
 function showTab(name) {
@@ -386,6 +430,86 @@ $("evFilters").innerHTML = EVKINDS.map(k => `<label><input type="checkbox" data-
 $("evFilters").addEventListener("change", e => { const k = e.target.dataset.k; e.target.checked ? evOn.add(k) : evOn.delete(k); if (last) render(last); });
 
 async function getJSON(u) { const r = await fetch(u, { cache: "no-store" }); if (!r.ok) throw new Error(r.status); return r.json(); }
+async function postJSON(u, body) {
+  const r = await fetch(u, { method: "POST", headers: { "Content-Type": "application/json", "X-Arena-Monitor": "1" },
+    body: JSON.stringify(body) });
+  const data = await r.json().catch(() => ({ error: String(r.status) }));
+  if (!r.ok) throw new Error(data.error || String(r.status));
+  return data;
+}
+
+function renderUpgrades(alerts) {
+  const relevant = alerts.filter(a => a.run_id === current);
+  const openCount = relevant.filter(a => a.status === "open").length;
+  const badge = $("upgradeBadge");
+  badge.hidden = !openCount;
+  badge.textContent = String(openCount);
+  $("upgradeNote").textContent = `${relevant.length} watchdog report${relevant.length === 1 ? "" : "s"} for this run`;
+  if (!relevant.length) {
+    $("upgradeList").innerHTML = '<div class="empty">No watchdog reports for this run yet.</div>';
+    return;
+  }
+  $("upgradeList").innerHTML = relevant.map(a => {
+    const waitingForResume = a.kind === "resume" || (["failed", "approval"].includes(a.kind) && !a.run_active);
+    const canResume = a.kind === "resume" || !!a.can_resume;
+    const status = a.status === "answered" ? `awaiting watchdog · ${a.reply && a.reply.decision || ""}` : a.status;
+    const actions = a.status !== "open" ? `<div class="upgrade-status">${esc(status)}</div>` : `
+      <textarea class="upgrade-reply" id="upgrade-text-${esc(a.id)}" maxlength="4000"
+        placeholder="${waitingForResume ? "Optional note for Copilot if requesting another fix…" : "Optional instructions for the approved fix…"}"></textarea>
+      <div class="upgrade-actions">
+        ${waitingForResume
+          ? `${canResume ? `<button class="btn primary" data-upgrade="${esc(a.id)}" data-decision="run" data-choice="continue">Continue from save</button>` : ""}
+             <button class="btn" data-upgrade="${esc(a.id)}" data-decision="run" data-choice="restart">Restart on a new map</button>`
+          : `<button class="btn" data-upgrade="${esc(a.id)}" data-decision="run">Let it run</button>`}
+        <button class="btn primary" data-upgrade="${esc(a.id)}" data-decision="fix">Fix it</button>
+        <span class="savemsg" id="upgrade-msg-${esc(a.id)}" role="status"></span>
+      </div>`;
+    return `<article class="card">
+      <div class="h"><span>${esc(a.title || "Watchdog report")} · ${esc(a.kind || "")}</span>
+        <span class="upgrade-status">${esc(status)} · ${esc(a.created || "")}</span></div>
+      <div>${esc(a.summary || "")}</div>
+      <details style="margin-top:8px"><summary class="muted" style="cursor:pointer">Analysis and proposed changes</summary>
+        <div class="upgrade-analysis">${esc(a.analysis || "No detailed analysis.")}</div>
+        ${a.result ? `<div class="upgrade-analysis">${esc(a.result)}</div>` : ""}
+      </details>
+      ${actions}
+    </article>`;
+  }).join("");
+  $("upgradeList").querySelectorAll("button[data-upgrade]").forEach(button => {
+    button.addEventListener("click", () => replyUpgrade(button));
+  });
+}
+
+async function replyUpgrade(button) {
+  const id = button.dataset.upgrade, decision = button.dataset.decision, choice = button.dataset.choice || "";
+  const msg = $("upgrade-msg-" + id);
+  const note = $("upgrade-text-" + id);
+  const text = choice || (note ? note.value.trim() : "");
+  const action = choice === "restart" ? "start over on a new map" : choice === "continue" ? "continue from the save"
+    : decision === "fix" ? "stop, save and approve a code fix" : "leave the run unchanged";
+  if (!confirm(`Confirm: ${action}?`)) return;
+  button.disabled = true;
+  msg.textContent = "Sending approval…";
+  try {
+    await postJSON(`/api/upgrades/${encodeURIComponent(id)}/reply`, { decision, text });
+    msg.textContent = "Approval sent.";
+    await loadUpgrades();
+  } catch (error) {
+    msg.textContent = `Could not send approval: ${error.message}`;
+    button.disabled = false;
+  }
+}
+
+async function loadUpgrades() {
+  if (!current) return;
+  try {
+    const data = await getJSON("/api/upgrades");
+    renderUpgrades(data.alerts || []);
+  } catch (error) {
+    $("upgradeList").innerHTML = `<div class="empty">Could not load watchdog reports: ${esc(error.message)}</div>`;
+  }
+}
+
 async function loadRuns() {
   try { runs = await getJSON("/api/runs"); } catch { return; }
   if (!current || !runs.some(r => r.id === current)) current = (runs.find(r => r.status === "active") || runs[0] || {}).id || "";
@@ -433,15 +557,27 @@ function render(d) {
   const fx = live.fixer || {}, as = live.assessor || {};
   const dsg = live.designs || [], dcost = dsg.length ? (dsg[dsg.length - 1].cost_usd || 0) : 0;
   const ovc = live.overseer || {};
+  const copilot = live.copilot_usage || (bot.copilot_usage ? {
+    ...bot.copilot_usage, roles: { bot: bot.copilot_usage },
+  } : null);
   const cost = (st.cost_usd ?? bot.cost_usd), totalCost = (cost || 0) + (fx.cost_usd || 0) + (as.cost_usd || 0) + dcost + (ovc.cost_usd || 0), cap = st.max_cost;
   const tk = st.tokens || {}, tokTotal = (tk.prompt || 0) + (tk.completion || 0);
   const kfmt = n => n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n);
-  $("spend").textContent = cost == null ? "–" : "$" + totalCost.toFixed(totalCost < 1 ? 4 : 2);
-  $("spendK").textContent = st.model ? `AI spend · ${st.model}` : "AI spend";
-  $("spendSub").textContent = cost == null ? "this bot reports no spend" :
-    `${st.calls ?? bot.strategist_calls ?? 0} plans · ${ovc.calls || 0} looks · ${as.calls || 0} checks · ${fx.calls || 0} fixes · ${kfmt(tokTotal)} tok`;
-  const pct = cap ? Math.min(100, (cost || 0) / cap * 100) : 0;
-  $("spendFill").style.width = pct + "%"; $("spendFill").classList.toggle("hot", pct >= 80);
+  if (copilot) {
+    const models = Object.entries(copilot.models || {}).map(([model, calls]) => `${model} (${calls})`).join(", ");
+    $("spend").textContent = copilot.credits == null ? "not reported" : Number(copilot.credits).toFixed(6);
+    $("spendK").textContent = "Copilot AI credits";
+    $("spendSub").textContent = `${copilot.api_calls || 0} model calls · ${models || "actual model not reported yet"}`;
+    $("spendFill").parentElement.hidden = true;
+  } else {
+    $("spend").textContent = cost == null ? "–" : "$" + totalCost.toFixed(totalCost < 1 ? 4 : 2);
+    $("spendK").textContent = st.model ? `AI spend · ${st.model}` : "AI spend";
+    $("spendSub").textContent = cost == null ? "this bot reports no spend" :
+      `${st.calls ?? bot.strategist_calls ?? 0} plans · ${ovc.calls || 0} looks · ${as.calls || 0} checks · ${fx.calls || 0} fixes · ${kfmt(tokTotal)} tok`;
+    const pct = cap ? Math.min(100, (cost || 0) / cap * 100) : 0;
+    $("spendFill").style.width = pct + "%"; $("spendFill").classList.toggle("hot", pct >= 80);
+    $("spendFill").parentElement.hidden = false;
+  }
 
   $("notice").innerHTML = !d.live && !d.result ? '<div class="note">This bot writes no telemetry, so only what the server logs is shown: commands, budgets, score, stats.</div>'
     : live.stale ? '<div class="note">The bot stopped updating more than 30 s ago. It may have crashed or been stopped.</div>' : "";
@@ -451,6 +587,7 @@ function render(d) {
   else if (tab === "base") { renderBase(d, live, rm); renderUpkeep(live); }
   else if (tab === "ai") renderAI(d, live);
   else if (tab === "loop") renderLoop(d.result ? {} : live);
+  else if (tab === "python") renderPython(d);
   else if (tab === "saves") renderSaves(d, live);
   else renderCommands(d);
   const urgent = ((live.supervisor || {}).alerts || []).filter(a => a.level === "urgent").length;
@@ -548,6 +685,26 @@ function renderOverseer(live) {
 }
 
 function renderAI(d, live) {
+  const botUsage = d.bot && d.bot.copilot_usage;
+  const usage = live.copilot_usage || (botUsage ? { ...botUsage, roles: { bot: botUsage } } : null);
+  const usageRows = $("copilotUsageRows");
+  $("copilotUsageSection").hidden = !usage;
+  if (usage) {
+    const roles = usage.roles || {};
+    const fmtCredits = n => n == null ? "not reported" : Number(n).toFixed(6);
+    const modelNames = role => {
+      const models = Object.entries(role.models || {}).map(([model, calls]) => `${model} (${calls})`);
+      return models.length ? models.map(esc).join(", ")
+        : `actual model not reported yet${role.requested_model ? ` (requested: ${esc(role.requested_model)})` : ""}`;
+    };
+    usageRows.innerHTML = Object.entries(roles).map(([name, role]) =>
+      `<tr><td>${esc(name)}</td><td class="n">${role.api_calls || 0}</td><td class="n">${fmtCredits(role.credits)}</td><td class="a">${modelNames(role)}</td></tr>`
+    ).join("") || '<tr><td colspan="4" class="empty">No Copilot role data.</td></tr>';
+    $("copilotUsageMeta").textContent = `${usage.api_calls || 0} SDK calls · ${fmtCredits(usage.credits)} AI credits`;
+  } else {
+    usageRows.innerHTML = "";
+    $("copilotUsageMeta").textContent = "";
+  }
   renderOverseer(live);
   const st = live.strategist || {};
   $("stratMeta").textContent = st.calls != null ? `${esc(live.strategist_name || "")} · ${st.calls} calls · $${(st.cost_usd || 0).toFixed(3)}` : esc(live.strategist_name || "");
@@ -626,6 +783,62 @@ function renderCommands(d) {
   $("actions").innerHTML = (d.actions || []).slice(0, 80).map(a => `<tr><td class="n">${a.seq}</td><td>${esc(a.type)}</td><td class="a">${esc(a.args)}</td><td class="${a.ok ? "okc" : "badc"}">${a.ok ? "ok" : esc(a.code || "fail")}</td></tr>`).join("");
 }
 
+function drawPythonTrace(calls, loading, error) {
+  if (error) {
+    $("pythonTrace").innerHTML = `<div class="empty">${esc(error)}</div>`;
+    return;
+  }
+  if (!calls.length) {
+    $("pythonTrace").innerHTML = `<div class="empty">${loading ? "Loading Python calls…" : "No recorded Python-to-server calls."}</div>`;
+    return;
+  }
+  const traceElement = $("pythonTrace");
+  const previousScrollTop = traceElement.scrollTop;
+  const openDetails = new Set(Array.from(traceElement.querySelectorAll("details[open]"), detail => detail.dataset.trace));
+  traceElement.innerHTML = calls.slice().reverse().map(call => {
+    const request = call.request || {}, response = call.response || {};
+    const tick = call.tick_after == null ? "" : ` · tick ${esc(call.tick_after)}`;
+    const result = response.ok ? "OK" : (response.code || "failed");
+    return `<div class="card python-call">
+      <div class="h"><span>#${esc(call.seq)} · ${esc(request.type || "request")}${tick}</span><span class="${response.ok ? "okc" : "badc"}">${esc(result)}</span></div>
+      <div class="muted" style="font-size:11px">tick ${esc(call.tick_before ?? "–")} → ${esc(call.tick_after ?? "–")}${call.request_id ? " · request " + esc(call.request_id) : ""}</div>
+      <details data-trace="${esc(call.seq)}:request"><summary>Python request</summary><pre>${esc(JSON.stringify(request, null, 2))}</pre></details>
+      <details data-trace="${esc(call.seq)}:response"><summary>Recorded server response</summary><pre>${esc(JSON.stringify(response, null, 2))}</pre></details>
+    </div>`;
+  }).join("");
+  traceElement.querySelectorAll("details[data-trace]").forEach(detail => {
+    detail.open = openDetails.has(detail.dataset.trace);
+  });
+  traceElement.scrollTop = $("pythonAutoScroll").checked ? 0 : previousScrollTop;
+}
+
+function renderPython(d) {
+  if (pythonTraceState.run !== d.id) {
+    pythonTraceState = { run: d.id, latestSeq: -1, calls: [], loading: false };
+  }
+  const latestSeq = Number(d.calls || 0);
+  const shown = Math.min(latestSeq, pythonTraceState.calls.length);
+  $("pythonTraceNote").textContent = `${shown} shown · ${latestSeq} total · newest first`;
+  if (pythonTraceState.loading || pythonTraceState.latestSeq >= latestSeq) return;
+
+  const runId = d.id;
+  pythonTraceState.loading = true;
+  if (!pythonTraceState.calls.length) drawPythonTrace([], true, "");
+  getJSON(`/api/runs/${encodeURIComponent(runId)}/python`).then(trace => {
+    if (current !== runId || pythonTraceState.run !== runId) return;
+    pythonTraceState.calls = trace.calls || [];
+    pythonTraceState.latestSeq = trace.latest_seq ?? latestSeq;
+    $("pythonTraceNote").textContent = `${pythonTraceState.calls.length} shown · ${latestSeq} total · newest first`;
+    drawPythonTrace(pythonTraceState.calls, false, "");
+  }).catch(error => {
+    if (current !== runId || pythonTraceState.run !== runId) return;
+    pythonTraceState.latestSeq = latestSeq;
+    drawPythonTrace(pythonTraceState.calls, false, `Could not load Python call trace: ${error.message}`);
+  }).finally(() => {
+    if (pythonTraceState.run === runId) pythonTraceState.loading = false;
+  });
+}
+
 const STEPS = ["design", "unlock", "make", "plates", "smelt", "build", "connect", "remove", "research", "wait"];
 const FSTEPS = ["coal", "sites", "power", "labs", "courier"];
 const SVGNS = "http://www.w3.org/2000/svg";
@@ -696,7 +909,13 @@ function drawMap(d, live) {
 
 async function tick() {
   if (document.hidden || !current) return;
-  try { render(await getJSON("/api/runs/" + current)); } catch { $("status").textContent = "no data"; }
+  try {
+    const [run, upgrades] = await Promise.all([
+      getJSON("/api/runs/" + current), getJSON("/api/upgrades"),
+    ]);
+    render(run);
+    renderUpgrades(upgrades.alerts || []);
+  } catch { $("status").textContent = "no data"; }
 }
 $("run").addEventListener("change", e => { current = e.target.value; location.hash = current; tick(); });
 window.addEventListener("hashchange", () => { current = location.hash.slice(1); loadRuns().then(tick); });
