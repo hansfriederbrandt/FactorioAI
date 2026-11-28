@@ -38,6 +38,12 @@ Check the relay before going live: `uv run --no-sync python stream/relay.py --ch
 ## Copilot review and monitor approvals
 
 Every hour Copilot reads a review packet of the run (`runs/watch/reviews/`) and answers ok, unsure, problems or stuck.
+All Copilot requests use the SDK-supported `auto` model unless `--model` explicitly overrides it.
+The review schedule continues for the latest run even if the bot or stream is stopped. If no run exists, the watchdog
+waits for the next run instead of reviewing an empty run.
+
+For a local run with no OBS stream, start it with:
+`uv run --no-sync python stream/watchdog.py --no-stream --no-client --no-game`
 
 - **ok:** nothing happens.
 - **unsure:** Copilot looks again after 20 minutes.

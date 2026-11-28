@@ -148,11 +148,27 @@ raise SystemExit(asyncio.run(main()))
         "--bot", "brain",
         "--strategist", "openai",
         "--provider", $provider,
+        "--model", "auto",
         "--overseer-effort", "none",
         "--watch", "$spectatorWaitSeconds",
         "--monitor", "$monitorPort"
     )
     $process = Start-Process -FilePath $uv.Source -ArgumentList $runArgs -WorkingDirectory $repoRoot -NoNewWindow -PassThru
+    $watchdogRunning = Get-NetTCPConnection -LocalPort 8740 -State Listen -ErrorAction SilentlyContinue
+    if (-not $watchdogRunning) {
+        $watchdogArgs = @(
+            "run", "--no-sync", "python", "stream/watchdog.py",
+            "--no-stream",
+            "--no-client",
+            "--no-game",
+            "--model", "auto"
+        )
+        Start-Process -FilePath $uv.Source -ArgumentList $watchdogArgs -WorkingDirectory $repoRoot -NoNewWindow
+        Write-Host "Watchdog gestartet (stündliche Prüfungen auch ohne Stream): http://127.0.0.1:8740"
+    }
+    else {
+        Write-Host "Watchdog läuft bereits auf Port 8740."
+    }
 
     $monitorOpened = $false
     $monitorDeadline = (Get-Date).AddMinutes(5)

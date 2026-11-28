@@ -45,8 +45,8 @@ uv run python -m arena.cli local-run --backend factorio --task freeplay-green --
 ```
 
 Copilot usage is charged against the signed-in account's Copilot allowance/AI credits. The bot cannot apply
-its USD `--max-cost` cap to Copilot; configure an AI credits budget in GitHub. Copilot uses its `auto` model
-selection for the brain roles and does not support the overseer's reasoning-effort setting. It is not supported
+its USD `--max-cost` cap to Copilot; configure an AI credits budget in GitHub. Copilot uses its SDK-supported `auto`
+model selection for the brain roles and does not support the overseer's reasoning-effort setting. It is not supported
 for the crew model roles. The monitor reports SDK-measured AI credits and models by role for new runs; runs made
 before this telemetry was added have no historical Copilot usage data.
 

@@ -77,6 +77,22 @@ def test_a_clean_hour_has_no_findings(tmp_path):
     assert w.packet(d, 3600, None)["findings"] == []
 
 
+def test_watchdog_keeps_a_stopped_run_reviewable(tmp_path):
+    import watchdog as w
+
+    d = tmp_path / "20261128-145600-stopped"
+    d.mkdir()
+    (d / "result.json").write_text(json.dumps({"end_reason": "stopped"}), encoding="utf-8")
+
+    class LatestRuns:
+        def latest(self):
+            return d
+
+    dog = w.Watchdog.__new__(w.Watchdog)
+    dog.runs = LatestRuns()
+    assert dog.playing_run() == d
+
+
 def test_copilot_review_tools_are_read_only_and_fixer_edits_are_scoped(tmp_path):
     import watchdog as w
 

@@ -848,7 +848,8 @@ def _restore_copilot_changes(root: Path, state: dict) -> None:
 def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
                 state: dict | None = None) -> dict:
     """Run Copilot through the project's authenticated adapter and narrowly scoped custom tools."""
-    from bots.openai_bot import make_client, parse_args
+    from bots.openai_bot import PROVIDERS, make_client, parse_args
+    model = model or PROVIDERS["copilot"]["model"]
 
     state = state if state is not None else {"originals": {}, "changed": set(),
                                              "tests_run": False, "tests_passed": False}
@@ -866,7 +867,7 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
             {"role": "user", "content": prompt},
         ]
         for _ in range(24):
-            response = client.chat.completions.create(model=model or "auto", messages=messages, tools=tools,
+            response = client.chat.completions.create(model=model, messages=messages, tools=tools,
                                                       tool_choice="auto", parallel_tool_calls=False)
             message = response.choices[0].message
             calls = list(message.tool_calls or [])
@@ -1053,8 +1054,9 @@ class Watchdog:
         self.prev: dict[str, dict] = {}          # run id -> the packet of its previous review
 
     def playing_run(self) -> Path | None:
+        """The latest run, even if its bot is stopped or has written a result."""
         d = self.runs.latest()
-        return d if d and not (d / "result.json").exists() else None
+        return d
 
     def review(self, alert: bool = True) -> str:
         d = self.playing_run()
@@ -1571,6 +1573,8 @@ class Watchdog:
     def loop(self) -> None:
         self.next_check = time.time() + (0 if self.a.now else self.a.interval * 60)
         log(f"watchdog: reviews every {self.a.interval} min while the stream is live")
+        if self.a.no_stream:
+            log("watchdog: no-stream mode; reviews the latest run even when it is stopped")
         stats()                                     # first start: the stream's counters begin now (run #1)
         if not obs_streaming():                     # off air: nothing from an earlier session should still run
             self.clean_strays()
@@ -1580,10 +1584,11 @@ class Watchdog:
         live, live_at, keeper, kept_at = False, 0.0, ClientKeeper(), 0.0
         while True:
             try:
-                self.follow_schedule()
+                if not self.a.no_stream:
+                    self.follow_schedule()
                 self.handle_replies()                       # your answers are handled even off-stream
                 if time.time() - live_at > 30:
-                    live, live_at = bool(obs_streaming()) or self.a.always, time.time()
+                    live, live_at = bool(obs_streaming()) or self.a.always or self.a.no_stream, time.time()
                     if live and not port_open(8730):
                         self.ensure_monitor()               # live but the overlay's server is gone: bring it back
                 if (live or self.a.keep_client) and not self.a.no_client and time.time() - kept_at > 15:
@@ -1594,7 +1599,10 @@ class Watchdog:
                         keeper.tick(self.runs)              # reconnect the game client after a server restart
                     else:
                         live = False
-                if not live:                                # automation only reviews while the stream is live:
+                run_exists = self.playing_run() is not None
+                if not live and not run_exists and not self.a.always:
+                    # No stream and no run to inspect: wait for the next stream/run instead of calling
+                    # Copilot and reporting "no run is playing" every interval.
                     self.next_check = max(self.next_check, time.time() + self.a.interval * 60)  # first one an hour in
                 elif time.time() >= self.next_check:
                     v = self.review()
@@ -1742,7 +1750,7 @@ def serve_api(port: int, wd: "Watchdog | None" = None, host: str = "127.0.0.1") 
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Hourly Copilot review of the live run, with monitor approvals.")
+    p = argparse.ArgumentParser(description="Hourly Copilot review of the run, including stopped runs, with monitor approvals.")
     p.add_argument("--interval", type=float, default=60, help="minutes between reviews (60)")
     p.add_argument("--unsure-interval", type=float, default=20, help="minutes to the next review after 'unsure'")
     p.add_argument("--model", help="Copilot model (default: auto)")
@@ -1754,6 +1762,8 @@ def main() -> None:
     p.add_argument("--packet", action="store_true", help="print the next review packet and exit")
     p.add_argument("--check-now", action="store_true", help="one review now, print the verdict, never alert")
     p.add_argument("--always", action="store_true", help="review even while the stream is off")
+    p.add_argument("--no-stream", action="store_true",
+                   help="run the watchdog without OBS/stream scheduling; review stopped and running runs")
     p.add_argument("--keep-client", action="store_true",
                    help="keep the Factorio client connected even while the stream is off (default: only while live)")
     p.add_argument("--no-client", action="store_true", help="never start or restart the Factorio client")
