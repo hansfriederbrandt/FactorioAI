@@ -1,5 +1,6 @@
 """The OpenAI/Ollama bot's loop, driven by a fake model: no API key, no network, no cost."""
 
+import asyncio
 import json
 
 import pytest
@@ -103,6 +104,127 @@ def test_model_outage_still_ends_the_run(http, token):
     assert result["status"] == "finished"
     assert result["bot"]["stop"] == "model_error"
     assert "ollama down" in result["bot"]["errors"][0]
+
+
+def test_copilot_history_and_terminal_tools_preserve_arena_dispatch():
+    system, prompt = openai_bot._copilot_messages([
+        {"role": "system", "content": "System rules"},
+        {"role": "user", "content": "Start"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_1", "function": {"name": "observe", "arguments": '{"radius":5}'}}],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": '{"ok":true}'},
+    ])
+    assert system == "System rules"
+    assert "User:\nStart" in prompt
+    assert "Assistant called observe" in prompt
+    assert 'Result of observe:\n{"ok":true}' in prompt
+
+    class FakeTool:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class FakeToolResult:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class Invocation:
+        tool_call_id = "call_2"
+        arguments = {"radius": 7}
+
+    captured = []
+    spec = {"function": {"name": "observe", "description": "Look around",
+                         "parameters": {"type": "object", "properties": {"radius": {"type": "integer"}}}}}
+    tools = openai_bot._copilot_tools([spec], captured, FakeTool, FakeToolResult)
+    assert tools[0].is_terminal is True and tools[0].skip_permission is True
+    assert tools[0].parameters == spec["function"]["parameters"]
+    assert tools[0].handler(Invocation()).text_result_for_llm
+    assert [(call.id, call.name, call.raw_args) for call in captured] == [
+        ("call_2", "observe", {"radius": 7})]
+
+
+def test_copilot_adapter_returns_captured_calls_to_arena_loop():
+    class FakeTool:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class FakeToolResult:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class FakeToolSet:
+        def add_custom(self, name):
+            self.name = name
+            return self
+
+    class Invocation:
+        tool_call_id = "sdk_call"
+        arguments = {"radius": 9}
+
+    class FakeSession:
+        session_id = "session"
+
+        async def send_and_wait(self, prompt, timeout):
+            assert "User:\nStart" in prompt
+            tool = options["tools"]["definitions"][0]
+            tool.handler(Invocation())
+            return NS(data=NS(content=""))
+
+        async def disconnect(self):
+            self.disconnected = True
+
+    class FakeClient:
+        async def create_session(self, **kwargs):
+            nonlocal options
+            options = kwargs
+            return session
+
+        async def delete_session(self, session_id):
+            self.deleted_session = session_id
+
+    session = FakeSession()
+    options = {}
+    adapter = object.__new__(openai_bot.CopilotAdapter)
+    adapter._client = FakeClient()
+    adapter._tool_set_type = FakeToolSet
+    adapter._tool_type = FakeTool
+    adapter._tool_result_type = FakeToolResult
+    result = asyncio.run(adapter._create(
+        "auto",
+        [{"role": "system", "content": "System rules"}, {"role": "user", "content": "Start"}],
+        [{"function": {"name": "observe", "description": "Look around",
+                       "parameters": {"type": "object", "properties": {}}}}],
+        False,
+    ))
+    assert options["model"] == "auto"
+    assert options["inference"] == {"allow_multiple_tool_calls": False}
+    assert options["tools"]["available_tools"].name == "*"
+    assert options["tools"]["definitions"][0].is_terminal is True
+    assert result.choices[0].message.tool_calls[0].id == "sdk_call"
+    assert result.choices[0].message.tool_calls[0].function.name == "observe"
+    assert json.loads(result.choices[0].message.tool_calls[0].function.arguments) == {"radius": 9}
+    assert session.disconnected is True
+    assert adapter._client.deleted_session == "session"
+
+
+def test_copilot_provider_does_not_claim_cost_tracking(http, token):
+    run, task, constants = level1(http, token)
+    model = FakeModel([reply(calls=[tool_call(1, "end_run", {})])])
+    model.supports_cost_estimate = False
+    model.script[0].usage = None
+    result = openai_bot.play(run, task, constants, model, "auto", log=lambda *a: None)
+    assert result["bot"]["stop"] == "end_run"
+    assert result["bot"]["cost_usd"] is None
+    assert result["bot"]["prompt_tokens"] is None
+
+
+def test_copilot_rejects_unavailable_usd_cost_cap(http, token):
+    run, task, constants = level1(http, token)
+    model = FakeModel([])
+    model.supports_cost_estimate = False
+    with pytest.raises(ValueError, match="USD cost caps are unavailable for Copilot"):
+        openai_bot.play(run, task, constants, model, "auto", max_cost_usd=1,
+                        log=lambda *a: None)
 
 
 def test_strict_tools_follow_openai_rules(settings):

@@ -43,6 +43,17 @@ def cmd_eval_seeds(args) -> None:
 
 def cmd_local_run(args) -> None:
     """Run the scripted bot for the task (automation_bot or scripted_bot) through the real gateway code in-process."""
+    if args.provider == "copilot":
+        if args.bot != "openai":
+            raise SystemExit("--provider copilot is currently supported only with --bot openai")
+        if args.api is not None:
+            raise SystemExit("--api selects an OpenAI API and does not apply to Copilot")
+        if args.reasoning_effort is not None:
+            raise SystemExit("--reasoning-effort is not supported by the Copilot provider")
+        if args.max_cost is not None:
+            raise SystemExit("--max-cost cannot cap Copilot usage; configure a GitHub AI credits budget")
+    max_cost = 5.0 if args.max_cost is None else args.max_cost
+
     from fastapi.testclient import TestClient
     from .controller import RunManager
     from .gateway import create_app
@@ -120,8 +131,13 @@ def cmd_local_run(args) -> None:
                 api = args.api or ("responses" if args.provider == "openai" else "chat")
                 if api == "responses":         # tools and reasoning together (Chat Completions refuses that for some models)
                     llm, effort = openai_bot.ResponsesAdapter(llm, args.reasoning_effort or "low"), None
-                print(f"model {model} ({api} API, reasoning {args.reasoning_effort or ('low' if api == 'responses' else 'default')}), "
-                      f"cost cap ${args.max_cost}, up to {args.max_turns} turns", flush=True)
+                if args.provider == "copilot":
+                    print(f"model {model} (Copilot SDK, signed-in Copilot account; no USD estimate or cap; "
+                          f"up to {args.max_turns} turns)", flush=True)
+                else:
+                    print(f"model {model} ({api} API, reasoning "
+                          f"{args.reasoning_effort or ('low' if api == 'responses' else 'default')}), "
+                          f"cost cap ${max_cost}, up to {args.max_turns} turns", flush=True)
                 tfile = open(s.runs_dir / session.id / "transcript.jsonl", "a", encoding="utf-8")
 
                 def note(entry: dict) -> None:            # what the model wrote and called, turn by turn
@@ -129,11 +145,15 @@ def cmd_local_run(args) -> None:
                     tfile.flush()
                 try:
                     result = openai_bot.play(run, session.task.public(), client.rules()["constants"], llm, model,
-                                             max_turns=args.max_turns, max_cost_usd=args.max_cost,
+                                             max_turns=args.max_turns,
+                                             max_cost_usd=None if args.provider == "copilot" else max_cost,
                                              reasoning_effort=effort, log=lambda *a: print(*a, flush=True),
                                              transcript=note, confirm_early_end=0.25)
                 finally:
                     tfile.close()
+                    close = getattr(llm, "close", None)
+                    if close:
+                        close()
             elif args.bot == "brain":
                 from brain.bot import play as brain_play  # type: ignore
                 from brain.brain import LLMStrategist  # type: ignore
@@ -144,15 +164,15 @@ def cmd_local_run(args) -> None:
                     load_env()
                     model = args.model or "gpt-6.1-terra"
                     strategist = LLMStrategist(openai_bot.make_client(args.provider, None, None), model,
-                                               session.task.public(), max_cost_usd=args.max_cost,
+                                               session.task.public(), max_cost_usd=max_cost,
                                                log=lambda *a: print(*a, flush=True))
-                    print(f"brain bot, strategist {model}, cost cap ${args.max_cost}", flush=True)
+                    print(f"brain bot, strategist {model}, cost cap ${max_cost}", flush=True)
                 designer = None
                 if args.placer != "search" or args.designer_model:
                     from fab.bench import make_designer  # type: ignore
                     designer = make_designer(args.designer_model or "gpt-6.1-sol",
                                              None if args.designer_effort == "none" else args.designer_effort,
-                                             args.designer_max_cost or args.max_cost, args.provider)
+                                             args.designer_max_cost or max_cost, args.provider)
                     print(f"factory chiplets: placer {args.placer}, designer {designer.model} "
                           f"(reasoning {designer.effort}), cost cap ${designer.max_cost}", flush=True)
                 assessor = None
@@ -194,7 +214,7 @@ def cmd_local_run(args) -> None:
                         from fab.bench import make_designer  # type: ignore
                         designer = make_designer(args.designer_model or "gpt-6.1-sol",
                                                  None if args.designer_effort == "none" else args.designer_effort,
-                                                 args.designer_max_cost or args.max_cost, args.provider)
+                                                 args.designer_max_cost or max_cost, args.provider)
                     chiplets = ChipletDesigner(designer, mode=args.designs, log=lambda *a: print(*a, flush=True))
                     placer = "llm"                        # factory floors: the designer first too
                     print(f"designs: {args.designs} (steam stations and factory floors drawn by {designer.model} "
@@ -232,8 +252,8 @@ def cmd_local_run(args) -> None:
                     load_env()
                     model = args.model or "gpt-6.1-terra"
                     director = crew_bot.LLMDirector(openai_bot.make_client(args.provider, None, None), model,
-                                                    max_cost_usd=args.max_cost, log=print)
-                    print(f"crew bot, director {model}, cost cap ${args.max_cost}", flush=True)
+                                                    max_cost_usd=max_cost, log=print)
+                    print(f"crew bot, director {model}, cost cap ${max_cost}", flush=True)
                 designer = None
                 if args.placer != "search":
                     import openai_bot  # type: ignore
@@ -242,10 +262,10 @@ def cmd_local_run(args) -> None:
                     load_env()
                     designer = LLMDesigner(openai_bot.make_client(args.provider, None, None),
                                            args.designer_model or args.model or "gpt-6.1-terra",
-                                           max_cost_usd=args.designer_max_cost or args.max_cost,
+                                           max_cost_usd=args.designer_max_cost or max_cost,
                                            reasoning_effort=None if args.designer_effort == "none"
                                            else args.designer_effort)
-                    print(f"factory layouts: {args.placer}, designer {designer.model}, cost cap ${args.max_cost}",
+                    print(f"factory layouts: {args.placer}, designer {designer.model}, cost cap ${max_cost}",
                           flush=True)
                 result = crew_bot.play(run, director, log=lambda *a: print(*a, flush=True),
                                        placer="best" if args.placer == "fallback" else args.placer,
@@ -445,7 +465,7 @@ def main(argv: list[str] | None = None) -> None:
                    help="factorio only: print the spectator port and wait this long before the bot plays")
     p.add_argument("--speed", type=float, help="game speed while time runs (default: factorio.advance_speed)")
     p.add_argument("--bot", choices=["scripted", "openai", "crew", "brain", "atlas"], default="scripted",
-                   help="scripted = the task's scripted baseline; openai = bots/openai_bot.py (bills your key); "
+                   help="scripted = the task's scripted baseline; openai = bots/openai_bot.py (uses --provider); "
                         "crew = bots/crew_bot.py, a director that plans + a scripted crew that builds (realtime)")
     p.add_argument("--strategist", choices=["scripted", "openai"], default="scripted",
                    help="brain bot: who plans; openai uses --model and --max-cost (bills your key)")
@@ -495,9 +515,11 @@ def main(argv: list[str] | None = None) -> None:
                         "(the stream, test games, both checkouts; default $FACTORIOAI_DAILY_CAP or 20). Past 75%% "
                         "the overseer slows and layouts go by search; past 100%% every part plays on its rules. "
                         "0: no daily cap")
-    p.add_argument("--provider", default="openai", help="openai bot: openai | ollama | ollama-cloud")
+    p.add_argument("--provider", choices=["openai", "ollama", "ollama-cloud", "copilot"], default="openai",
+                   help="openai bot provider; copilot uses your signed-in GitHub Copilot account")
     p.add_argument("--model", help="openai bot: model name (default: the provider's default)")
-    p.add_argument("--max-cost", type=float, default=5.0, help="openai bot: stop before the bill passes this (USD)")
+    p.add_argument("--max-cost", type=float,
+                   help="openai bot: stop before the API bill passes this (USD); unavailable with Copilot")
     p.add_argument("--max-turns", type=int, default=1000, help="openai bot: turn limit")
     p.add_argument("--reasoning-effort", choices=["none", "minimal", "low", "medium", "high", "xhigh"])
     p.add_argument("--api", choices=["chat", "responses"],

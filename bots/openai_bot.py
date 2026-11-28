@@ -1,10 +1,11 @@
-"""LLM test bot for OpenAI-compatible APIs: OpenAI, Ollama (local or cloud), and others.
+"""LLM test bot for OpenAI-compatible APIs and GitHub Copilot.
 
 Same rules, tools and prompt as the Claude bot (llm_common.py), so the scores are
-comparable. It speaks the Chat Completions API through the `openai` package, which
-Ollama, LM Studio, vLLM, OpenRouter and similar servers also accept.
+comparable. OpenAI-compatible providers use the Chat Completions API through the
+`openai` package. Copilot uses the official Copilot SDK and your signed-in account.
 
     pip install openai          # or: uv sync --extra openai
+    uv sync --extra copilot     # Copilot SDK; sign in with `copilot` first
 
     # OpenAI
     export OPENAI_API_KEY=sk-...
@@ -18,6 +19,9 @@ Ollama, LM Studio, vLLM, OpenRouter and similar servers also accept.
     # Ollama cloud
     export OLLAMA_API_KEY=...
     python bots/openai_bot.py --provider ollama-cloud --model gpt-oss:120b --token fa_...
+
+    # GitHub Copilot (sign in with `copilot`; no API key)
+    python bots/openai_bot.py --provider copilot --max-turns 50 --token fa_...
 
     # Anything else that speaks the OpenAI API
     python bots/openai_bot.py --base-url http://host:port/v1 --api-key-env MY_KEY --model name ...
@@ -41,12 +45,15 @@ tools is nudged a few times before the run is ended.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import re
-from types import SimpleNamespace
 import sys
+import threading
 from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -59,6 +66,7 @@ PROVIDERS: dict[str, dict[str, Any]] = {
     "openai": {"base_url": None, "key_env": "OPENAI_API_KEY", "model": "gpt-6.1-terra"},
     "ollama": {"base_url": "http://localhost:11434/v1", "key_env": None, "model": "qwen3:8b"},
     "ollama-cloud": {"base_url": "https://ollama.com/v1", "key_env": "OLLAMA_API_KEY", "model": "gpt-oss:120b"},
+    "copilot": {"base_url": None, "key_env": None, "model": "auto"},
 }
 
 # USD per 1M tokens: (input, cached input, output). Reasoning tokens are billed as output.
@@ -177,6 +185,10 @@ class ResponsesAdapter:
 
 
 def make_client(provider: str, base_url: str | None, api_key: str | None):
+    if provider == "copilot":
+        if base_url or api_key:
+            raise ValueError("Copilot authentication uses your signed-in account, not an API key or base URL")
+        return CopilotAdapter()
     import openai  # imported here so the tests can run without the package
 
     cfg = PROVIDERS.get(provider, {})
@@ -197,6 +209,159 @@ class Call:
     raw_args: Any
 
 
+def _copilot_messages(messages: list[dict]) -> tuple[str, str]:
+    """Translate the existing role-based history into a Copilot SDK system prompt and user prompt."""
+    system, conversation, tool_names = [], [], {}
+    for message in messages:
+        role = message["role"]
+        content = message.get("content") or ""
+        if role == "system":
+            system.append(content)
+        elif role == "assistant":
+            if content:
+                conversation.append(f"Assistant:\n{content}")
+            for call in message.get("tool_calls") or []:
+                fn = call["function"]
+                tool_names[call["id"]] = fn["name"]
+                conversation.append(f"Assistant called {fn['name']} with {fn['arguments']}")
+        elif role == "tool":
+            name = tool_names.get(message.get("tool_call_id"), "tool")
+            conversation.append(f"Result of {name}:\n{content}")
+        else:
+            conversation.append(f"User:\n{content}")
+    return "\n\n".join(system), "\n\n".join(conversation)
+
+
+def _copilot_tools(tool_specs: list[dict], calls: list[Call], tool_type, result_type) -> list:
+    """Create terminal SDK tools that return proposed calls to the existing arena loop."""
+    out = []
+    for spec in tool_specs:
+        fn = spec["function"]
+        name = fn["name"]
+
+        def capture(invocation, name=name):
+            args = invocation.arguments
+            calls.append(Call(invocation.tool_call_id or None, name, {} if args is None else args))
+            return result_type(text_result_for_llm="The arena controller will process this action.")
+
+        out.append(tool_type(
+            name=name,
+            description=fn.get("description", ""),
+            parameters=fn["parameters"],
+            handler=capture,
+            skip_permission=True,
+            is_terminal=True,
+        ))
+    return out
+
+
+class CopilotAdapter:
+    """Present Copilot SDK custom-tool requests through the chat interface used by play()."""
+
+    supports_cost_estimate = False
+
+    def __init__(self):
+        try:
+            from copilot import CopilotClient, RuntimeConnection, ToolSet
+            from copilot.tools import Tool, ToolResult
+        except ImportError as exc:
+            raise RuntimeError("Copilot support requires `uv sync --extra copilot`.") from exc
+
+        self._tool_set_type = ToolSet
+        self._tool_type = Tool
+        self._tool_result_type = ToolResult
+        runtime_dir = Path.home() / ".factorioai" / "copilot-sdk"
+        runtime = RuntimeConnection.for_default(base_directory=str(runtime_dir))
+        self._client = CopilotClient(mode="empty", runtime=runtime)
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._serve_loop, name="copilot-sdk", daemon=True)
+        self._thread.start()
+        self._closed = False
+        try:
+            self._submit(self._client.start())
+        except Exception:
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._thread.join()
+            raise
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+    def _serve_loop(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_forever()
+        self._loop.close()
+
+    def _submit(self, awaitable):
+        if self._closed:
+            raise RuntimeError("Copilot client is closed")
+        future = asyncio.run_coroutine_threadsafe(awaitable, self._loop)
+        return future.result()
+
+    async def _create(self, model: str, messages: list[dict], tools: list[dict],
+                      parallel_tool_calls: bool):
+        system, prompt = _copilot_messages(messages)
+        calls: list[Call] = []
+        sdk_tools = _copilot_tools(tools, calls, self._tool_type, self._tool_result_type)
+        session = await self._client.create_session(
+            model=model,
+            system_message={"mode": "append", "content": system},
+            inference={"allow_multiple_tool_calls": parallel_tool_calls},
+            tools={
+                "available_tools": self._tool_set_type().add_custom("*"),
+                "definitions": sdk_tools,
+            },
+        )
+        try:
+            response = await session.send_and_wait(prompt, timeout=120.0)
+            content = getattr(getattr(response, "data", None), "content", None) or ""
+        finally:
+            try:
+                await session.disconnect()
+            finally:
+                await self._client.delete_session(session.session_id)
+        tool_calls = [
+            SimpleNamespace(
+                id=call.id,
+                type="function",
+                function=SimpleNamespace(
+                    name=call.name,
+                    arguments=call.raw_args if isinstance(call.raw_args, str) else json.dumps(call.raw_args),
+                ),
+            )
+            for call in calls
+        ]
+        message = SimpleNamespace(content=content, tool_calls=tool_calls or None)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=message, finish_reason="tool_calls" if tool_calls else "stop")],
+            usage=None,
+        )
+
+    def create(self, model: str, messages: list[dict], tools: list[dict] = (),
+               tool_choice: str = "auto", **extra):
+        if self._closed:
+            raise RuntimeError("Copilot client is closed")
+        if tool_choice != "auto":
+            raise ValueError("Copilot provider supports only tool_choice='auto'")
+        if extra.get("reasoning_effort"):
+            raise ValueError("Copilot provider does not support --reasoning-effort in this bot")
+        unsupported = set(extra) - {"parallel_tool_calls", "reasoning_effort"}
+        if unsupported:
+            raise TypeError(f"unsupported Copilot request options: {sorted(unsupported)}")
+        return self._submit(self._create(
+            model, messages, list(tools), bool(extra.get("parallel_tool_calls", True))))
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        try:
+            self._submit(self._client.stop())
+        finally:
+            self._closed = True
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._thread.join(timeout=15)
+            if self._thread.is_alive():
+                raise TimeoutError("Copilot SDK runtime did not stop within 15 seconds")
+
+
 @dataclass
 class Stats:
     memory: str = ""
@@ -206,11 +371,11 @@ class Stats:
     skipped_calls: int = 0
     text_calls: int = 0
     nudges: int = 0
-    prompt_tokens: int = 0
-    cached_tokens: int = 0
-    completion_tokens: int = 0
-    largest_prompt: int = 0
-    cost_usd: float = 0.0
+    prompt_tokens: int | None = 0
+    cached_tokens: int | None = 0
+    completion_tokens: int | None = 0
+    largest_prompt: int | None = 0
+    cost_usd: float | None = 0.0
     stop: str = ""
     errors: list[str] = field(default_factory=list)
 
@@ -273,6 +438,10 @@ def play(run: Run, task: dict, constants: dict, client, model: str, strict: bool
     confirm_early_end: an end_run while more than this share of the ticks is left is answered with a
     reminder; the model has to call end_run again to really end."""
     end_warned = False
+    if max_cost_usd is not None and not getattr(client, "supports_cost_estimate", True):
+        raise ValueError("USD cost caps are unavailable for Copilot; configure a GitHub AI credits budget instead")
+    if strict and not getattr(client, "supports_cost_estimate", True):
+        raise ValueError("strict OpenAI tool mode is unavailable for Copilot")
     if max_cost_usd is not None and model not in PRICES:
         raise ValueError(f"no price known for {model}; add it to PRICES to use a cost cap")
     compact = memory == "compact"
@@ -288,6 +457,9 @@ def play(run: Run, task: dict, constants: dict, client, model: str, strict: bool
     history: list[dict] = list(head)            # full mode
     turns: list[list[dict]] = []                # compact mode: one list of messages per turn
     stats, idle = Stats(memory=memory), 0
+    if not getattr(client, "supports_cost_estimate", True):
+        stats.prompt_tokens = stats.cached_tokens = stats.completion_tokens = stats.largest_prompt = None
+        stats.cost_usd = None
 
     def request() -> list[dict]:
         if not compact:
@@ -322,13 +494,14 @@ def play(run: Run, task: dict, constants: dict, client, model: str, strict: bool
                                                       tool_choice="auto", **extra)
             usage = getattr(resp, "usage", None)
             if usage:
-                stats.prompt_tokens += usage.prompt_tokens or 0
-                stats.completion_tokens += usage.completion_tokens or 0
-                stats.largest_prompt = max(stats.largest_prompt, usage.prompt_tokens or 0)
+                stats.prompt_tokens = (stats.prompt_tokens or 0) + (usage.prompt_tokens or 0)
+                stats.completion_tokens = (stats.completion_tokens or 0) + (usage.completion_tokens or 0)
+                stats.largest_prompt = max(stats.largest_prompt or 0, usage.prompt_tokens or 0)
                 details = getattr(usage, "prompt_tokens_details", None)
-                stats.cached_tokens += (getattr(details, "cached_tokens", 0) or 0) if details else 0
+                stats.cached_tokens = (stats.cached_tokens or 0) + (
+                    (getattr(details, "cached_tokens", 0) or 0) if details else 0)
                 total = cost_usd(model, stats.prompt_tokens, stats.cached_tokens, stats.completion_tokens)
-                if total is not None:
+                if total is not None and stats.cost_usd is not None:
                     last_turn_cost, stats.cost_usd = total - stats.cost_usd, total
             msg = resp.choices[0].message
             content = msg.content or ""
@@ -412,13 +585,15 @@ def play(run: Run, task: dict, constants: dict, client, model: str, strict: bool
                 history.extend(turn)
                 trim_history(history, keep_full)
             if transcript:
-                transcript({"turn": stats.turns, "text": content[:2000], "cost_usd": round(stats.cost_usd, 4),
+                transcript({"turn": stats.turns, "text": content[:2000],
+                            "cost_usd": round(stats.cost_usd, 4) if stats.cost_usd is not None else None,
                             "calls": [{"name": c.name, "args": c.raw_args if isinstance(c.raw_args, str)
                                        else json.dumps(c.raw_args)} for c in calls],
                             "results": [m["content"][:300] for m in turn if m.get("role") == "tool" or m.get("_result")]})
             b = run.budgets
+            spend = f"${stats.cost_usd:.2f}" if stats.cost_usd is not None else "Copilot credits via GitHub"
             log(f"turn {stats.turns}: {', '.join(c.name for c in calls)} | actions left {b.get('actions_left')}, "
-                f"ticks left {b.get('ticks_left')}, points {ledger.score} | ${stats.cost_usd:.2f}")
+                f"ticks left {b.get('ticks_left')}, points {ledger.score} | {spend}")
             if ended:
                 stats.stop = "end_run"
                 break
@@ -433,7 +608,8 @@ def play(run: Run, task: dict, constants: dict, client, model: str, strict: bool
         log("model call failed:", repr(e)[:300])
 
     result = finish(run, task)
-    stats.cost_usd = round(stats.cost_usd, 4)
+    if stats.cost_usd is not None:
+        stats.cost_usd = round(stats.cost_usd, 4)
     result["bot"] = {"model": model, **vars(stats)}
     return result
 
@@ -462,6 +638,18 @@ def main() -> None:
                     help="OpenAI API to call (default: responses for --provider openai, chat otherwise)")
     args = ap.parse_args()
 
+    if args.provider == "copilot":
+        if args.base_url or args.api_key_env:
+            ap.error("--base-url and --api-key-env do not apply to Copilot")
+        if args.api is not None:
+            ap.error("--api selects an OpenAI API and does not apply to Copilot")
+        if args.reasoning_effort is not None:
+            ap.error("--reasoning-effort is not supported by the Copilot provider")
+        if args.strict:
+            ap.error("--strict is an OpenAI tool option and does not apply to Copilot")
+        if args.max_cost is not None:
+            ap.error("--max-cost cannot cap Copilot usage; configure a GitHub AI credits budget")
+
     from dotenv_lite import load_env
     load_env()                                   # OPENAI_API_KEY etc. from the project's .env
     api_key = None
@@ -478,9 +666,14 @@ def main() -> None:
     task = next(t for t in rules["tasks"] if t["id"] == args.task)
     run = arena.start_run(args.task, args.mode)
     print("run", run.id, run.state.get("map"), "model", model, "memory", args.memory)
-    result = play(run, task, rules["constants"], client, model, strict=args.strict, memory=args.memory,
-                  window=args.window, parallel=args.parallel and not args.strict, max_turns=args.max_turns,
-                  reasoning_effort=effort, max_cost_usd=args.max_cost, confirm_early_end=0.25)
+    try:
+        result = play(run, task, rules["constants"], client, model, strict=args.strict, memory=args.memory,
+                      window=args.window, parallel=args.parallel and not args.strict, max_turns=args.max_turns,
+                      reasoning_effort=effort, max_cost_usd=args.max_cost, confirm_early_end=0.25)
+    finally:
+        close = getattr(client, "close", None)
+        if close:
+            close()
     print(json.dumps(result, indent=2))
 
 

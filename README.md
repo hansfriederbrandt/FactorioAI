@@ -25,7 +25,8 @@ run either continues from its save or restarts, whichever makes for steadier pro
 
 ## Run it
 
-Needs Docker, Python 3.11+, uv and an OpenAI API key for the LLM roles (in `.env`, see `.env.example`).
+Needs Docker, Python 3.11+ and uv. OpenAI-backed LLM roles need an API key in `.env` (see
+`.env.example`); the direct OpenAI bot can also use your signed-in GitHub Copilot account.
 
 ```bash
 uv sync --extra dev --extra openai
@@ -33,6 +34,19 @@ docker pull factoriotools/factorio:2.1.24
 uv run arena local-run --backend factorio --task freeplay-open --bot brain --strategist openai     --placer llm --designer-model gpt-6.1-sol --clock-speed 2 --designs ai --max-cost 5 --overseer-max-cost 10
 uv run arena monitor            # live page and the OBS overlay on http://127.0.0.1:8730
 ```
+
+For the Copilot provider, install its optional SDK and sign in once with Copilot CLI:
+
+```bash
+uv sync --extra copilot
+copilot
+# Sign in to your GitHub account, then exit the CLI.
+uv run python -m arena.cli local-run --backend factorio --task freeplay-green --bot openai --provider copilot --max-turns 50
+```
+
+Copilot usage is charged against the signed-in account's Copilot allowance/AI credits. The bot cannot apply
+its USD `--max-cost` cap to Copilot; use `--max-turns` and configure an AI credits budget in GitHub.
+This provider is currently supported for `--bot openai`, not for the brain/crew model roles.
 
 Watch it in the game: join as a spectator (Factorio 2.1.24, Multiplayer > Connect to `127.0.0.1:34300`, after
 adding your Factorio username to `docker/config/server-whitelist.json`).

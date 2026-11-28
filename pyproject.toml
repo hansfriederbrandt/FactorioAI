@@ -15,6 +15,7 @@ dependencies = [
 dev = ["pytest>=8"]
 llm = ["anthropic>=0.40"]
 openai = ["openai>=1.40"]
+copilot = ["microsoft-copilot-sdk>=2.0.4,<3"]
 
 [project.scripts]
 arena = "arena.cli:main"
