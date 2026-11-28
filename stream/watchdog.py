@@ -1901,7 +1901,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Periodic Copilot review of the run, including stopped runs, with monitor approvals.")
     p.add_argument("--interval", type=float, default=20, help="minutes between reviews (20)")
     p.add_argument("--unsure-interval", type=float, default=20, help="minutes to the next review after 'unsure'")
-    p.add_argument("--model", help="Copilot model (default: fusion)")
+    p.add_argument("--model", help="Copilot model (default: mai-code-2-flash)")
     p.add_argument("--port", type=int, default=8740)
     p.add_argument("--phone-api", action="store_true",
                    help="expose the optional token-authenticated phone API on all network interfaces")

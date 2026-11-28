@@ -66,7 +66,7 @@ PROVIDERS: dict[str, dict[str, Any]] = {
     "openai": {"base_url": None, "key_env": "OPENAI_API_KEY", "model": "gpt-6.1-terra"},
     "ollama": {"base_url": "http://localhost:11434/v1", "key_env": None, "model": "qwen3:8b"},
     "ollama-cloud": {"base_url": "https://ollama.com/v1", "key_env": "OLLAMA_API_KEY", "model": "gpt-oss:120b"},
-    "copilot": {"base_url": None, "key_env": None, "model": "fusion"},
+    "copilot": {"base_url": None, "key_env": None, "model": "mai-code-2-flash"},
 }
 
 # USD per 1M tokens: (input, cached input, output). Reasoning tokens are billed as output.

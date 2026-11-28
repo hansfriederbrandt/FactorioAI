@@ -145,6 +145,10 @@ def test_copilot_history_and_terminal_tools_preserve_arena_dispatch():
         ("call_2", "observe", {"radius": 7})]
 
 
+def test_copilot_sdk_default_is_mai_code_2_flash():
+    assert openai_bot.PROVIDERS["copilot"]["model"] == "mai-code-2-flash"
+
+
 @pytest.mark.parametrize(("model", "fusion_config"), [
     ("auto", None),
     ("fusion", {"capi": {"fusion_tier": "standard"}}),

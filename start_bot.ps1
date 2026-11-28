@@ -154,7 +154,7 @@ raise SystemExit(asyncio.run(main()))
         "--bot", "brain",
         "--strategist", "openai",
         "--provider", $provider,
-        "--model", "fusion",
+        "--model", "mai-code-2-flash",
         "--overseer-effort", "none",
         "--watch", "$spectatorWaitSeconds",
         "--monitor", "$monitorPort"
@@ -168,7 +168,7 @@ raise SystemExit(asyncio.run(main()))
             "--no-client",
             "--no-game",
             "--interval", "20",
-            "--model", "fusion"
+            "--model", "mai-code-2-flash"
         )
         $watchdogProcess = Start-Process -FilePath $pythonExe -ArgumentList $watchdogArgs `
             -WorkingDirectory $repoRoot -NoNewWindow -PassThru
