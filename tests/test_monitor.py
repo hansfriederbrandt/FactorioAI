@@ -43,6 +43,9 @@ def test_monitor_upgrade_render_preserves_details_and_drafts():
     assert 'openDetails.has(detail.dataset.upgradeDetail)' in html
     assert 'textarea.upgrade-reply' in html
     assert 'replyDrafts.get(replyId)' in html
+    assert 'signature === upgradesSignature' in html
+    assert 'window.scrollTo({ top: pageScroll' in html
+    assert 'replacement.focus({ preventScroll: true })' in html
 
 
 def test_python_trace_endpoint_serves_detailed_calls(tmp_path):

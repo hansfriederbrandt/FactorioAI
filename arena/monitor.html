@@ -408,6 +408,7 @@ const PACK = { "automation-science-pack": ["red", "#c0392b"], "logistic-science-
   "production-science-pack": ["purple", "#8e44ad"], "utility-science-pack": ["yellow", "#c9a400"], "military-science-pack": ["grey", "#7f8c8d"], "space-science-pack": ["white", "#bbb"] };
 let current = location.hash.slice(1), runs = [], last = null;
 let pythonTraceState = { run: "", latestSeq: -1, calls: [], loading: false };
+let upgradesSignature = "";
 $("pythonAutoScroll").checked = store.get("monitor.pythonAutoScroll") !== "false";
 $("pythonAutoScroll").addEventListener("change", () => {
   store.set("monitor.pythonAutoScroll", $("pythonAutoScroll").checked);
@@ -440,6 +441,19 @@ async function postJSON(u, body) {
 
 function renderUpgrades(alerts) {
   const relevant = alerts.filter(a => a.run_id === current);
+  const signature = JSON.stringify(relevant);
+  if (signature === upgradesSignature) return;
+  upgradesSignature = signature;
+  const pageScroll = window.scrollY;
+  const upgradeScroll = $("upgradeList").scrollTop;
+  const active = document.activeElement;
+  const activeId = active && active.id;
+  const selectionStart = active && active.selectionStart;
+  const selectionEnd = active && active.selectionEnd;
+  const analysisScroll = new Map(Array.from(
+    $("upgradeList").querySelectorAll(".upgrade-analysis"),
+    element => [element.dataset.upgradeAnalysis, element.scrollTop],
+  ).filter(([id]) => id));
   const openDetails = new Set(Array.from($("upgradeList").querySelectorAll("details[data-upgrade-detail][open]"),
     detail => detail.dataset.upgradeDetail));
   const replyDrafts = new Map(Array.from($("upgradeList").querySelectorAll("textarea.upgrade-reply"),
@@ -475,8 +489,8 @@ function renderUpgrades(alerts) {
         <span class="upgrade-status">${esc(status)} · ${esc(a.created || "")}</span></div>
       <div>${esc(a.summary || "")}</div>
       <details data-upgrade-detail="${esc(a.id)}" style="margin-top:8px"><summary class="muted" style="cursor:pointer">Analysis and proposed changes</summary>
-        <div class="upgrade-analysis">${esc(a.analysis || "No detailed analysis.")}</div>
-        ${a.result ? `<div class="upgrade-analysis">${esc(a.result)}</div>` : ""}
+        <div class="upgrade-analysis" data-upgrade-analysis="${esc(a.id)}">${esc(a.analysis || "No detailed analysis.")}</div>
+        ${a.result ? `<div class="upgrade-analysis" data-upgrade-analysis="${esc(a.id)}-result">${esc(a.result)}</div>` : ""}
       </details>
       ${actions}
     </article>`;
@@ -484,10 +498,27 @@ function renderUpgrades(alerts) {
   $("upgradeList").querySelectorAll("details[data-upgrade-detail]").forEach(detail => {
     detail.open = openDetails.has(detail.dataset.upgradeDetail);
   });
+  $("upgradeList").scrollTop = upgradeScroll;
+  $("upgradeList").querySelectorAll(".upgrade-analysis").forEach(element => {
+    if (analysisScroll.has(element.dataset.upgradeAnalysis))
+      element.scrollTop = analysisScroll.get(element.dataset.upgradeAnalysis);
+  });
   replyDrafts.forEach((value, id) => {
     const textarea = $(id);
     if (textarea) textarea.value = value;
   });
+  if (activeId) {
+    const replacement = $(activeId);
+    if (replacement) {
+      replacement.focus({ preventScroll: true });
+      if (typeof replacement.selectionStart === "number") {
+        const start = Math.min(selectionStart == null ? replacement.value.length : selectionStart, replacement.value.length);
+        const end = Math.min(selectionEnd == null ? start : selectionEnd, replacement.value.length);
+        replacement.setSelectionRange(start, end);
+      }
+    }
+  }
+  window.scrollTo({ top: pageScroll, left: window.scrollX, behavior: "auto" });
   $("upgradeList").querySelectorAll("button[data-upgrade]").forEach(button => {
     button.addEventListener("click", () => replyUpgrade(button));
   });
