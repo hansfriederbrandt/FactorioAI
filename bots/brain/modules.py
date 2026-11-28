@@ -378,6 +378,18 @@ class SteamPower(Module):
         except Exception:  # noqa: BLE001 - the zones are an aid: the nearest water as before
             return None
 
+    @staticmethod
+    def _water_header_full(base: "Base") -> bool:
+        """One offshore pump feeds 20 boilers. Keep tapping the existing header until that capacity is reached,
+        then expand with an independent pump and header rather than adding another crowded station to the first."""
+        boilers = 0
+        for site in base.of("steam_power"):
+            boilers += sum(1 for name, *_ in getattr(site, "entities", ()) if name == "boiler")
+            if not getattr(site, "entities", ()) or not any(name == "boiler"
+                                                           for name, *_ in getattr(site, "entities", ())):
+                boilers += 1
+        return boilers >= 20
+
     def library_template(self, engines: int) -> dict:
         """The hand-made station: parts, the water inlet and the open ports a pipe must stay off."""
         return {"parts": self.station_parts(engines), "inlet": self.INLET,
@@ -441,9 +453,10 @@ class SteamPower(Module):
                         del w.recorder[mark:]
                     pole, tapped, layout = None, None, None
                     w.log(f"[power] tapping failed ({tap_failed}): a pump of its own instead")
-        # the first few stations share a water line; after that each gets its own pump and shore (the ground
-        # around one line fills up, and more pumps cost one offshore pump each), tapping only when no shore fits
-        own_shore_first = len(base.of("steam_power")) >= 3
+        # One offshore pump feeds 20 boilers. Share the first header across up to that capacity, keeping every
+        # later boiler compact and avoiding one pump for every station. When the header is full, establish a
+        # second pump/header and fall back to tapping it if that new shore is too crowded.
+        own_shore_first = self._water_header_full(base)
         if base.of("steam_power") and not own_shore_first:
             tap()
         for water in ([] if pole is not None else waters):

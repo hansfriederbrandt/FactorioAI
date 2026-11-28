@@ -112,6 +112,20 @@ def test_second_power_station_taps_the_first_ones_water_line():
     assert not lay["tiles"] & w.water and not lay["tiles"] & w.used
 
 
+def test_power_expansion_shares_one_header_until_twenty_boilers():
+    from brain.modules import Base, Site, SteamPower
+
+    base = Base()
+    for _ in range(19):
+        base.add(Site("steam_power", {"engines": 2}, (0, 0),
+                      entities=[("boiler", 0.5, 0.5, "north")]))
+    assert not SteamPower._water_header_full(base)
+
+    base.add(Site("steam_power", {"engines": 2}, (0, 0),
+                 entities=[("boiler", 0.5, 0.5, "north")]))
+    assert SteamPower._water_header_full(base)
+
+
 class PocketRun:
     """The character squeezed into a gap between its own drills and chests (run 20261118-163803: two hours stuck).
     Every move fails with no_path until enough of the buildings around it are picked up."""
