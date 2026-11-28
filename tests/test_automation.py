@@ -224,6 +224,30 @@ def test_realtime_level_config(settings):
         Task.model_validate({**base, "budgets": {**base["budgets"], "min_action_gap_ticks": 0}})
 
 
+def test_realtime_budget_prompt_uses_rate_limit(settings):
+    import llm_common
+
+    task = settings.tasks["automation-realtime"].public()
+    prompt = llm_common.system_prompt(task, {"reach": 10})
+    assert "rate-limited to one every 12 ticks" in prompt
+
+
+def test_finish_does_not_advance_when_task_disallows_it():
+    import llm_common
+
+    class RunStub:
+        budgets = {"ticks_left": 100}
+
+        def advance(self, ticks):
+            pytest.fail("finish must not call an action the task does not allow")
+
+        def end_and_wait(self):
+            return {"status": "finished"}
+
+    task = {"score": {"type": "milestones"}, "verbs": ["observe"]}
+    assert llm_common.finish(RunStub(), task) == {"status": "finished"}
+
+
 def test_crew_director_reply_is_filtered_to_known_skills():
     import crew_bot
 

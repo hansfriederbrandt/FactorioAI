@@ -629,11 +629,12 @@ class LLMStrategist:
         self.last_latency = round(time.monotonic() - t0, 1)
         self.calls += 1
         u = resp.usage
-        cached = getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", 0) or 0
-        self.cost_usd += self._prices.cost_usd(self.model, u.prompt_tokens, cached, u.completion_tokens) or 0.0
-        self.tokens["prompt"] += u.prompt_tokens or 0
-        self.tokens["cached"] += cached
-        self.tokens["completion"] += u.completion_tokens or 0
+        if u is not None:
+            cached = getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", 0) or 0
+            self.cost_usd += self._prices.cost_usd(self.model, u.prompt_tokens, cached, u.completion_tokens) or 0.0
+            self.tokens["prompt"] += u.prompt_tokens or 0
+            self.tokens["cached"] += cached
+            self.tokens["completion"] += u.completion_tokens or 0
         try:
             out = json.loads(resp.choices[0].message.content or "{}")
         except json.JSONDecodeError:

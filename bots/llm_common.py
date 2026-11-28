@@ -45,6 +45,14 @@ SPECS: dict[str, tuple[str, dict]] = {
     "advance": ("Let game time run. Costs only ticks, no action.", {"ticks": {"type": "integer"}}),
     "craft": ("Hand-craft a recipe. 1 action, recipe time in ticks.",
               {"recipe": {"type": "string", "enum": RECIPES}, "count": {"type": "integer"}}),
+    "research": ("Queue technologies for labs to research. Trigger technologies complete automatically.",
+                 {"technologies": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 16},
+                  "mode": {"type": "string", "enum": ["replace", "append"]}}),
+    "stats": ("Show production totals, rates, research and milestones over the requested time window.",
+              {"minutes": {"type": "number", "minimum": 0.5, "maximum": 60}}),
+    "scan": ("Find resource patches and nearest water around you. Uses 1 observe.",
+             {"radius": {"type": "integer", "minimum": 8},
+              "min_tiles": {"type": "integer", "minimum": 1, "maximum": 1000}}),
     "mine": ("Hand-mine a resource tile within 3 tiles. 1 action, 120 ticks per ore.",
              {**XY, "count": {"type": "integer"}}),
     "rotate": ("Rotate the entity at x,y. 1 action.", {**XY, "direction": {"type": "string", "enum": DIRS}}),
@@ -62,34 +70,93 @@ def _enum(prop: dict, values: list[str]) -> dict:
 def _task_props(task: dict, name: str, props: dict) -> dict:
     """Narrow the enums to what this task allows, so the model can't pick a forbidden entity or item."""
     entities = task.get("entities") or ENTITIES
-    items = sorted(set(ITEMS) | set(entities) | set(task.get("start_inventory") or {}))
+    all_entities = entities == "all"
+    items = sorted(set(ITEMS) | (set() if all_entities else set(entities)) |
+                   set(task.get("start_inventory") or {}))
     props = dict(props)
     if name == "place":
-        props["entity"] = _enum(props["entity"], entities)
+        if all_entities:
+            props["entity"] = {k: v for k, v in props["entity"].items() if k != "enum"}
+        else:
+            props["entity"] = _enum(props["entity"], entities)
     elif name == "place_line":
-        props["entity"] = _enum(props["entity"], [e for e in LINE_ENTITIES if e in entities] or ["transport-belt"])
+        line_entities = [e for e in LINE_ENTITIES if all_entities or e in entities]
+        props["entity"] = _enum(props["entity"], line_entities)
     elif name == "insert":
-        props["item"] = _enum(props["item"], task.get("insert_items") or items)
+        insert_items = task.get("insert_items")
+        if insert_items is None:
+            props["item"] = {k: v for k, v in props["item"].items() if k != "enum"}
+        else:
+            props["item"] = _enum(props["item"], insert_items)
     elif name == "extract":
-        props["item"] = _enum(props["item"], items)
+        if all_entities:
+            props["item"] = {k: v for k, v in props["item"].items() if k != "enum"}
+        else:
+            props["item"] = _enum(props["item"], items)
     elif name == "craft":
-        props["recipe"] = _enum(props["recipe"], task.get("recipes") or RECIPES)
+        recipes = task.get("recipes") or RECIPES
+        if recipes == "all":
+            props["recipe"] = {k: v for k, v in props["recipe"].items() if k != "enum"}
+        else:
+            props["recipe"] = _enum(props["recipe"], recipes)
     elif name == "set_recipe":
-        props["recipe"] = _enum(props["recipe"], task.get("assembler_recipes") or [])
+        recipes = task.get("assembler_recipes") or []
+        if recipes == "all":
+            props["recipe"] = {k: v for k, v in props["recipe"].items() if k != "enum"}
+        else:
+            props["recipe"] = _enum(props["recipe"], recipes)
+    elif name == "observe":
+        radius = task.get("limits", {}).get("observe_radius", 20)
+        props["radius"] = {**props["radius"], "minimum": 1, "maximum": radius, "description": f"1-{radius}"}
+    elif name == "scan":
+        radius = task.get("limits", {}).get("scan_radius", 192)
+        props["radius"] = {**props["radius"], "maximum": radius, "description": f"8-{radius}"}
     return props
+
+
+_BATCHABLE = ("place", "place_line", "insert", "extract", "rotate", "set_recipe")
+BATCH_DESC = ("Run several instant actions in order. Only place, place_line, insert, extract, rotate and "
+              "set_recipe are batchable; do not include move, mine or craft.")
+
+
+def _batch_props(task: dict) -> dict | None:
+    variants = []
+    for name in _BATCHABLE:
+        if name not in task["verbs"]:
+            continue
+        desc, base_props = SPECS[name]
+        props = {"type": {"type": "string", "const": name}, **_task_props(task, name, base_props)}
+        variants.append({"type": "object", "description": desc, "properties": props,
+                         "required": list(props), "additionalProperties": False})
+    if not variants:
+        return None
+    return {
+        "ops": {"type": "array", "items": {"anyOf": variants}, "minItems": 1,
+                "maxItems": task.get("limits", {}).get("batch_max_ops", 50)},
+        "stop_on_error": {"type": "boolean"},
+    }
 
 
 def tool_specs(task: dict) -> list[tuple[str, str, dict]]:
     """(name, description, JSON schema) for the verbs this task allows, plus end_run."""
     out = []
-    for name in [v for v in task["verbs"] if v in SPECS] + ["end_run"]:
-        desc, props = END_SPEC if name == "end_run" else SPECS[name]
+    for name in [v for v in task["verbs"] if v in SPECS or v == "batch"] + ["end_run"]:
+        if name == "end_run":
+            desc, props = END_SPEC
+        elif name == "batch":
+            props = _batch_props(task)
+            if props is None:
+                continue
+            desc = BATCH_DESC
+        else:
+            desc, props = SPECS[name]
         if name == "pickup" and task.get("clear_obstacles"):
             desc += " Also clears a tree or rock at x,y (you get its wood or stone)."
-        if name == "place_line" and "pipe" in (task.get("entities") or []):
+        if name == "place_line" and (task.get("entities") == "all" or "pipe" in (task.get("entities") or [])):
             desc = "Place a straight line of belts (facing the direction of travel) or pipes, max 32 tiles. 1 action."
         if name != "end_run":
-            props = _task_props(task, name, props)
+            if name != "batch":
+                props = _task_props(task, name, props)
         schema = {"type": "object", "properties": props, "required": list(props),
                   "additionalProperties": False}
         out.append((name, desc, schema))
@@ -100,9 +167,15 @@ def budget_rules(b: dict) -> str:
     """How this task limits the player: an action budget, a time-only budget, or both."""
     step = b.get("action_ticks") or 0
     if b.get("actions") is None:
-        return (f"Budgets: no action limit. Game time is the budget: {b['ticks']} ticks (60 ticks = 1 s), and every "
-                f"action takes at least {step} ticks while the world keeps running, so at most {b['ticks'] // step} "
-                f"actions fit. {b['observes']} observes (separate, instant).")
+        if step:
+            action_limit = (f"Every action takes at least {step} ticks while the world keeps running, so at most "
+                            f"{b['ticks'] // step} actions fit.")
+        elif b.get("min_action_gap_ticks"):
+            action_limit = f"Game actions are rate-limited to one every {b['min_action_gap_ticks']} ticks."
+        else:
+            action_limit = ""
+        return (f"Budgets: no action limit. Game time is the budget: {b['ticks']} ticks (60 ticks = 1 s). "
+                f"{action_limit} {b['observes']} observes (separate, instant).")
     extra = f" Every action takes at least {step} ticks." if step else ""
     return (f"Budgets: {b['actions']} actions, {b['observes']} observes (separate), {b['ticks']} game ticks "
             f"(60 ticks = 1 s).{extra}")
@@ -164,6 +237,17 @@ def _score_text(task: dict) -> str:
 def system_prompt(task: dict, constants: dict) -> str:
     b = task["budgets"]
     automation = task["score"]["type"] == "automation"
+    realtime = task.get("clock") == "realtime"
+    time_guidance = ("The world keeps running while you think; game time also passes between your calls."
+                     if realtime else "The world is paused between calls; only the ticks your calls spend move it.")
+    guidance = []
+    if "scan" in task["verbs"]:
+        guidance.append("- Use scan early to locate resource patches and water; use observe for local details.")
+    if "batch" in task["verbs"]:
+        guidance.append("- Batch several instant building actions together; move, mine and craft are separate calls.")
+    guidance_text = "\n".join(guidance)
+    entities = task.get("entities") or []
+    belt_facts = BELT_FACTS if entities == "all" or "transport-belt" in entities else ""
     return f"""You are playing a Factorio AI competition task through a game API.
 
 Task: {task['title']}
@@ -171,10 +255,11 @@ Task: {task['title']}
 {_score_text(task)}
 
 {budget_rules(b)}
-The world is paused between your calls; only the ticks your calls spend move it. Rejected actions still
-cost what they cost, so check reach ({constants['reach']} tiles) and inventory before acting.
+{time_guidance} Rejected actions still cost what they cost, so check reach ({constants['reach']} tiles) and
+inventory before acting.
+{guidance_text}
 
-{AUTOMATION_FACTS if automation else LEVEL_FACTS}{chr(10) + BELT_FACTS if "transport-belt" in (task.get("entities") or []) else ""}
+{AUTOMATION_FACTS if automation else LEVEL_FACTS}{chr(10) + belt_facts if belt_facts else ""}
 
 Work efficiently: observe, plan the whole layout, build it, fuel it, then spend ticks with few large
 advances. Act only through the tools. Call end_run when there is nothing useful left to do."""
@@ -221,7 +306,8 @@ def finish(run: Run, task: dict | None = None) -> dict:
     Not on the automation level: only the hands-off window after the run counts, and spending
     leftover time there just burns fuel before the window starts."""
     automation = bool(task) and task["score"]["type"] == "automation"
-    if not automation and run.budgets.get("ticks_left", 0) > 0:
+    can_advance = task is None or "advance" in task.get("verbs", [])
+    if not automation and can_advance and run.budgets.get("ticks_left", 0) > 0:
         run.advance(run.budgets["ticks_left"])
     return run.end_and_wait()
 

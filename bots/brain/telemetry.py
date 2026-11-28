@@ -29,6 +29,18 @@ def stamp_stages(stages: list[dict], seen: dict, minute: float | None, primed: b
             s["done_minute"] = seen[s.get("name")]
 
 
+def _copilot_usage(obj) -> dict | None:
+    client = getattr(obj, "client", None)
+    seen = set()
+    while client is not None and id(client) not in seen:
+        seen.add(id(client))
+        usage_summary = getattr(client, "usage_summary", None)
+        if callable(usage_summary):
+            return usage_summary()
+        client = getattr(client, "client", None)
+    return None
+
+
 class Telemetry:
     def __init__(self, folder: str | Path | None):
         self.dir = Path(folder) if folder else None
@@ -50,9 +62,10 @@ class Telemetry:
             self._thread = threading.Thread(target=self._loop, name="telemetry", daemon=True)
             self._thread.start()
 
-    def bind(self, world, crew, strategist, fixer=None, assessor=None, overseer=None) -> None:
+    def bind(self, world, crew, strategist, fixer=None, assessor=None, overseer=None, designer=None) -> None:
         self._world, self._crew, self._strategist = world, crew, strategist
         self._fixer, self._assessor, self._overseer = fixer, assessor, overseer
+        self._designer = designer
 
     @staticmethod
     def _overseer_clock(crew) -> dict:
@@ -169,17 +182,40 @@ class Telemetry:
                                      "guidance": getattr(crew, "overseer_guidance", None),
                                      "forbidden": [{"match": f["match"], "why": f.get("why", "")}
                                                    for f in getattr(crew, "overseer_forbid", [])]}})
+        copilot_roles = {}
         for key, obj in (("fixer", getattr(self, "_fixer", None)), ("assessor", getattr(self, "_assessor", None)),
-                         ("overseer", getattr(self, "_overseer", None))):
+                         ("overseer", getattr(self, "_overseer", None)),
+                         ("designer", getattr(self, "_designer", None))):
             if obj is not None and key in out:
                 out[key].update({"name": getattr(obj, "name", ""), "calls": getattr(obj, "calls", 0),
                                  "cost_usd": round(getattr(obj, "cost_usd", 0.0), 4)})
             elif obj is not None:
                 out[key] = {"name": getattr(obj, "name", ""), "calls": getattr(obj, "calls", 0),
                             "cost_usd": round(getattr(obj, "cost_usd", 0.0), 4)}
+            usage = _copilot_usage(obj)
+            if usage is not None:
+                out.setdefault(key, {})["copilot_usage"] = usage
+                copilot_roles[key] = usage
         if st is not None:
             out["strategist_name"] = st.name
             out["doctrine"] = getattr(st, "doctrine", "")
+            usage = _copilot_usage(st)
+            if usage is not None:
+                copilot_roles["strategist"] = usage
+        if copilot_roles:
+            api_calls = sum(usage["api_calls"] for usage in copilot_roles.values())
+            reported_roles = [usage for usage in copilot_roles.values() if usage["api_calls"]]
+            credits_reported = bool(reported_roles) and all(usage["credits"] is not None for usage in reported_roles)
+            model_counts = {}
+            for usage in copilot_roles.values():
+                for model, calls in usage["models"].items():
+                    model_counts[model] = model_counts.get(model, 0) + calls
+            out["copilot_usage"] = {
+                "api_calls": api_calls,
+                "credits": sum(usage["credits"] for usage in reported_roles) if credits_reported else None,
+                "models": model_counts,
+                "roles": copilot_roles,
+            }
         return out
 
     def _design(self, crew):
@@ -227,6 +263,9 @@ class Telemetry:
                     data["strategist"]["max_cost"] = getattr(st, "max_cost", 0.0)
                     data["strategist"]["model"] = getattr(st, "model", "")
                     data["strategist"]["tokens"] = dict(getattr(st, "tokens", {}) or {})
+                    strategist_usage = ((live.get("copilot_usage") or {}).get("roles") or {}).get("strategist")
+                    if strategist_usage is not None:
+                        data["strategist"]["copilot_usage"] = strategist_usage
             tmp = self.dir / "bot_live.json.tmp"
             tmp.write_text(json.dumps(data, default=str), encoding="utf-8")
             os.replace(tmp, self.dir / "bot_live.json")

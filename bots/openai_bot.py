@@ -270,9 +270,14 @@ class CopilotAdapter:
         self._tool_set_type = ToolSet
         self._tool_type = Tool
         self._tool_result_type = ToolResult
-        runtime_dir = Path.home() / ".factorioai" / "copilot-sdk"
-        runtime = RuntimeConnection.for_default(base_directory=str(runtime_dir))
-        self._client = CopilotClient(mode="empty", runtime=runtime)
+        self._usage_lock = threading.Lock()
+        self._usage_api_calls = 0
+        self._usage_credits = 0.0
+        self._usage_credits_reported = False
+        self._usage_models: dict[str, int] = {}
+        self._requested_model = ""
+        runtime = RuntimeConnection.for_default(base_directory=str(Path.home() / ".copilot"))
+        self._client = CopilotClient(mode="coding-agent", runtime=runtime, github={"use_logged_in_user": True})
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._serve_loop, name="copilot-sdk", daemon=True)
         self._thread.start()
@@ -296,6 +301,36 @@ class CopilotAdapter:
         future = asyncio.run_coroutine_threadsafe(awaitable, self._loop)
         return future.result()
 
+    def _record_usage(self, event, requested_model: str) -> None:
+        event_type = getattr(event, "type", None)
+        if getattr(event_type, "value", event_type) != "assistant.usage":
+            return
+        data = getattr(event, "data", None)
+        copilot_usage = getattr(data, "copilot_usage", None)
+        model = next((candidate for candidate in (
+            getattr(data, "response_model", None), getattr(copilot_usage, "model", None),
+            getattr(data, "model", None),
+        ) if candidate and not (isinstance(candidate, str) and candidate.strip().lower() == "auto")), None)
+        nano_aiu = getattr(copilot_usage, "total_nano_aiu", None)
+        with self._usage_lock:
+            self._requested_model = requested_model
+            self._usage_api_calls += 1
+            if model:
+                self._usage_models[model] = self._usage_models.get(model, 0) + 1
+            if nano_aiu is not None:
+                # The SDK reports nano-AIU; 1 AI credit is 1,000,000,000 nano-AIU.
+                self._usage_credits += float(nano_aiu) / 1_000_000_000
+                self._usage_credits_reported = True
+
+    def usage_summary(self) -> dict:
+        with self._usage_lock:
+            return {
+                "api_calls": self._usage_api_calls,
+                "credits": round(self._usage_credits, 9) if self._usage_credits_reported else None,
+                "models": dict(self._usage_models),
+                "requested_model": self._requested_model,
+            }
+
     async def _create(self, model: str, messages: list[dict], tools: list[dict],
                       parallel_tool_calls: bool):
         system, prompt = _copilot_messages(messages)
@@ -310,10 +345,14 @@ class CopilotAdapter:
                 "definitions": sdk_tools,
             },
         )
+        with self._usage_lock:
+            self._requested_model = model
+        unsubscribe = session.on(lambda event: self._record_usage(event, model))
         try:
             response = await session.send_and_wait(prompt, timeout=120.0)
             content = getattr(getattr(response, "data", None), "content", None) or ""
         finally:
+            unsubscribe()
             try:
                 await session.disconnect()
             finally:
@@ -343,7 +382,7 @@ class CopilotAdapter:
             raise ValueError("Copilot provider supports only tool_choice='auto'")
         if extra.get("reasoning_effort"):
             raise ValueError("Copilot provider does not support --reasoning-effort in this bot")
-        unsupported = set(extra) - {"parallel_tool_calls", "reasoning_effort"}
+        unsupported = set(extra) - {"parallel_tool_calls", "reasoning_effort", "response_format"}
         if unsupported:
             raise TypeError(f"unsupported Copilot request options: {sorted(unsupported)}")
         return self._submit(self._create(
@@ -611,6 +650,9 @@ def play(run: Run, task: dict, constants: dict, client, model: str, strict: bool
     if stats.cost_usd is not None:
         stats.cost_usd = round(stats.cost_usd, 4)
     result["bot"] = {"model": model, **vars(stats)}
+    usage_summary = getattr(client, "usage_summary", None)
+    if callable(usage_summary):
+        result["bot"]["copilot_usage"] = usage_summary()
     return result
 
 

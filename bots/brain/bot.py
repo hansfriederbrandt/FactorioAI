@@ -119,7 +119,7 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
     # back: a trapped character fails no goal, so the circuit breaker below never sees it
     world.on_trapped = lambda why: consult(why, (crew.current or {}).get("goal") or {"do": "unstuck"}, "trapped")
     tel = Telemetry(telemetry_dir)
-    tel.bind(world, crew, strategist, fixer=fixer, assessor=assessor, overseer=overseer)
+    tel.bind(world, crew, strategist, fixer=fixer, assessor=assessor, overseer=overseer, designer=designer)
     crew.strategist = strategist
     dog = Watchdog()
     crew.watchdog = dog

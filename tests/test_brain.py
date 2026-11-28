@@ -65,8 +65,8 @@ def test_llm_strategist_times_its_call_and_falls_back():
         prompt_tokens, completion_tokens, prompt_tokens_details = 1000, 50, None
 
     class Fake:
-        def __init__(self, fail=False):
-            self.fail, self.opts = fail, None
+        def __init__(self, fail=False, usage=True):
+            self.fail, self.opts, self.usage = fail, None, usage
             self.chat = type("C", (), {"completions": self})()
 
         def with_options(self, **kw):
@@ -77,7 +77,8 @@ def test_llm_strategist_times_its_call_and_falls_back():
             if self.fail:
                 raise TimeoutError("took too long")
             msg = type("M", (), {"content": '{"note": "go", "doctrine": "d", "goals": [{"do": "wait"}]}'})()
-            return type("R", (), {"usage": Usage(), "choices": [type("Ch", (), {"message": msg})()]})()
+            usage = Usage() if self.usage else None
+            return type("R", (), {"usage": usage, "choices": [type("Ch", (), {"message": msg})()]})()
 
     rep = {"base": [], "researched": [], "recent_results": [], "research": {}, "game_minute": 1.0}
     ok = Fake()
@@ -88,3 +89,6 @@ def test_llm_strategist_times_its_call_and_falls_back():
     s2 = LLMStrategist(Fake(fail=True), "gpt-6.1-terra", {}, log=lambda *a: None)
     out = s2.plan(rep)
     assert "model call failed" in out["note"] and out["goals"]    # the opening book steps in
+    no_usage = LLMStrategist(Fake(usage=False), "auto", {}, log=lambda *a: None)
+    assert no_usage.plan(rep)["goals"] == [{"do": "wait"}]
+    assert no_usage.calls == 1 and no_usage.cost_usd == 0

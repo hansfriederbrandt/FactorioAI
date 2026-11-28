@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import sys
+from types import ModuleType
 
 import pytest
 from types import SimpleNamespace as NS
@@ -164,8 +166,22 @@ def test_copilot_adapter_returns_captured_calls_to_arena_loop():
     class FakeSession:
         session_id = "session"
 
+        def on(self, handler):
+            self.handler = handler
+            return lambda: setattr(self, "handler", None)
+
         async def send_and_wait(self, prompt, timeout):
             assert "User:\nStart" in prompt
+            self.handler(NS(
+                type=NS(value="assistant.usage"),
+                data=NS(model="auto", response_model="copilot-model-x",
+                        copilot_usage=NS(model="copilot-model-x", total_nano_aiu=1_250_000_000)),
+            ))
+            self.handler(NS(
+                type=NS(value="assistant.usage"),
+                data=NS(model="auto", response_model=None,
+                        copilot_usage=NS(model=None, total_nano_aiu=250_000_000)),
+            ))
             tool = options["tools"]["definitions"][0]
             tool.handler(Invocation())
             return NS(data=NS(content=""))
@@ -189,6 +205,12 @@ def test_copilot_adapter_returns_captured_calls_to_arena_loop():
     adapter._tool_set_type = FakeToolSet
     adapter._tool_type = FakeTool
     adapter._tool_result_type = FakeToolResult
+    adapter._usage_lock = openai_bot.threading.Lock()
+    adapter._usage_api_calls = 0
+    adapter._usage_credits = 0.0
+    adapter._usage_credits_reported = False
+    adapter._usage_models = {}
+    adapter._requested_model = ""
     result = asyncio.run(adapter._create(
         "auto",
         [{"role": "system", "content": "System rules"}, {"role": "user", "content": "Start"}],
@@ -203,8 +225,104 @@ def test_copilot_adapter_returns_captured_calls_to_arena_loop():
     assert result.choices[0].message.tool_calls[0].id == "sdk_call"
     assert result.choices[0].message.tool_calls[0].function.name == "observe"
     assert json.loads(result.choices[0].message.tool_calls[0].function.arguments) == {"radius": 9}
+    assert adapter.usage_summary() == {
+        "api_calls": 2, "credits": 1.5, "models": {"copilot-model-x": 1}, "requested_model": "auto",
+    }
     assert session.disconnected is True
+    assert session.handler is None
     assert adapter._client.deleted_session == "session"
+
+
+def test_copilot_adapter_accepts_json_response_format():
+    adapter = object.__new__(openai_bot.CopilotAdapter)
+    adapter._closed = False
+    adapter._submit = lambda awaitable: awaitable.close()
+
+    adapter.create(
+        model="auto",
+        messages=[{"role": "system", "content": "Return JSON."}],
+        response_format={"type": "json_object"},
+    )
+
+
+def test_copilot_adapter_uses_default_home_and_signed_in_user(monkeypatch):
+    runtime_options, client_options = {}, {}
+
+    class FakeRuntimeConnection:
+        @staticmethod
+        def for_default(**kwargs):
+            runtime_options.update(kwargs)
+            return "runtime"
+
+    class FakeCopilotClient:
+        def __init__(self, **kwargs):
+            client_options.update(kwargs)
+
+        async def start(self):
+            pass
+
+        async def stop(self):
+            pass
+
+    copilot = ModuleType("copilot")
+    copilot.__path__ = []
+    copilot.CopilotClient = FakeCopilotClient
+    copilot.RuntimeConnection = FakeRuntimeConnection
+    copilot.ToolSet = type("ToolSet", (), {})
+    tools = ModuleType("copilot.tools")
+    tools.Tool = type("Tool", (), {})
+    tools.ToolResult = type("ToolResult", (), {})
+    monkeypatch.setitem(sys.modules, "copilot", copilot)
+    monkeypatch.setitem(sys.modules, "copilot.tools", tools)
+
+    adapter = openai_bot.CopilotAdapter()
+    try:
+        assert runtime_options == {"base_directory": str(openai_bot.Path.home() / ".copilot")}
+        assert client_options["runtime"] == "runtime"
+        assert client_options["mode"] == "coding-agent"
+        assert client_options["github"] == {"use_logged_in_user": True}
+    finally:
+        adapter.close()
+
+
+def test_all_capability_task_has_usable_tool_schemas():
+    task = {
+        "title": "Freeplay",
+        "summary": "Automate green science.",
+        "verbs": ["observe", "move", "place", "place_line", "insert", "extract", "craft", "mine",
+                  "rotate", "pickup", "set_recipe", "research", "stats", "scan", "batch"],
+        "entities": "all",
+        "recipes": "all",
+        "assembler_recipes": "all",
+        "insert_items": None,
+        "start_inventory": {},
+        "clear_obstacles": True,
+        "limits": {"observe_radius": 32, "scan_radius": 192, "batch_max_ops": 50},
+        "clock": "realtime",
+        "score": {"type": "milestones", "item": "green science"},
+        "budgets": {"actions": None, "action_ticks": 0, "min_action_gap_ticks": 12,
+                    "ticks": 216000, "observes": 50000, "idle_tail_ticks": 0},
+    }
+    tools = {tool["function"]["name"]: tool["function"]["parameters"]
+             for tool in openai_bot.openai_tools(task, strict=False)}
+    prompt = openai_bot.system_prompt(task, {"reach": 10})
+
+    assert {"research", "stats", "scan", "batch"} <= tools.keys()
+    assert "enum" not in tools["place"]["properties"]["entity"]
+    assert "enum" not in tools["craft"]["properties"]["recipe"]
+    assert "enum" not in tools["set_recipe"]["properties"]["recipe"]
+    assert "enum" not in tools["insert"]["properties"]["item"]
+    assert tools["observe"]["properties"]["radius"]["maximum"] == 32
+    assert tools["observe"]["properties"]["radius"]["description"] == "1-32"
+    assert tools["scan"]["properties"]["radius"]["maximum"] == 192
+    assert tools["scan"]["properties"]["radius"]["description"] == "8-192"
+    op_types = {option["properties"]["type"]["const"]
+                for option in tools["batch"]["properties"]["ops"]["items"]["anyOf"]}
+    assert op_types == {"place", "place_line", "insert", "extract", "rotate", "set_recipe"}
+    assert "Use scan early" in prompt
+    assert "world keeps running while you think" in prompt
+    assert "world is paused between your calls" not in prompt
+    assert "Belts:" in prompt
 
 
 def test_copilot_provider_does_not_claim_cost_tracking(http, token):
@@ -381,6 +499,14 @@ def test_map_compression_and_ledger():
     led.record("pickup", {"x": 1, "y": 1}, {"ok": True, "data": {"picked_up": {"stone-furnace": 1, "coal": 4}},
                                            "budgets": {"actions_left": 2}})
     assert led.entities == {} and led.inventory == {"stone-furnace": 2, "coal": 10}
+    led.record("batch", {"ops": [
+        {"type": "place", "entity": "stone-furnace", "x": 1, "y": 1, "direction": "north"},
+        {"type": "insert", "x": 1, "y": 1, "item": "coal", "count": 3},
+    ]}, {"ok": True, "data": {"results": [
+        {"ok": True, "data": {"entity": ent}},
+        {"ok": True, "data": {"inserted": 3, "entity": {**ent, "status": "working"}}},
+    ]}})
+    assert led.inventory == {"stone-furnace": 1, "coal": 7}
 
 
 def test_bot_plays_a_time_only_level(http, token):

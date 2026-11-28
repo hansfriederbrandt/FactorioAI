@@ -44,8 +44,8 @@ def cmd_eval_seeds(args) -> None:
 def cmd_local_run(args) -> None:
     """Run the scripted bot for the task (automation_bot or scripted_bot) through the real gateway code in-process."""
     if args.provider == "copilot":
-        if args.bot != "openai":
-            raise SystemExit("--provider copilot is currently supported only with --bot openai")
+        if args.bot not in ("openai", "brain"):
+            raise SystemExit("--provider copilot is currently supported only with --bot openai or brain")
         if args.api is not None:
             raise SystemExit("--api selects an OpenAI API and does not apply to Copilot")
         if args.reasoning_effort is not None:
@@ -162,11 +162,18 @@ def cmd_local_run(args) -> None:
                     import openai_bot  # type: ignore
                     from dotenv_lite import load_env  # type: ignore
                     load_env()
-                    model = args.model or "gpt-6.1-terra"
+                    model = args.model or ("auto" if args.provider == "copilot" else "gpt-6.1-terra")
+                    assessor_model = args.assessor_model or (
+                        "auto" if args.provider == "copilot" else "gpt-6.1-terra")
+                    overseer_model = args.overseer_model or (
+                        "auto" if args.provider == "copilot" else "gpt-6.1-sol")
                     strategist = LLMStrategist(openai_bot.make_client(args.provider, None, None), model,
                                                session.task.public(), max_cost_usd=max_cost,
                                                log=lambda *a: print(*a, flush=True))
-                    print(f"brain bot, strategist {model}, cost cap ${max_cost}", flush=True)
+                    if args.provider == "copilot":
+                        print(f"brain bot, strategist {model} (Copilot SDK; USD cost caps unavailable)", flush=True)
+                    else:
+                        print(f"brain bot, strategist {model}, cost cap ${max_cost}", flush=True)
                 designer = None
                 if args.placer != "search" or args.designer_model:
                     from fab.bench import make_designer  # type: ignore
@@ -181,10 +188,11 @@ def cmd_local_run(args) -> None:
                     from brain.assess import LLMAssessor  # type: ignore
                     from dotenv_lite import load_env  # type: ignore
                     load_env()
-                    assessor = LLMAssessor(openai_bot.make_client(args.provider, None, None), args.assessor_model,
+                    assessor = LLMAssessor(openai_bot.make_client(args.provider, None, None), assessor_model,
                                            max_cost_usd=args.assessor_max_cost, log=lambda *a: print(*a, flush=True))
-                    print(f"supervisor: assessor {args.assessor_model}, cost cap ${args.assessor_max_cost}",
-                          flush=True)
+                    cap_text = "Copilot credits; USD cap unavailable" if args.provider == "copilot" else \
+                        f"cost cap ${args.assessor_max_cost}"
+                    print(f"supervisor: assessor {assessor_model}, {cap_text}", flush=True)
                 fixer = None
                 if args.strategist == "openai" and not args.no_fixer:
                     import openai_bot  # type: ignore
@@ -192,21 +200,28 @@ def cmd_local_run(args) -> None:
                     from dotenv_lite import load_env  # type: ignore
                     load_env()
                     fixer = LLMFixer(openai_bot.make_client(args.provider, None, None),
-                                     args.fixer_model or args.assessor_model, max_cost_usd=args.fixer_max_cost,
+                                     args.fixer_model or assessor_model, max_cost_usd=args.fixer_max_cost,
                                      log=lambda *a: print(*a, flush=True))
-                    print(f"fixer: {fixer.model}, cost cap ${args.fixer_max_cost}", flush=True)
+                    cap_text = "Copilot credits; USD cap unavailable" if args.provider == "copilot" else \
+                        f"cost cap ${args.fixer_max_cost}"
+                    print(f"fixer: {fixer.model}, {cap_text}", flush=True)
                 overseer = None
                 if args.strategist == "openai" and not args.no_overseer:
                     import openai_bot  # type: ignore
                     from brain.overseer import Overseer  # type: ignore
                     from dotenv_lite import load_env  # type: ignore
                     load_env()
-                    overseer = Overseer(openai_bot.make_client(args.provider, None, None), args.overseer_model,
-                                        effort=None if args.overseer_effort == "none" else args.overseer_effort,
+                    overseer = Overseer(openai_bot.make_client(args.provider, None, None), overseer_model,
+                                        effort=None if args.provider == "copilot" or args.overseer_effort == "none"
+                                        else args.overseer_effort,
                                         period_min=args.overseer_minutes, max_cost_usd=args.overseer_max_cost,
                                         log=lambda *a: print(*a, flush=True))
-                    print(f"overseer: {overseer.model} (reasoning {args.overseer_effort}), every "
-                          f"{args.overseer_minutes:g} game min, cost cap ${args.overseer_max_cost}", flush=True)
+                    cap_text = "Copilot credits; USD cap unavailable" if args.provider == "copilot" else \
+                        f"cost cap ${args.overseer_max_cost}"
+                    effort_text = "reasoning unavailable" if args.provider == "copilot" else \
+                        f"reasoning {args.overseer_effort}"
+                    print(f"overseer: {overseer.model} ({effort_text}), every "
+                          f"{args.overseer_minutes:g} game min, {cap_text}", flush=True)
                 chiplets, placer = None, "fallback" if args.placer in ("best", "search") else args.placer
                 if args.designs != "library":
                     from brain.designer import ChipletDesigner  # type: ignore
@@ -488,7 +503,7 @@ def main(argv: list[str] | None = None) -> None:
                    help="brain bot: who draws the chiplets. library: the hand-made ones; ai: the designer model "
                         "draws the steam station (and factory floors) fresh each run, each checked to work before "
                         "it is built, hand-made ones as the fallback; ai-only: no fallback. Bills your key"),
-    p.add_argument("--assessor-model", default="gpt-6.1-terra",
+    p.add_argument("--assessor-model",
                    help="brain bot: the supervisor's fast model that watches the base and amends the plan as "
                         "problems appear (on with --strategist openai)")
     p.add_argument("--assessor-max-cost", type=float, default=1.5, help="the assessor's own cost cap in USD")
@@ -498,7 +513,7 @@ def main(argv: list[str] | None = None) -> None:
                                          "goals or one goal keeps failing (default: --assessor-model)")
     p.add_argument("--fixer-max-cost", type=float, default=1.0, help="the fixer's own cost cap in USD")
     p.add_argument("--no-fixer", action="store_true", help="brain bot: the fixer's rules only, no model")
-    p.add_argument("--overseer-model", default="gpt-6.1-sol",
+    p.add_argument("--overseer-model",
                    help="brain bot: the overseer, a deep-thinking model that reads everything every few game "
                         "minutes, finds what is wrong or wasted and gives orders that run before anything else "
                         "(on with --strategist openai)")

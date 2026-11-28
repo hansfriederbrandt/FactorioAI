@@ -180,6 +180,10 @@ class Ledger:
                 self._drop_near(args["x"], args["y"])
             for k, v in (d.get("picked_up") or {}).items():
                 self._add(k, int(v))
+        elif name == "batch":
+            for op, result in zip(args.get("ops") or [], d.get("results") or []):
+                if result.get("ok"):
+                    self.record(op["type"], op, {"ok": True, "data": result.get("data") or {}})
 
     # ------------------------------------------------------------- render
     def _entity_line(self, e: dict) -> str:
