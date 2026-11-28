@@ -873,9 +873,15 @@ def _commit_copilot_fix(root: Path, state: dict, number: int, summary: str, repo
         dirty = {line[3:].strip().replace("\\", "/") for line in status.stdout.splitlines() if len(line) > 3}
         if dirty != set(paths):
             return None, "The changed-file list no longer matches Copilot's edits; no commit was made."
-        check = subprocess.run(["git", "diff", "--check", "--", *paths], cwd=str(root),
+        add = subprocess.run(["git", "add", "--", *paths], cwd=str(root),
+                             capture_output=True, text=True, encoding="utf-8", timeout=15)
+        if add.returncode:
+            return None, f"Git add failed: {(add.stderr or add.stdout)[-500:]}"
+        check = subprocess.run(["git", "diff", "--cached", "--check", "--", *paths], cwd=str(root),
                                capture_output=True, text=True, encoding="utf-8", timeout=15)
         if check.returncode:
+            subprocess.run(["git", "reset", "-q", "HEAD", "--", *paths], cwd=str(root),
+                           capture_output=True, text=True, timeout=15)
             return None, f"Git whitespace check failed: {(check.stderr or check.stdout)[-500:]}"
         subject_summary = re.sub(r"\s+", " ", summary).strip()[:100] or "approved bot fix"
         subject = f"Self-upgrade #{number}: {subject_summary}"
@@ -887,6 +893,8 @@ def _commit_copilot_fix(root: Path, state: dict, number: int, summary: str, repo
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, f"Git commit failed: {exc}"
     if commit.returncode:
+        subprocess.run(["git", "reset", "-q", "HEAD", "--", *paths], cwd=str(root),
+                       capture_output=True, text=True, timeout=15)
         return None, f"Git commit failed: {(commit.stderr or commit.stdout)[-500:]}"
     head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(root), capture_output=True,
                           text=True, encoding="utf-8", timeout=15)

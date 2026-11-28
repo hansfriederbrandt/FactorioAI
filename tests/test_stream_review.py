@@ -319,6 +319,100 @@ def test_copilot_review_tools_are_read_only_and_fixer_edits_are_scoped(tmp_path)
     assert not (tmp_path / "tests" / "test_upgrade_added.py").exists()
 
 
+def test_self_upgrade_pipeline_commits_edits_and_creates_resume_alert(tmp_path, monkeypatch):
+    import subprocess
+    import watchdog as w
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True)
+
+    git("init")
+    git("config", "user.name", "Upgrade Test")
+    git("config", "user.email", "upgrade@example.invalid")
+    bot_file = tmp_path / "bots" / "brain" / "crew.py"
+    bot_file.parent.mkdir(parents=True)
+    bot_file.write_text("before\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "initial")
+
+    run_dir = tmp_path / "runs" / "20261128-235714-2d35"
+    run_dir.mkdir(parents=True)
+    (run_dir / "saves").mkdir()
+    (run_dir / "meta.json").write_text("{}", encoding="utf-8")
+
+    reviews_dir = tmp_path / "reviews"
+    reviews_dir.mkdir()
+    alerts = []
+    alert_updates = []
+
+    def fake_stats(**changes):
+        if not hasattr(fake_stats, "value"):
+            fake_stats.value = {"upgrades": 0}
+        fake_stats.value.update(changes)
+        return fake_stats.value
+
+    monkeypatch.setattr(w, "ROOT", tmp_path)
+    monkeypatch.setattr(w, "REVIEWS", reviews_dir)
+    monkeypatch.setattr(w, "_upgrade_worktree_error", lambda _root: None)
+    monkeypatch.setattr(w, "_running", lambda _run: False)
+    monkeypatch.setattr(w, "saves", lambda _run: [{"complete": True, "path": "save.zip"}])
+    monkeypatch.setattr(w, "packet", lambda *_args, **_kwargs: {"run_id": run_dir.name, "game_minute": 200})
+    monkeypatch.setattr(w, "stats", fake_stats)
+    monkeypatch.setattr(w, "secrets_cfg", lambda: {"git_push": False})
+    monkeypatch.setattr(w, "log", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(w, "update_alert", lambda aid, **changes: alert_updates.append((aid, changes)))
+    monkeypatch.setattr(w, "new_alert", lambda *_args, **details: alerts.append((_args, details)))
+
+    def fake_run_copilot(_prompt, _model, edits=None, state=None, **_kwargs):
+        handlers = w._copilot_tool_handlers(tmp_path, True, state)
+        handlers["replace_text"]({
+            "path": "bots/brain/crew.py",
+            "old_text": "before",
+            "new_text": "after",
+        })
+        handlers["create_test"]({
+            "path": "tests/test_copper_lab_gate.py",
+            "content": "def test_gate():\n    assert True\n",
+        })
+        state["tests_run"] = True
+        state["tests_passed"] = True
+        return {
+            "fixed": True,
+            "restart": False,
+            "restart_reason": "The base is sound.",
+            "needs_approval": None,
+            "summary": "Added copper lab gate coverage.",
+            "report": "Fixed and added focused coverage.",
+        }
+
+    monkeypatch.setattr(w, "run_copilot", fake_run_copilot)
+
+    class Args:
+        interval = 60
+        model = "mai-code-2-flash"
+
+    dog = w.Watchdog.__new__(w.Watchdog)
+    dog.a = Args()
+    dog.prev = {}
+
+    alert = {
+        "id": "upgrade-alert",
+        "run_id": run_dir.name,
+        "title": "Copper lab gate",
+        "analysis": "The gate is missing.",
+    }
+    dog._fix(alert, run_dir, "")
+
+    assert set(git("show", "--format=", "--name-only", "HEAD").stdout.splitlines()) == {
+        "bots/brain/crew.py",
+        "tests/test_copper_lab_gate.py",
+    }
+    assert bot_file.read_text(encoding="utf-8") == "after\n"
+    assert (tmp_path / "tests" / "test_copper_lab_gate.py").is_file()
+    assert any(args[1] == "resume" for args, _details in alerts)
+    assert ("upgrade-alert", {"restart": False}) in alert_updates
+
+
 def test_self_upgrade_commit_only_commits_its_scoped_files(tmp_path):
     import subprocess
     import watchdog as w
@@ -350,3 +444,42 @@ def test_self_upgrade_commit_only_commits_its_scoped_files(tmp_path):
     assert "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>" in \
         git("show", "-s", "--format=%B", "HEAD").stdout
     assert git("diff", "--cached", "--name-only").stdout.splitlines() == ["README.md"]
+
+
+def test_self_upgrade_commit_includes_new_test_file(tmp_path):
+    import subprocess
+    import watchdog as w
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True)
+
+    git("init")
+    git("config", "user.name", "Upgrade Test")
+    git("config", "user.email", "upgrade@example.invalid")
+    (tmp_path / "bots").mkdir()
+    (tmp_path / "bots" / "brain.py").write_text("before\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "initial")
+
+    (tmp_path / "bots" / "brain.py").write_text("after\n", encoding="utf-8")
+    test_file = tmp_path / "tests" / "test_copper_lab_gate.py"
+    test_file.parent.mkdir()
+    test_file.write_text("def test_gate():\n    assert True\n", encoding="utf-8")
+
+    commit, error = w._commit_copilot_fix(
+        tmp_path,
+        {
+            "tests_run": True,
+            "tests_passed": True,
+            "changed": {"bots/brain.py", "tests/test_copper_lab_gate.py"},
+        },
+        4,
+        "Add copper lab gate",
+        "Added regression coverage.",
+    )
+
+    assert error is None and commit
+    assert set(git("show", "--format=", "--name-only", "HEAD").stdout.splitlines()) == {
+        "bots/brain.py",
+        "tests/test_copper_lab_gate.py",
+    }
