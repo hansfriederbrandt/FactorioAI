@@ -9,7 +9,7 @@ that runs fully automated, with the lights off because nobody is inside.
 |---|---|---|
 | `arena monitor` | Overlay (`/overlay`) and full-screen cards (`/screen?mode=...`) for OBS | 8730 |
 | `stream/relay.py` | OBS streams once to it; ffmpeg copies the stream to Twitch and YouTube | 1935 |
-| `stream/watchdog.py` | Hourly Copilot review, monitor approvals and self-upgrade flow | 8740 (localhost) |
+| `stream/watchdog.py` | Copilot review every 20 minutes, monitor approvals and self-upgrade flow | 8740 (localhost) |
 | `stream/obs_setup.py` | Builds the OBS scenes over WebSocket; `--switch NAME` changes the scene | - |
 
 Secrets live in `secrets/` (git-ignored): `stream.json` holds the OBS password and stream keys. The optional phone API
@@ -76,9 +76,11 @@ the run. All fine: a line in the log. Anything missing: an alert in the monitor.
 Useful commands:
 
 ```
+.\start_watchdog_analyse.ps1                              # review the newest game from start to finish
 uv run --no-sync python stream/watchdog.py --token       # token for the optional phone API
 uv run --no-sync python stream/watchdog.py --phone-api   # expose it on the network (trusted network only)
 uv run --no-sync python stream/watchdog.py --packet      # what the next review sees
+uv run --no-sync python stream/watchdog.py --packet --full-run  # full-game review packet, no Copilot call
 uv run --no-sync --with obsws-python python stream/watchdog.py --check-now   # one review now, no alert
 uv run --no-sync --with obsws-python python stream/obs_setup.py --switch "Fixing Bugs"
 ```

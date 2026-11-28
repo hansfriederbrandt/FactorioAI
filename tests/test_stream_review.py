@@ -65,6 +65,34 @@ def test_the_packet_says_where_game_time_went(tmp_path):
     assert "slow-goals" in {f["key"] for f in p["findings"]}
 
 
+def test_full_run_packet_includes_events_and_actions_outside_the_recent_window(tmp_path):
+    import watchdog as w
+    now = time.time()
+    goal = "build workshop {'item': 'iron-plate'}"
+    events = [
+        {"t": now - 7200, "kind": "goal_start", "goal": goal, "minute": 1.0},
+        {"t": now - 7100, "kind": "goal_end", "goal": goal, "ok": False, "minute": 11.0,
+         "result": "could not get iron-plate in time"},
+        {"t": now - 60, "kind": "goal_end", "goal": "research automation", "ok": True, "minute": 40.0},
+    ]
+    d = _run(tmp_path, events, {"game_minute": 40.0, "base": []})
+    actions = [{"t": now - 7200, "ok": True, "action": {"type": "place", "entity": "transport-belt",
+                                                            "x": 1, "y": 2}}] * 4
+    actions += [{"t": now - 7100, "ok": True, "action": {"type": "pickup", "x": 1, "y": 2}}] * 3
+    (d / "actions.jsonl").write_text("\n".join(json.dumps(a) for a in actions), encoding="utf-8")
+
+    p = w.packet(d, 60, None, full_run=True)
+    recent = w.packet(d, 60, None)
+
+    assert p["review_scope"] == "entire_game"
+    assert p["window"]["goals_failed"] == 1
+    assert p["window"]["time_by_kind"] == {"build": 10.0}
+    assert p["window"]["rebuilt_spots"]["spots"] == 1
+    assert "gathering" in {f["key"] for f in p["findings"]}
+    assert recent["window"]["goals_failed"] == 0
+    assert recent["window"]["rebuilt_spots"]["spots"] == 0
+
+
 def test_a_clean_hour_has_no_findings(tmp_path):
     import watchdog as w
     now = time.time()
@@ -85,12 +113,29 @@ def test_watchdog_keeps_a_stopped_run_reviewable(tmp_path):
     (d / "result.json").write_text(json.dumps({"end_reason": "stopped"}), encoding="utf-8")
 
     class LatestRuns:
-        def latest(self):
-            return d
+        def dirs(self):
+            return [d]
 
     dog = w.Watchdog.__new__(w.Watchdog)
     dog.runs = LatestRuns()
     assert dog.playing_run() == d
+
+
+def test_watchdog_reviews_the_newest_game_not_an_older_running_game(tmp_path):
+    import watchdog as w
+
+    older = tmp_path / "20261128-140000-older"
+    newest = tmp_path / "20261128-150000-newest"
+    older.mkdir()
+    newest.mkdir()
+
+    class Runs:
+        def dirs(self):
+            return [newest, older]
+
+    dog = w.Watchdog.__new__(w.Watchdog)
+    dog.runs = Runs()
+    assert dog.playing_run() == newest
 
 
 def test_copilot_review_tools_are_read_only_and_fixer_edits_are_scoped(tmp_path):

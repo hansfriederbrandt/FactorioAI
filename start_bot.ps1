@@ -14,6 +14,7 @@ function Stop-WithMessage([string]$message) {
     exit 1
 }
 
+$watchdogProcess = $null
 Push-Location $repoRoot
 try {
     $issues = @()
@@ -161,10 +162,12 @@ raise SystemExit(asyncio.run(main()))
             "--no-stream",
             "--no-client",
             "--no-game",
+            "--interval", "20",
             "--model", "auto"
         )
-        Start-Process -FilePath $uv.Source -ArgumentList $watchdogArgs -WorkingDirectory $repoRoot -NoNewWindow
-        Write-Host "Watchdog gestartet (stündliche Prüfungen auch ohne Stream): http://127.0.0.1:8740"
+        $watchdogProcess = Start-Process -FilePath $uv.Source -ArgumentList $watchdogArgs `
+            -WorkingDirectory $repoRoot -NoNewWindow -PassThru
+        Write-Host "Watchdog gestartet (Prüfungen alle 20 Minuten auch ohne Stream): http://127.0.0.1:8740"
     }
     else {
         Write-Host "Watchdog läuft bereits auf Port 8740."
@@ -197,5 +200,26 @@ raise SystemExit(asyncio.run(main()))
     }
 }
 finally {
+    if ($watchdogProcess) {
+        $watchdogPids = @()
+        if (-not $watchdogProcess.HasExited) {
+            $watchdogPids += $watchdogProcess.Id
+        }
+        $watchdogListener = Get-NetTCPConnection -LocalPort 8740 -State Listen -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($watchdogListener) {
+            $listenerProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $($watchdogListener.OwningProcess)" `
+                -ErrorAction SilentlyContinue
+            if ($listenerProcess -and $listenerProcess.CommandLine -match '(?i)stream[\\/]+watchdog\.py') {
+                $watchdogPids += [int]$listenerProcess.ProcessId
+            }
+        }
+        foreach ($watchdogPid in $watchdogPids | Select-Object -Unique) {
+            Stop-Process -Id $watchdogPid -Force -ErrorAction SilentlyContinue
+        }
+        if ($watchdogPids.Count -gt 0) {
+            Write-Host "Der von diesem Skript gestartete Watchdog wurde beendet."
+        }
+    }
     Pop-Location
 }

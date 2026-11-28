@@ -468,21 +468,34 @@ def goal_kind(goal: str) -> str:
     return re.split(r"[\s{(]", goal or "?", maxsplit=1)[0]
 
 
-def packet(d: Path, window_s: float, prev: dict | None) -> dict:
-    """Everything a reviewer needs to judge the last window, small enough for one prompt (~10k tokens)."""
+def _review_events(d: Path, full_run: bool) -> list[dict]:
+    path = d / "bot_events.jsonl"
+    if not full_run:
+        return _tail_lines(path, 800_000)
+    try:
+        return _tail_lines(path, path.stat().st_size)
+    except OSError:
+        return []
+
+
+def packet(d: Path, window_s: float, prev: dict | None, full_run: bool = False) -> dict:
+    """Everything a reviewer needs to judge the selected window or the entire game."""
     now = time.time()
     live = _json(d / "bot_live.json") or {}
     meta = _json(d / "meta.json") or {}
     result = _json(d / "result.json")
     task = meta.get("task_config") or {}
     all_ms = [m["id"] for m in (task.get("score") or {}).get("milestones", [])]
-    ev = [e for e in _tail_lines(d / "bot_events.jsonl", 800_000) if e.get("t", 0) >= now - window_s]
+    history = _review_events(d, full_run)
+    ev = history if full_run else [e for e in history if e.get("t", 0) >= now - window_s]
+    first_event = min((e.get("t", now) for e in ev), default=now)
     goals = [e for e in ev if e.get("kind") == "goal_end"]
     failed = [e for e in goals if not e.get("ok")]
     repeats = Counter(clip(e.get("goal", ""), 90) for e in goals)
     sup, ov = live.get("supervisor") or {}, live.get("overseer") or {}
     p = {
         "run_id": d.name, "task": meta.get("task"), "map": meta.get("map"),
+        "review_scope": "entire_game" if full_run else "recent_window",
         "playing": _running(d), "status": live.get("status"), "finished": bool(result),
         "end_reason": (result or {}).get("end_reason") or live.get("end_reason"),
         "seconds_since_bot_update": round(now - live.get("updated", 0)),
@@ -502,9 +515,16 @@ def packet(d: Path, window_s: float, prev: dict | None) -> dict:
         "overseer_notes": (ov.get("notes") or [])[-3:], "supervisor_notes": (sup.get("notes") or [])[-3:],
         "llm_cost_usd": {k: (live.get(k) or {}).get("cost_usd") for k in ("assessor", "fixer")},
         "window": {
-            "real_minutes": round(window_s / 60), "events": dict(Counter(e.get("kind") for e in ev)),
+            "real_minutes": round((now - first_event) / 60) if full_run else round(window_s / 60),
+            "events": dict(Counter(e.get("kind") for e in ev)),
             "goals_ok": len(goals) - len(failed), "goals_failed": len(failed),
             "failed_by_kind": dict(Counter(goal_kind(e.get("goal", "")) for e in failed)),
+            "failure_patterns": [
+                {"kind": kind, "result": result, "count": count}
+                for (kind, result), count in Counter(
+                    (goal_kind(e.get("goal", "")), clip(e.get("result", ""), 100)) for e in failed
+                ).most_common(12)
+            ],
             "goals_repeated_3x_or_more": {g: n for g, n in repeats.items() if n >= 3},
             "milestones_gained": [e.get("name") or e.get("id") for e in ev if e.get("kind") == "milestone"],
             "recent_failures": [{"minute": e.get("minute"), "goal": e.get("goal"), "result": e.get("result")}
@@ -524,8 +544,8 @@ def packet(d: Path, window_s: float, prev: dict | None) -> dict:
         tail = logs[-1].read_text(encoding="utf-8", errors="replace").splitlines()[-60:]
         p["process_log_tail"] = [clip(x, 240) for x in tail]
     p["window"]["time_by_kind"], p["window"]["longest_goals"] = time_spent(ev)
-    p["window"]["rebuilt_spots"] = churn(d, now - window_s)
-    p["findings"] = findings(d, p, ev, live, prev)
+    p["window"]["rebuilt_spots"] = churn(d, None if full_run else now - window_s)
+    p["findings"] = findings(d, p, ev, live, prev, full_run=full_run)
     p["flags"] = flags(p)
     return clip(p, 400)
 
@@ -539,7 +559,7 @@ NOT_SITES = {"labs", "poles", "pole", "storage", "pumpjack", "steam_power"}
 DROUGHT_MIN = 90.0         # game minutes without a milestone
 
 
-def findings(d: Path, p: dict, ev: list, live: dict, prev: dict | None) -> list[dict]:
+def findings(d: Path, p: dict, ev: list, live: dict, prev: dict | None, full_run: bool = False) -> list[dict]:
     out = []
 
     def add(key, what, **evidence):
@@ -599,7 +619,7 @@ def findings(d: Path, p: dict, ev: list, live: dict, prev: dict | None) -> list[
     if churn_.get("spots", 0) >= 5:
         add("build-loop", f"{churn_['spots']} spots placed and taken up 4+ times (a loop, or the same belts "
             "cleaned or relaid over and over)", worst=churn_.get("worst"))
-    ms = [e for e in _tail_lines(d / "bot_events.jsonl", 2_000_000) if e.get("kind") == "milestone"]
+    ms = [e for e in _review_events(d, full_run) if e.get("kind") == "milestone"]
     last = max([e.get("minute") or 0 for e in ms], default=0)
     gm = p.get("game_minute") or 0
     if gm - last >= DROUGHT_MIN:
@@ -635,14 +655,19 @@ def time_spent(ev: list) -> tuple[dict, list]:
              for t, g, ok, r in longest[:6]])
 
 
-def churn(d: Path, since: float) -> dict:
+def churn(d: Path, since: float | None) -> dict:
     """Spots where the bot placed something and took it up again over and over: a build loop that goal results
     never show. Run 20261121-140755: one link's 45 belts were laid and taken up 56 times in two hours while
     every goal read "collecting plates" and the review said ok."""
     placed: Counter = Counter()
     picked: Counter = Counter()
-    for a in _tail_lines(d / "actions.jsonl", 12_000_000):
-        if a.get("t", 0) < since or not a.get("ok"):
+    path = d / "actions.jsonl"
+    try:
+        nbytes = path.stat().st_size if since is None else 12_000_000
+    except OSError:
+        nbytes = 0
+    for a in _tail_lines(path, nbytes):
+        if (since is not None and a.get("t", 0) < since) or not a.get("ok"):
             continue
         act = a.get("action") or {}
         if act.get("type") == "place" and act.get("entity"):
@@ -963,17 +988,18 @@ Use read_file and search_code to verify suspected root causes in bots/ and tests
 do not propose or make code changes in this review.
 
 Your stance: something can almost always be better. A run that "keeps moving" is not a good run; the question is \
-where the last hour's game time went and how much of it a better bot would have saved. Do not stop at the first \
+where the game time in {scope} went and how much of it a better bot would have saved. Do not stop at the first \
 explanation that sounds fine: open the data behind it.
 
 Work through ALL of these every time, with numbers:
-1. Time: window.time_by_kind and window.longest_goals. For each of the longest goals, use process_log_tail and the \
+1. Time: window.time_by_kind and window.longest_goals across {scope}. For each of the longest goals, use process_log_tail and the \
 events in the packet to say what the minutes went into (gathering, \
 walking, a detour like building power or coal first, retries) and whether that order of work made sense.
-2. Failures: every failed or soft-failed goal. Was the cause found before time was spent? Was the bot's next move \
+2. Failures: failure_patterns and recent_failures, including the total counts. Was the cause found before time was \
+spent? Was the bot's next move \
 the shortest path to the fix, or did the planners order something unneeded (a factory for an item the crew can \
 hand-craft, a repair of a sealed site, the same fix again)?
-3. Progress: research (current tech, queue, idle labs), milestones since the last review, the roadmap's next stage \
+3. Progress: research (current tech, queue, idle labs), milestones across {scope}, the roadmap's next stage \
 and exactly what blocks it. How long until the next stage at this pace?
 4. Base health: sites standing still (base[].health in bot_live.json) and why; mines and patches running out \
 (ore_outlook, upkeep); power headroom; fluids; repeated repairs; build loops.
@@ -1054,9 +1080,16 @@ class Watchdog:
         self.prev: dict[str, dict] = {}          # run id -> the packet of its previous review
 
     def playing_run(self) -> Path | None:
-        """The latest run, even if its bot is stopped or has written a result."""
-        d = self.runs.latest()
-        return d
+        """The newest run, even if its bot is stopped or has written a result.
+
+        `latest()` can prefer an older run that is still marked as playing. Reviews must follow the
+        most recently created game, because that is the game the user expects to have evaluated.
+        """
+        dirs = getattr(self.runs, "dirs", None)
+        if callable(dirs):
+            rows = dirs()
+            return rows[0] if rows else None
+        return self.runs.latest()
 
     def review(self, alert: bool = True) -> str:
         d = self.playing_run()
@@ -1068,7 +1101,8 @@ class Watchdog:
         if open_ and alert:
             log(f"review skipped: alert {open_[-1]['id']} is still waiting for you")
             return "waiting"
-        p = packet(d, self.a.interval * 60, self.prev.get(d.name))
+        full_run = getattr(self.a, "full_run", False)
+        p = packet(d, self.a.interval * 60, self.prev.get(d.name), full_run=full_run)
         try:                                         # what viewers get: a run nobody can see is not progressing
             st = self.stream_state()
             p["stream"] = {"obs_streaming": st["streaming"], "scene": st["scene"],
@@ -1081,7 +1115,8 @@ class Watchdog:
         pp = REVIEWS / f"{stamp}-{d.name}-packet.json"
         pp.write_text(json.dumps(p, indent=2, default=str), encoding="utf-8")
         log(f"review: {d.name} at game minute {p['game_minute']}, flags: {p['flags'] or 'none'}")
-        out = run_copilot(REVIEW_PROMPT.format(packet=json.dumps(p, indent=2, default=str),
+        scope = "the entire game" if full_run else f"the last {round(self.a.interval)} minutes"
+        out = run_copilot(REVIEW_PROMPT.format(packet=json.dumps(p, indent=2, default=str), scope=scope,
                                                unsure=self.a.unsure_interval),
                           self.a.model, edits=False)
         (REVIEWS / f"{stamp}-{d.name}-verdict.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
@@ -1549,6 +1584,10 @@ class Watchdog:
 
     def stream_state(self, note: str = "") -> dict:
         c = stream_cfg()
+        if self.a.no_stream:
+            return {"streaming": False, "obs": False, "since": None, "scene": "no-stream",
+                    "schedule": c["schedule"], "reset_next": bool(c.get("reset_next")),
+                    "fresh_next": bool(c.get("fresh_next")), "note": note}
         live = obs_streaming()
         return {"streaming": bool(live), "obs": live is not None, "since": c.get("since") if live else None,
                 "scene": obs_scene() or "unknown", "schedule": c["schedule"], "reset_next": bool(c.get("reset_next")),
@@ -1576,7 +1615,7 @@ class Watchdog:
         if self.a.no_stream:
             log("watchdog: no-stream mode; reviews the latest run even when it is stopped")
         stats()                                     # first start: the stream's counters begin now (run #1)
-        if not obs_streaming():                     # off air: nothing from an earlier session should still run
+        if not self.a.no_stream and not obs_streaming():  # off air: nothing from an earlier session should still run
             self.clean_strays()
             for pid in stray_pids(r"main\(\[.monitor.\]\)"):
                 kill_tree(pid)
@@ -1588,7 +1627,7 @@ class Watchdog:
                     self.follow_schedule()
                 self.handle_replies()                       # your answers are handled even off-stream
                 if time.time() - live_at > 30:
-                    live, live_at = bool(obs_streaming()) or self.a.always or self.a.no_stream, time.time()
+                    live, live_at = (True if self.a.no_stream or self.a.always else bool(obs_streaming()), time.time())
                     if live and not port_open(8730):
                         self.ensure_monitor()               # live but the overlay's server is gone: bring it back
                 if (live or self.a.keep_client) and not self.a.no_client and time.time() - kept_at > 15:
@@ -1750,8 +1789,8 @@ def serve_api(port: int, wd: "Watchdog | None" = None, host: str = "127.0.0.1") 
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Hourly Copilot review of the run, including stopped runs, with monitor approvals.")
-    p.add_argument("--interval", type=float, default=60, help="minutes between reviews (60)")
+    p = argparse.ArgumentParser(description="Periodic Copilot review of the run, including stopped runs, with monitor approvals.")
+    p.add_argument("--interval", type=float, default=20, help="minutes between reviews (20)")
     p.add_argument("--unsure-interval", type=float, default=20, help="minutes to the next review after 'unsure'")
     p.add_argument("--model", help="Copilot model (default: auto)")
     p.add_argument("--port", type=int, default=8740)
@@ -1761,6 +1800,8 @@ def main() -> None:
     p.add_argument("--token", action="store_true", help="print the phone token and exit")
     p.add_argument("--packet", action="store_true", help="print the next review packet and exit")
     p.add_argument("--check-now", action="store_true", help="one review now, print the verdict, never alert")
+    p.add_argument("--full-run", action="store_true",
+                   help="include all available events and actions instead of only the recent review window")
     p.add_argument("--always", action="store_true", help="review even while the stream is off")
     p.add_argument("--no-stream", action="store_true",
                    help="run the watchdog without OBS/stream scheduling; review stopped and running runs")
@@ -1807,9 +1848,10 @@ def main() -> None:
         if d is None:
             sys.exit("no runs yet")
         if a.packet:
-            print(json.dumps(packet(d, a.interval * 60, None), indent=2, default=str))
+            print(json.dumps(packet(d, a.interval * 60, None, full_run=a.full_run), indent=2, default=str))
             return
         w.playing_run = lambda: d          # review the newest run even if it has finished
+        w.a.full_run = a.full_run
         print("verdict:", w.review(alert=False))
         return
     serve_api(a.port, w, "0.0.0.0" if a.phone_api else "127.0.0.1")
