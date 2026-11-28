@@ -15,6 +15,7 @@ LLMStrategist       an OpenAI-compatible chat model. It is called rarely (on a m
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from typing import Any
@@ -231,7 +232,8 @@ def _smaller(goal: dict) -> dict | None:
     if g.get("engines", 1) > 1:
         g["engines"] = 1
     elif int(g.get("count", 1)) > 1:
-        g["count"] = max(1, int(g["count"]) // 2)
+        count = int(g["count"]) // 2
+        g["count"] = min(8, max(1, count)) if g.get("module") == "burner_mine" else max(1, count)
     elif float(g.get("per_minute", 0)) > 2:
         g["per_minute"] = max(2, round(float(g["per_minute"]) / 2, 1))
     else:
@@ -282,6 +284,39 @@ class ScriptedStrategist:
         """Total designed rate of our factories for an item (smaller factories add up)."""
         return sum(float(s.get("per_minute", 0)) for s in rep["base"] if s["kind"] == "factory" and s.get("item") == item)
 
+    @staticmethod
+    def _measured_burner_iron_goal(rep: dict) -> dict:
+        """Size an opening iron mine from the live plate gap, not by repeated fixed row sizes."""
+        existing = ScriptedStrategist._count(rep, "burner_mine", resource="iron-ore")
+        made = used = 0.0
+        rate = (rep.get("production_per_min") or {}).get("iron-plate")
+        if isinstance(rate, dict):
+            made = float(rate.get("made") or rate.get("made_per_min") or 0)
+            used = float(rate.get("used") or rate.get("used_per_min") or 0)
+        elif isinstance(rate, (int, float)):
+            made = float(rate)
+        items = ((rep.get("base_status") or {}).get("items") if isinstance(rep.get("base_status"), dict) else None)
+        if isinstance(items, dict):
+            iron = items.get("iron-plate") or {}
+            if isinstance(iron, dict):
+                made = float(iron.get("made_per_min") or made)
+                used = float(iron.get("used_per_min") or used)
+        gap = max(0.0, used - made)
+        desired = min(10, max(2, existing + math.ceil(gap * 1.30)))
+        count = min(8, max(2, desired - existing))
+        return {"do": "build", "module": "burner_mine", "resource": "iron-ore", "count": count}
+
+    @staticmethod
+    def _coal_constrained(rep: dict) -> bool:
+        if rep.get("short_coal_belts"):
+            return True
+        for alert in rep.get("alerts") or []:
+            key = str(alert.get("key") or "")
+            what = str(alert.get("what") or "").lower()
+            if key.startswith(("coal-", "fuel-", "power-")) or "coal" in what:
+                return True
+        return False
+
     def plan(self, rep: dict) -> dict:
         self.calls += 1
         rs = rep.get("research") or {}
@@ -323,17 +358,25 @@ class ScriptedStrategist:
                 g = {"do": "connect", "site": site["id"]}
                 if json.dumps(g, sort_keys=True) not in failed:
                     return {"note": f"site {site['id']} has no power", "doctrine": self.doctrine, "goals": [g]}
-        steps: list[tuple[bool, dict]] = [
+        steam_reached = "steam-power" in done
+        steps: list[tuple[bool, dict]] = []
+        coal_constrained = self._coal_constrained(rep)
+        if steam_reached:
+            steps.append((self._count(rep, "steam_power") >= 1,
+                          {"do": "build", "module": "steam_power", "engines": 2}))
+            steps.append((self._count(rep, "labs") >= 1,
+                          {"do": "build", "module": "labs", "count": 2}))
+        steps.extend([
             (self._count(rep, "burner_mine", resource="coal") >= 2,         # fuel from chests from the start
              {"do": "build", "module": "burner_mine", "resource": "coal", "count": 2}),
             (self._count(rep, "burner_mine", resource="iron-ore") >= 2,
-             {"do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 2}),
+             self._measured_burner_iron_goal(rep)),
             (self._count(rep, "burner_mine", resource="stone") >= 1,
              {"do": "build", "module": "burner_mine", "resource": "stone", "count": 1}),
-            (self._count(rep, "burner_mine", resource="copper-ore") >= 2,
+            (coal_constrained or self._count(rep, "burner_mine", resource="copper-ore") >= 2,
              {"do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 2}),
             (self._count(rep, "burner_mine", resource="iron-ore") >= 5,
-             {"do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 3}),
+             self._measured_burner_iron_goal(rep)),
             (self._count(rep, "steam_power") >= 1, {"do": "build", "module": "steam_power", "engines": 2}),
             (self._count(rep, "labs") >= 1, {"do": "build", "module": "labs", "count": 2}),
             ("automation" in done, {"do": "research", "tech": "automation"}),
@@ -357,7 +400,7 @@ class ScriptedStrategist:
             ("oil-processing" in done, {"do": "research", "tech": "oil-processing"}),
             ("plastics" in done, {"do": "research", "tech": "plastics"}),
             ("chemical-science-pack" in done, {"do": "research", "tech": "chemical-science-pack"}),
-        ]
+        ])
         # past the opening: the rocket book, one step at a time from the computed roadmap
         nxt = (rep.get("roadmap") or {}).get("next_step")
         if nxt:

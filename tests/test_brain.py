@@ -58,6 +58,28 @@ def test_opening_book_order():
     assert s.plan(rep)["goals"][0]["per_minute"] == 2.0                # a smaller factory: build the rest
 
 
+def test_opening_book_measures_iron_and_caps_failed_burner_mines():
+    from brain.brain import ScriptedStrategist, _smaller
+
+    goal = _smaller({"do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 16})
+    assert goal["count"] == 8
+
+    s = ScriptedStrategist()
+    rep = {
+        "base": [{"kind": "burner_mine", "resource": "iron-ore", "count": 2}],
+        "researched": ["steam-power"],
+        "recent_results": [],
+        "research": {},
+        "production_per_min": {"iron-plate": {"made": 20, "used": 60}},
+    }
+    assert s.plan(rep)["goals"][0] == {
+        "do": "build", "module": "steam_power", "engines": 2,
+    }
+
+    rep["base"].append({"kind": "steam_power", "count": 1})
+    assert s.plan(rep)["goals"][0] == {"do": "build", "module": "labs", "count": 2}
+
+
 def test_llm_strategist_times_its_call_and_falls_back():
     from brain.brain import LLMStrategist
 

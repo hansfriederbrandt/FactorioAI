@@ -754,21 +754,49 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
             calls = list(message.tool_calls or [])
             content = message.content or ""
             if not calls:
-                for candidate in (content, content[content.find("{"):content.rfind("}") + 1]):
+                candidates = [content]
+                decoder = json.JSONDecoder()
+                index = 0
+                while True:
+                    start = content.find("{", index)
+                    if start < 0:
+                        break
+                    try:
+                        result, end = decoder.raw_decode(content, start)
+                    except (ValueError, TypeError):
+                        index = start + 1
+                        continue
+                    if isinstance(result, dict):
+                        candidates.append(json.dumps(result))
+                    index = start + 1
+                for candidate in candidates:
                     try:
                         result = json.loads(candidate)
                     except (ValueError, TypeError):
                         continue
-                    if isinstance(result, dict):
-                        if not edits:
-                            required = {"verdict", "certain", "title", "summary", "analysis", "improvements"}
-                            if not required.issubset(result):
-                                continue
-                            if result.get("verdict") not in {"ok", "problems", "stuck", "unsure"}:
-                                continue
-                            if not isinstance(result.get("certain"), bool):
-                                continue
-                        return result
+                    if not isinstance(result, dict):
+                        continue
+                    if not edits:
+                        required = {"verdict", "certain", "title", "summary", "analysis", "improvements"}
+                        if not required.issubset(result):
+                            continue
+                        if result.get("verdict") not in {"ok", "problems", "stuck", "unsure"}:
+                            continue
+                        if not isinstance(result.get("certain"), bool):
+                            continue
+                    else:
+                        required = {"fixed", "restart", "restart_reason", "needs_approval", "summary", "report"}
+                        if not required.issubset(result):
+                            continue
+                        if not isinstance(result.get("fixed"), bool) or not isinstance(result.get("restart"), bool):
+                            continue
+                    return result
+                if turn + 1 < max_turns:
+                    messages.append({"role": "assistant", "content": content})
+                    messages.append({"role": "user", "content":
+                        "Your previous reply was not the required JSON object. "
+                        "Return ONLY the complete valid JSON object now, without markdown or surrounding text."})
+                    continue
                 return {"error": "Copilot did not return a JSON object", "raw": content[-1500:]}
             messages.append({"role": "assistant", "content": content, "tool_calls": [
                 {"id": call.id, "type": "function", "function": {
