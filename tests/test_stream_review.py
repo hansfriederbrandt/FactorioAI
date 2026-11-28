@@ -105,6 +105,60 @@ def test_a_clean_hour_has_no_findings(tmp_path):
     assert w.packet(d, 3600, None)["findings"] == []
 
 
+def test_postmortem_markdown_is_readable_and_ordered(tmp_path):
+    import watchdog as w
+
+    d = tmp_path / "20261128-145600-c977a4"
+    d.mkdir()
+    (d / "meta.json").write_text(json.dumps({"task": "freeplay-open", "map": "seed-1"}), encoding="utf-8")
+    (d / "result.json").write_text(json.dumps({"end_reason": "stopped"}), encoding="utf-8")
+    out = {
+        "verdict": "problems",
+        "certain": True,
+        "title": "Coal routing blocked progress",
+        "summary": "A coal trunk failed repeatedly.",
+        "analysis": "## 1. Executive summary\n\nThe run lost 60 minutes.",
+        "improvements": ["Stop repeated coal trunks.", "Add a coal source near power."],
+    }
+    report = w.postmortem_markdown(d, {"end_reason": "stopped"}, out)
+
+    assert "# Coal routing blocked progress" in report
+    assert "- Verdict: `problems`" in report
+    assert "1. Stop repeated coal trunks." in report
+    assert "2. Add a coal source near power." in report
+    assert "## Machine evidence" in report
+
+
+def test_run_postmortem_writes_packet_verdict_and_report(tmp_path, monkeypatch):
+    import watchdog as w
+
+    d = tmp_path / "runs" / "20261128-145600-c977a4"
+    d.mkdir(parents=True)
+    (d / "meta.json").write_text(json.dumps({"task": "freeplay-open", "map": "seed-1"}), encoding="utf-8")
+    (d / "result.json").write_text(json.dumps({"end_reason": "stopped"}), encoding="utf-8")
+
+    monkeypatch.setattr(w, "ROOT", tmp_path)
+    monkeypatch.setattr(w, "REVIEWS", tmp_path / "runs" / "watch" / "reviews")
+    monkeypatch.setattr(w, "packet", lambda *_args, **_kwargs: {"run_id": d.name, "game_minute": 690})
+    monkeypatch.setattr(w, "run_copilot", lambda *_args, **_kwargs: {
+        "verdict": "problems",
+        "certain": True,
+        "title": "Repeated coal routing",
+        "summary": "The run repeated a failing trunk.",
+        "analysis": "## 1. Executive summary\n\nCoal routing cost the run.",
+        "improvements": ["Hold repeated failures until terrain changes."],
+    })
+
+    result = w.run_postmortem(d)
+
+    assert result["ok"]
+    assert (tmp_path / "runs" / "watch" / "reviews").is_dir()
+    assert Path(result["packet"]).is_file()
+    assert Path(result["verdict"]).is_file()
+    assert Path(result["report"]).is_file()
+    assert Path(result["report"]).read_text(encoding="utf-8").startswith("# Repeated coal routing")
+
+
 def test_watchdog_keeps_a_stopped_run_reviewable(tmp_path):
     import watchdog as w
 

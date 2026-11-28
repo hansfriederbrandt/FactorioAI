@@ -23,9 +23,9 @@ try {
         $issues += "Docker CLI nicht gefunden. Starte Docker Desktop und oeffne danach ein neues Terminal."
     }
 
-    $uv = Get-Command uv -ErrorAction SilentlyContinue
-    if (-not $uv) {
-        $issues += "uv nicht gefunden. Installiere uv und oeffne danach ein neues Terminal."
+    $pythonLauncher = Get-Command py -ErrorAction SilentlyContinue
+    if (-not $pythonLauncher) {
+        $issues += "Python-Launcher nicht gefunden. Installiere Python 3.11 und aktiviere den Python-Launcher."
     }
 
     $copilot = Get-Command copilot -ErrorAction SilentlyContinue
@@ -63,10 +63,21 @@ try {
         Stop-WithMessage ("Bitte erst diese Voraussetzungen erfuellen:`n - " + ($issues -join "`n - "))
     }
 
-    $env:UV_PROJECT_ENVIRONMENT = Join-Path $env:LOCALAPPDATA "FactorioAI\factorio-ai-venv"
-    $env:UV_NO_EDITABLE = "1"
-    Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
-    Write-Host "Python-Umgebung: $env:UV_PROJECT_ENVIRONMENT"
+    $pythonExe = & $pythonLauncher.Source -3.11 -c "import sys; print(sys.executable)"
+    if ($LASTEXITCODE -ne 0 -or -not $pythonExe) {
+        Stop-WithMessage "Python 3.11 konnte nicht ueber den Python-Launcher gefunden werden."
+    }
+    $pythonExe = "$pythonExe".Trim()
+    if (-not (Test-Path $pythonExe)) {
+        Stop-WithMessage "System-Python nicht gefunden: $pythonExe"
+    }
+    Write-Host "System-Python: $pythonExe"
+
+    Write-Host "Pruefe die globalen Python-Abhaengigkeiten..."
+    & $pythonExe -c "import fastapi, yaml, httpx, copilot" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Stop-WithMessage 'Python-Abhaengigkeiten fehlen. Installiere sie mit: py -3.11 -m pip install --user -e ".[copilot]"'
+    }
 
     Write-Host "Pruefe die Factorio-Version..."
     $null = & $docker.Source image inspect $image --format "{{.Id}}" 2>$null
@@ -76,12 +87,6 @@ try {
         if ($LASTEXITCODE -ne 0) {
             Stop-WithMessage "Das Factorio-Docker-Image konnte nicht geladen werden."
         }
-    }
-
-    Write-Host "Pruefe/installiere die Projekt-Abhaengigkeiten..."
-    & $uv.Source sync --extra copilot --no-editable
-    if ($LASTEXITCODE -ne 0) {
-        Stop-WithMessage "uv konnte die Projekt-Abhaengigkeiten nicht bereitstellen."
     }
 
     Write-Host "Pruefe die GitHub-Copilot-Authentifizierung..."
@@ -112,8 +117,8 @@ raise SystemExit(asyncio.run(main()))
     $authCommand = "exec(bytes.fromhex('$authCheckHex'))"
     $authProcess = New-Object System.Diagnostics.Process
     $authProcess.StartInfo = New-Object System.Diagnostics.ProcessStartInfo
-    $authProcess.StartInfo.FileName = $uv.Source
-    $authProcess.StartInfo.Arguments = "run --no-sync python -c $authCommand"
+    $authProcess.StartInfo.FileName = $pythonExe
+    $authProcess.StartInfo.Arguments = "-c $authCommand"
     $authProcess.StartInfo.WorkingDirectory = $repoRoot
     $authProcess.StartInfo.UseShellExecute = $false
     $authProcess.StartInfo.CreateNoWindow = $true
@@ -142,7 +147,7 @@ raise SystemExit(asyncio.run(main()))
     Write-Host ""
 
     $runArgs = @(
-        "run", "--no-sync", "python", "-m", "arena.cli", "local-run",
+        "-m", "arena.cli", "local-run",
         "--backend", "factorio",
         "--task", $task,
         "--clock-speed", "$clockSpeed",
@@ -154,18 +159,18 @@ raise SystemExit(asyncio.run(main()))
         "--watch", "$spectatorWaitSeconds",
         "--monitor", "$monitorPort"
     )
-    $process = Start-Process -FilePath $uv.Source -ArgumentList $runArgs -WorkingDirectory $repoRoot -NoNewWindow -PassThru
+    $process = Start-Process -FilePath $pythonExe -ArgumentList $runArgs -WorkingDirectory $repoRoot -NoNewWindow -PassThru
     $watchdogRunning = Get-NetTCPConnection -LocalPort 8740 -State Listen -ErrorAction SilentlyContinue
     if (-not $watchdogRunning) {
         $watchdogArgs = @(
-            "run", "--no-sync", "python", "stream/watchdog.py",
+            "stream/watchdog.py",
             "--no-stream",
             "--no-client",
             "--no-game",
             "--interval", "20",
             "--model", "auto"
         )
-        $watchdogProcess = Start-Process -FilePath $uv.Source -ArgumentList $watchdogArgs `
+        $watchdogProcess = Start-Process -FilePath $pythonExe -ArgumentList $watchdogArgs `
             -WorkingDirectory $repoRoot -NoNewWindow -PassThru
         Write-Host "Watchdog gestartet (Prüfungen alle 20 Minuten auch ohne Stream): http://127.0.0.1:8740"
     }

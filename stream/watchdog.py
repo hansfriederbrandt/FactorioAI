@@ -707,6 +707,10 @@ def flags(p: dict) -> list[str]:
 
 AGENT_READ_ROOTS = {"bots", "tests", "docs"}
 AGENT_WRITE_ROOTS = {"bots", "tests", "docs"}
+COPILOT_REVIEW_TURNS = 24
+COPILOT_REVIEW_TOOL_CALLS = 12
+COPILOT_FIX_TURNS = 64
+COPILOT_REQUEST_TIMEOUT_SECONDS = 300
 
 
 def _agent_path(root: Path, raw: str, write: bool = False) -> Path:
@@ -871,7 +875,8 @@ def _restore_copilot_changes(root: Path, state: dict) -> None:
 
 
 def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
-                state: dict | None = None) -> dict:
+                state: dict | None = None, max_turns: int = COPILOT_REVIEW_TURNS,
+                timeout_seconds: float = COPILOT_REQUEST_TIMEOUT_SECONDS) -> dict:
     """Run Copilot through the project's authenticated adapter and narrowly scoped custom tools."""
     from bots.openai_bot import PROVIDERS, make_client, parse_args
     model = model or PROVIDERS["copilot"]["model"]
@@ -891,9 +896,13 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
             )},
             {"role": "user", "content": prompt},
         ]
-        for _ in range(24):
-            response = client.chat.completions.create(model=model, messages=messages, tools=tools,
-                                                      tool_choice="auto", parallel_tool_calls=False)
+        tool_call_count = 0
+        forced_review_finish = False
+        for turn in range(max_turns):
+            request_tools = [] if forced_review_finish else tools
+            response = client.chat.completions.create(model=model, messages=messages, tools=request_tools,
+                                                      tool_choice="auto", parallel_tool_calls=False,
+                                                      timeout_seconds=timeout_seconds)
             message = response.choices[0].message
             calls = list(message.tool_calls or [])
             content = message.content or ""
@@ -904,6 +913,14 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
                     except (ValueError, TypeError):
                         continue
                     if isinstance(result, dict):
+                        if not edits:
+                            required = {"verdict", "certain", "title", "summary", "analysis", "improvements"}
+                            if not required.issubset(result):
+                                continue
+                            if result.get("verdict") not in {"ok", "problems", "stuck", "unsure"}:
+                                continue
+                            if not isinstance(result.get("certain"), bool):
+                                continue
                         return result
                 return {"error": "Copilot did not return a JSON object", "raw": content[-1500:]}
             messages.append({"role": "assistant", "content": content, "tool_calls": [
@@ -921,7 +938,14 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
                 except (ValueError, TypeError) as exc:
                     result = {"error": str(exc)[:300]}
                 messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(result, default=str)})
-        return {"error": "Copilot exceeded the 24-turn tool limit"}
+                tool_call_count += 1
+                if not edits and tool_call_count >= COPILOT_REVIEW_TOOL_CALLS:
+                    forced_review_finish = True
+                    messages.append({"role": "user", "content":
+                        "Tool budget reached. Stop inspecting and return ONLY the required JSON review verdict now. "
+                        "Do not call any tools."})
+                    break
+        return {"error": f"Copilot exceeded the {max_turns}-turn tool limit"}
     except Exception as exc:
         return {"error": f"Copilot request failed: {str(exc)[:500]}"}
     finally:
@@ -986,6 +1010,8 @@ Its "findings" are facts the watchdog measured (repeated repairs, build loops, g
 steps starved behind fixes, idle labs, sites standing still, missing fluids, re-polluted belts, milestone droughts). \
 Use read_file and search_code to verify suspected root causes in bots/ and tests/. You have read-only tools only; \
 do not propose or make code changes in this review.
+Use tools only for targeted verification; after at most 12 tool calls, stop inspecting and return the required \
+JSON verdict. Do not spend turns repeating searches or rereading the same file.
 
 Your stance: something can almost always be better. A run that "keeps moving" is not a good run; the question is \
 where the game time in {scope} went and how much of it a better bot would have saved. Do not stop at the first \
@@ -1031,6 +1057,30 @@ Answer with ONLY one JSON object, nothing around it:
 {{"verdict": "ok"|"problems"|"stuck"|"unsure", "certain": true|false, "title": "<= 60 chars", \
 "summary": "<= 200 chars, shown in the monitor", "analysis": "markdown", \
 "improvements": ["the 1-3 changes that would save the most game time, best first, one line each: even with ok"]}}"""
+
+POSTMORTEM_PROMPT = """Produce a postmortem of the complete run below. This is a stopped or completed run:
+do not propose game, server, scenario or balance changes. Verify every finding against the packet and code.
+
+## Run packet
+{packet}
+
+Return ONLY the same JSON shape used for watchdog reviews:
+{{"verdict":"problems"|"stuck"|"unsure"|"ok","certain":true|false,"title":"<= 60 chars",
+"summary":"<= 200 chars","analysis":"markdown","improvements":["1-3 ordered bot-side changes"]}}
+
+In "analysis", use these headings:
+1. Executive summary
+2. Timeline and major phases
+3. Findings ordered by game-time cost
+4. Root causes in code
+5. Ranked improvements
+6. Reproduction and validation plan
+7. Residual risks
+
+For each finding include symptom, evidence with packet fields and run-event numbers, the exact code root cause,
+why the issue is systemic, the exact bot-side fix, and the smallest test that proves it. Distinguish confirmed
+facts from hypotheses. Include failed approaches and misleading symptoms where relevant. Use "ok" only if no
+code-worthy systemic problem was found."""
 
 FIX_PROMPT = """The live stream shows the "Self-Upgrading" screen. The bot's run {run_id} is saved and stopped. \
 The organizer read the watchdog's analysis and approved a fix.
@@ -1118,7 +1168,8 @@ class Watchdog:
         scope = "the entire game" if full_run else f"the last {round(self.a.interval)} minutes"
         out = run_copilot(REVIEW_PROMPT.format(packet=json.dumps(p, indent=2, default=str), scope=scope,
                                                unsure=self.a.unsure_interval),
-                          self.a.model, edits=False)
+                          self.a.model, edits=False, max_turns=COPILOT_REVIEW_TURNS,
+                          timeout_seconds=COPILOT_REQUEST_TIMEOUT_SECONDS)
         (REVIEWS / f"{stamp}-{d.name}-verdict.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
         self.prev[d.name] = p
         if "error" in out:
@@ -1224,7 +1275,8 @@ class Watchdog:
         out = run_copilot(FIX_PROMPT.format(run_id=d.name, packet=json.dumps(current_packet, indent=2, default=str),
                                             title=al["title"], analysis=al["analysis"],
                                             text=text or "(no extra instructions)"),
-                          self.a.model, edits=True, state=state)
+                          self.a.model, edits=True, state=state, max_turns=COPILOT_FIX_TURNS,
+                          timeout_seconds=COPILOT_REQUEST_TIMEOUT_SECONDS)
         (REVIEWS / f"{time.strftime('%Y%m%d-%H%M%S')}-{d.name}-fix.json").write_text(json.dumps(out, indent=2),
                                                                                      encoding="utf-8")
         if "error" in out:
@@ -1788,6 +1840,63 @@ def serve_api(port: int, wd: "Watchdog | None" = None, host: str = "127.0.0.1") 
     log(f"watchdog API on {host}:{port} (token in {TOKEN_FILE})")
 
 
+def postmortem_markdown(d: Path, packet_data: dict, out: dict) -> str:
+    meta = _json(d / "meta.json") or {}
+    result = _json(d / "result.json") or {}
+    title = out.get("title") or f"Postmortem: run {d.name}"
+    lines = [
+        f"# {title}",
+        "",
+        f"- Run: `{d.name}`",
+        f"- Task: `{meta.get('task') or 'unknown'}`",
+        f"- Map: `{meta.get('map') or 'unknown'}`",
+        f"- End reason: `{result.get('end_reason') or packet_data.get('end_reason') or 'unknown'}`",
+        f"- Verdict: `{out.get('verdict', 'unsure')}`",
+        f"- Certain: `{str(bool(out.get('certain'))).lower()}`",
+        "",
+        "## Summary",
+        "",
+        str(out.get("summary") or ""),
+        "",
+        str(out.get("analysis") or ""),
+        "",
+        "## Ranked improvements",
+        "",
+    ]
+    improvements = out.get("improvements") or []
+    if improvements:
+        lines.extend(f"{i}. {str(improvement)}" for i, improvement in enumerate(improvements, 1))
+    else:
+        lines.append("No bot-side improvements were proposed.")
+    lines.extend(["", "## Machine evidence", "",
+                  f"Generated from the complete packet for `{d.name}`.",
+                  "The packet and raw verdict are stored beside the watchdog review artifacts.",
+                  ""])
+    return "\n".join(lines)
+
+
+def run_postmortem(d: Path, model: str | None = None) -> dict:
+    p = packet(d, 20 * 60, None, full_run=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    REVIEWS.mkdir(parents=True, exist_ok=True)
+    pp = REVIEWS / f"{stamp}-{d.name}-postmortem-packet.json"
+    pp.write_text(json.dumps(p, indent=2, default=str), encoding="utf-8")
+    out = run_copilot(POSTMORTEM_PROMPT.format(packet=json.dumps(p, indent=2, default=str)),
+                      model, edits=False, max_turns=COPILOT_REVIEW_TURNS,
+                      timeout_seconds=COPILOT_REQUEST_TIMEOUT_SECONDS)
+    vp = REVIEWS / f"{stamp}-{d.name}-postmortem-verdict.json"
+    vp.write_text(json.dumps(out, indent=2), encoding="utf-8")
+    if "error" in out:
+        return {"ok": False, "packet": str(pp), "verdict": str(vp), "error": out["error"]}
+
+    postmortems = ROOT / "docs" / "postmortems"
+    postmortems.mkdir(parents=True, exist_ok=True)
+    rp = postmortems / f"{stamp}-{d.name}-postmortem.md"
+    rp.write_text(postmortem_markdown(d, p, out), encoding="utf-8")
+    return {"ok": True, "packet": str(pp), "verdict": str(vp), "report": str(rp),
+            "verdict_value": out.get("verdict"), "title": out.get("title"), "summary": out.get("summary")}
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Periodic Copilot review of the run, including stopped runs, with monitor approvals.")
     p.add_argument("--interval", type=float, default=20, help="minutes between reviews (20)")
@@ -1800,6 +1909,8 @@ def main() -> None:
     p.add_argument("--token", action="store_true", help="print the phone token and exit")
     p.add_argument("--packet", action="store_true", help="print the next review packet and exit")
     p.add_argument("--check-now", action="store_true", help="one review now, print the verdict, never alert")
+    p.add_argument("--postmortem", nargs="?", const="latest", metavar="RUN_ID",
+                   help="generate a complete Markdown postmortem for a stopped/completed run (default: latest)")
     p.add_argument("--full-run", action="store_true",
                    help="include all available events and actions instead of only the recent review window")
     p.add_argument("--always", action="store_true", help="review even while the stream is off")
@@ -1835,6 +1946,14 @@ def main() -> None:
         if Runs(RUNS).latest() is not None and _running(Runs(RUNS).latest()):
             sys.exit("a run is playing: vet seeds off-stream (it uses the same game slot)")
         vet_seeds(a.vet_seeds)
+        return
+    if a.postmortem:
+        runs = Runs(RUNS)
+        d = runs.latest() if a.postmortem == "latest" else runs.find(a.postmortem)
+        if d is None:
+            sys.exit("run not found")
+        result = run_postmortem(d, a.model)
+        print(json.dumps(result, indent=2))
         return
     if a.reset_counters:
         print(stats(since=datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S"), upgrades=0, upgrading=False, first_run=1))

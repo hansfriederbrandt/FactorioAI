@@ -165,6 +165,7 @@ def test_copilot_adapter_returns_captured_calls_to_arena_loop():
 
     class FakeSession:
         session_id = "session"
+        timeouts = []
 
         def on(self, handler):
             self.handler = handler
@@ -172,6 +173,7 @@ def test_copilot_adapter_returns_captured_calls_to_arena_loop():
 
         async def send_and_wait(self, prompt, timeout):
             assert "User:\nStart" in prompt
+            self.timeouts.append(timeout)
             self.handler(NS(
                 type=NS(value="assistant.usage"),
                 data=NS(model="auto", response_model="copilot-model-x",
@@ -217,11 +219,13 @@ def test_copilot_adapter_returns_captured_calls_to_arena_loop():
         [{"function": {"name": "observe", "description": "Look around",
                        "parameters": {"type": "object", "properties": {}}}}],
         False,
+        300.0,
     ))
     assert options["model"] == "auto"
     assert options["inference"] == {"allow_multiple_tool_calls": False}
     assert options["tools"]["available_tools"].name == "*"
     assert options["tools"]["definitions"][0].is_terminal is True
+    assert session.timeouts == [300.0]
     assert result.choices[0].message.tool_calls[0].id == "sdk_call"
     assert result.choices[0].message.tool_calls[0].function.name == "observe"
     assert json.loads(result.choices[0].message.tool_calls[0].function.arguments) == {"radius": 9}

@@ -332,7 +332,7 @@ class CopilotAdapter:
             }
 
     async def _create(self, model: str, messages: list[dict], tools: list[dict],
-                      parallel_tool_calls: bool):
+                      parallel_tool_calls: bool, timeout_seconds: float = 120.0):
         system, prompt = _copilot_messages(messages)
         calls: list[Call] = []
         sdk_tools = _copilot_tools(tools, calls, self._tool_type, self._tool_result_type)
@@ -349,7 +349,7 @@ class CopilotAdapter:
             self._requested_model = model
         unsubscribe = session.on(lambda event: self._record_usage(event, model))
         try:
-            response = await session.send_and_wait(prompt, timeout=120.0)
+            response = await session.send_and_wait(prompt, timeout=timeout_seconds)
             content = getattr(getattr(response, "data", None), "content", None) or ""
         finally:
             unsubscribe()
@@ -382,11 +382,16 @@ class CopilotAdapter:
             raise ValueError("Copilot provider supports only tool_choice='auto'")
         if extra.get("reasoning_effort"):
             raise ValueError("Copilot provider does not support --reasoning-effort in this bot")
-        unsupported = set(extra) - {"parallel_tool_calls", "reasoning_effort", "response_format"}
+        unsupported = set(extra) - {"parallel_tool_calls", "reasoning_effort", "response_format",
+                                    "timeout_seconds"}
         if unsupported:
             raise TypeError(f"unsupported Copilot request options: {sorted(unsupported)}")
+        timeout_seconds = extra.get("timeout_seconds", 120)
+        if not isinstance(timeout_seconds, (int, float)) or timeout_seconds < 1:
+            raise ValueError("timeout_seconds must be a positive number")
         return self._submit(self._create(
-            model, messages, list(tools), bool(extra.get("parallel_tool_calls", True))))
+            model, messages, list(tools), bool(extra.get("parallel_tool_calls", True)),
+            float(timeout_seconds)))
 
     def close(self) -> None:
         if self._closed:
