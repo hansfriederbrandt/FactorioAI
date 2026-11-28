@@ -358,8 +358,12 @@ class CopilotAdapter:
             unsubscribe()
             try:
                 await session.disconnect()
-            finally:
+            except RuntimeError:
+                pass
+            try:
                 await self._client.delete_session(session.session_id)
+            except RuntimeError:
+                pass
         tool_calls = [
             SimpleNamespace(
                 id=call.id,
@@ -401,12 +405,12 @@ class CopilotAdapter:
             return
         try:
             self._submit(self._client.stop())
+        except (RuntimeError, TimeoutError):
+            pass
         finally:
             self._closed = True
             self._loop.call_soon_threadsafe(self._loop.stop)
             self._thread.join(timeout=15)
-            if self._thread.is_alive():
-                raise TimeoutError("Copilot SDK runtime did not stop within 15 seconds")
 
 
 @dataclass
