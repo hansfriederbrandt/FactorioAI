@@ -2400,9 +2400,8 @@ class Crew:
                 time.sleep(max(0.5, 3 / self.w.speed))
         return f"waited {seconds:.0f} game seconds"
 
-    def auto_research(self, exclude: set = frozenset()) -> str | None:
-        """Labs must never sit idle: queue the next technology toward the level's milestones that the packs we
-        can supply allow, else the cheapest one they allow (`exclude`: already queued)."""
+    def next_research(self, exclude: set = frozenset()) -> str | None:
+        """Choose the next technology without changing the research queue."""
         if not self.base.of("labs"):
             return None
         # packs our own factories make: in chests (the foreman carries those to the labs without being asked), or
@@ -2436,6 +2435,12 @@ class Crew:
             useful = set(self.kn.tech_path("rocket-silo")) if "rocket-silo" in self.kn.techs else set(self.kn.techs)
             avail = [t for t in useful if ready(t) and (self.kn.techs[t].get("unit_count") or 0) > 0]
             pick = min(avail, key=lambda t: self.kn.techs[t].get("unit_count") or 1e9, default=None)
+        return pick
+
+    def auto_research(self, exclude: set = frozenset()) -> str | None:
+        """Labs must never sit idle: queue the next technology toward the level's milestones that the packs we
+        can supply allow, else the cheapest one they allow (`exclude`: already queued)."""
+        pick = self.next_research(exclude)
         if pick is None:
             return None
         r = self.w.act({"type": "research", "technologies": [pick], "mode": "append"})

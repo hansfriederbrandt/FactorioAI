@@ -368,6 +368,7 @@ def test_idle_labs_get_research_even_while_a_build_runs():
     the full patrol queued research; a research goal for a finished tech did nothing either."""
     import json as _j
     from arena import catalog
+    from brain.assess import labs_idle_fix
     from brain.knowledge import Knowledge
     kn = Knowledge(_j.loads(_j.dumps(catalog.get().data)))
     kn.learn_research(["steam-power", "electronics", "automation-science-pack", "automation", "logistics",
@@ -387,6 +388,9 @@ def test_idle_labs_get_research_even_while_a_build_runs():
     crew.ensure_space = lambda *a: None
     crew.w.foreman = lambda step: None
     crew.w.activity = ""
+    fix = labs_idle_fix(crew)
+    assert fix == {"do": "research", "tech": "steel-processing",
+                   "reflex": "rules:labs-idle"}
     f.busy = "factory"
     f.patrol(force=True)
     assert sent and sent[0]["technologies"] == ["steel-processing"] and sent[0]["mode"] == "append"

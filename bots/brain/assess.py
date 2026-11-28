@@ -182,6 +182,21 @@ def coal_belts_ready(kn) -> bool:
     return ready(kn)
 
 
+def labs_idle_fix(crew) -> dict | None:
+    """A rule-floor fix for idle labs: queue the next useful technology, or the opening blocker if it is
+    research. This closes the gap before the assessor has to wait for the foreman's patrol."""
+    base, w = crew.base, crew.w
+    if not base.of("labs") or (w.research or {}).get("current"):
+        return None
+    tech = crew.next_research()
+    if tech:
+        return {"do": "research", "tech": tech, "reflex": "rules:labs-idle"}
+    blocker = crew.blocker()
+    if blocker and blocker.get("do") == "research":
+        return dict(blocker, reflex="rules:labs-idle")
+    return None
+
+
 def coal_chain_alerts(crew) -> list[dict]:
     """Coal belts shared by more ports than their chest feeds: the cause behind boilers and rows running dry."""
     out = []
@@ -1013,7 +1028,10 @@ def detect(crew) -> list[dict]:
                     "what": "labs wait for science packs that are on hand or in chests: taken to them now",
                     "fix": {"do": "feed", "site": lab.id if lab else None, "item": "automation-science-pack"}})
     if base.of("labs") and not (w.research or {}).get("current"):
-        out.append({"level": "warn", "key": "labs-idle", "what": "the labs have nothing to research", "fix": None})
+        fix = labs_idle_fix(crew)
+        out.append({"level": "warn", "key": "labs-idle",
+                    "what": "the labs have nothing to research",
+                    "fix": fix})
     cur = crew.current
     if cur:
         mins = (w.now_tick() - cur["tick"]) / 3600
