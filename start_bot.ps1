@@ -1,0 +1,185 @@
+$ErrorActionPreference = "Stop"
+
+$repoRoot = $PSScriptRoot
+$image = "factoriotools/factorio:2.1.24"
+$monitorPort = 8730
+$task = "freeplay-green"
+$clockSpeed = 2
+$provider = "copilot"
+$spectatorWaitSeconds = 120
+
+function Stop-WithMessage([string]$message) {
+    Write-Host ""
+    Write-Host $message -ForegroundColor Red
+    exit 1
+}
+
+Push-Location $repoRoot
+try {
+    $issues = @()
+    $docker = Get-Command docker -ErrorAction SilentlyContinue
+    if (-not $docker) {
+        $issues += "Docker CLI nicht gefunden. Starte Docker Desktop und oeffne danach ein neues Terminal."
+    }
+
+    $uv = Get-Command uv -ErrorAction SilentlyContinue
+    if (-not $uv) {
+        $issues += "uv nicht gefunden. Installiere uv und oeffne danach ein neues Terminal."
+    }
+
+    $copilot = Get-Command copilot -ErrorAction SilentlyContinue
+    if ($provider -eq "copilot" -and -not $copilot) {
+        $issues += "GitHub Copilot CLI nicht gefunden. Installiere es, melde dich einmal mit 'copilot' an und starte dieses Skript erneut."
+    }
+
+    $whitelistPath = Join-Path $repoRoot "docker\config\server-whitelist.json"
+    if (-not (Test-Path $whitelistPath)) {
+        Stop-WithMessage "Whitelist-Datei fehlt: $whitelistPath"
+    }
+    try {
+        $whitelist = Get-Content $whitelistPath -Raw | ConvertFrom-Json
+    }
+    catch {
+        Stop-WithMessage "Whitelist ist kein gueltiges JSON: $whitelistPath"
+    }
+    if (-not $whitelist -or $whitelist.Count -eq 0) {
+        Stop-WithMessage "Die Server-Whitelist ist leer. Trage deinen Factorio-Spielnamen in docker\config\server-whitelist.json ein."
+    }
+    Write-Host ("Whitelist: " + (@($whitelist) -join ", "))
+
+    if ($docker) {
+        Write-Host "Pruefe, ob Docker Engine laeuft..."
+        $dockerVersion = & $docker.Source info --format "{{.ServerVersion}}" 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $issues += "Docker Engine ist nicht erreichbar. Starte Docker Desktop, warte bis es bereit ist und versuche es erneut.`n$dockerVersion"
+        }
+        else {
+            Write-Host "Docker Engine: $dockerVersion"
+        }
+    }
+
+    if ($issues.Count -gt 0) {
+        Stop-WithMessage ("Bitte erst diese Voraussetzungen erfuellen:`n - " + ($issues -join "`n - "))
+    }
+
+    $env:UV_PROJECT_ENVIRONMENT = Join-Path $env:LOCALAPPDATA "FactorioAI\factorio-ai-venv"
+    $env:UV_NO_EDITABLE = "1"
+    Remove-Item Env:VIRTUAL_ENV -ErrorAction SilentlyContinue
+    Write-Host "Python-Umgebung: $env:UV_PROJECT_ENVIRONMENT"
+
+    Write-Host "Pruefe die Factorio-Version..."
+    $null = & $docker.Source image inspect $image --format "{{.Id}}" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Image fehlt; lade $image herunter..."
+        & $docker.Source pull $image
+        if ($LASTEXITCODE -ne 0) {
+            Stop-WithMessage "Das Factorio-Docker-Image konnte nicht geladen werden."
+        }
+    }
+
+    Write-Host "Pruefe/installiere die Projekt-Abhaengigkeiten..."
+    & $uv.Source sync --extra copilot --no-editable
+    if ($LASTEXITCODE -ne 0) {
+        Stop-WithMessage "uv konnte die Projekt-Abhaengigkeiten nicht bereitstellen."
+    }
+
+    Write-Host "Pruefe die GitHub-Copilot-Authentifizierung..."
+    $authCheck = @'
+import asyncio
+from pathlib import Path
+from copilot import CopilotClient, RuntimeConnection
+
+async def main():
+    client = CopilotClient(
+        mode="coding-agent",
+        runtime=RuntimeConnection.for_default(base_directory=str(Path.home() / ".copilot")),
+        github={"use_logged_in_user": True},
+    )
+    try:
+        status = await client.get_auth_status()
+        if not status.is_authenticated:
+            print("FACTORIOAI_COPILOT_AUTH_FAILED:" + (status.status_message or "Nicht angemeldet"))
+            return 1
+        print("FACTORIOAI_COPILOT_AUTH_OK:" + (status.login or "angemeldet"))
+        return 0
+    finally:
+        await client.stop()
+
+raise SystemExit(asyncio.run(main()))
+'@
+    $authCheckHex = [BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($authCheck)).Replace("-", "")
+    $authCommand = "exec(bytes.fromhex('$authCheckHex'))"
+    $authProcess = New-Object System.Diagnostics.Process
+    $authProcess.StartInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $authProcess.StartInfo.FileName = $uv.Source
+    $authProcess.StartInfo.Arguments = "run --no-sync python -c $authCommand"
+    $authProcess.StartInfo.WorkingDirectory = $repoRoot
+    $authProcess.StartInfo.UseShellExecute = $false
+    $authProcess.StartInfo.CreateNoWindow = $true
+    $authProcess.StartInfo.RedirectStandardOutput = $true
+    $authProcess.StartInfo.RedirectStandardError = $true
+    $null = $authProcess.Start()
+    $authStdoutTask = $authProcess.StandardOutput.ReadToEndAsync()
+    $authStderrTask = $authProcess.StandardError.ReadToEndAsync()
+    $authProcess.WaitForExit()
+    $authOutput = $authStdoutTask.Result
+    $authError = $authStderrTask.Result
+    $authExitCode = $authProcess.ExitCode
+    $authLine = $authOutput -split "\r?\n" | Where-Object { "$_" -match "^FACTORIOAI_COPILOT_AUTH_OK:" } | Select-Object -Last 1
+    if ($authExitCode -ne 0 -or -not $authLine) {
+        $authDetails = (($authOutput, $authError) -join "`n").Trim()
+        Stop-WithMessage ("Copilot-Authentifizierung konnte nicht bestaetigt werden. Fuehre 'copilot login' aus und starte das Skript erneut.`n$authDetails")
+    }
+    Write-Host ("Copilot-Anmeldung bestaetigt: " + ($authLine -replace "^FACTORIOAI_COPILOT_AUTH_OK:", ""))
+
+    $monitorUrl = "http://127.0.0.1:$monitorPort"
+    Write-Host ""
+    Write-Host "Starte Factorio-Server und Bot. Das Spiel wartet bis zu $spectatorWaitSeconds Sekunden auf einen Zuschauer."
+    Write-Host "Spielgeschwindigkeit: ${clockSpeed}x"
+    Write-Host "Zum Zuschauen in Factorio 2.1.24: Multiplayer > Connect > 127.0.0.1:34300"
+    Write-Host "Im Spiel kannst du im Chat /cam on eingeben."
+    Write-Host ""
+
+    $runArgs = @(
+        "run", "--no-sync", "python", "-m", "arena.cli", "local-run",
+        "--backend", "factorio",
+        "--task", $task,
+        "--clock-speed", "$clockSpeed",
+        "--bot", "brain",
+        "--strategist", "openai",
+        "--provider", $provider,
+        "--overseer-effort", "none",
+        "--watch", "$spectatorWaitSeconds",
+        "--monitor", "$monitorPort"
+    )
+    $process = Start-Process -FilePath $uv.Source -ArgumentList $runArgs -WorkingDirectory $repoRoot -NoNewWindow -PassThru
+
+    $monitorOpened = $false
+    $monitorDeadline = (Get-Date).AddMinutes(5)
+    while (-not $process.HasExited -and (Get-Date) -lt $monitorDeadline) {
+        try {
+            $response = Invoke-WebRequest -Uri $monitorUrl -UseBasicParsing -TimeoutSec 2
+            if ($response.StatusCode -eq 200) {
+                Start-Process $monitorUrl
+                Write-Host "Overlay im Browser geoeffnet: $monitorUrl"
+                $monitorOpened = $true
+                break
+            }
+        }
+        catch {
+            Start-Sleep -Seconds 2
+        }
+    }
+
+    if (-not $monitorOpened -and -not $process.HasExited) {
+        Write-Host "Monitor noch nicht erreichbar. Sobald der Run gestartet ist, im Browser oeffnen: $monitorUrl" -ForegroundColor Yellow
+    }
+
+    $process.WaitForExit()
+    if ($process.ExitCode -ne 0) {
+        Stop-WithMessage "Der Bot-Prozess wurde mit Exit-Code $($process.ExitCode) beendet."
+    }
+}
+finally {
+    Pop-Location
+}
