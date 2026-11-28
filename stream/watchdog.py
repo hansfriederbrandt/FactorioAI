@@ -974,6 +974,21 @@ class Watchdog:
         self.a = a
         self.runs = Runs(RUNS)
         self.prev: dict[str, dict] = {}          # run id -> the packet of its previous review
+        self.active_tasks = 0
+
+    def begin_task(self) -> None:
+        with LOCK:
+            self.active_tasks = getattr(self, "active_tasks", 0) + 1
+
+    def end_task(self) -> None:
+        with LOCK:
+            self.active_tasks = max(0, getattr(self, "active_tasks", 0) - 1)
+
+    def is_busy(self) -> bool:
+        with LOCK:
+            if getattr(self, "active_tasks", 0):
+                return True
+        return bool(stats().get("upgrading"))
 
     def playing_run(self) -> Path | None:
         """The newest run, even if its bot is stopped or has written a result.
@@ -988,6 +1003,13 @@ class Watchdog:
         return self.runs.latest()
 
     def review(self, alert: bool = True) -> str:
+        self.begin_task()
+        try:
+            return self._review(alert)
+        finally:
+            self.end_task()
+
+    def _review(self, alert: bool = True) -> str:
         d = self.playing_run()
         if d is None:
             write_status(last_check=now_iso(), last_verdict="ok", note="no run is playing")
@@ -1065,13 +1087,17 @@ class Watchdog:
                 update_alert(al["id"], status="closed", result="run folder not found; nothing done")
 
     def fix(self, al: dict, d: Path, text: str) -> None:
-        update_alert(al["id"], status="fixing")
-        st = stats()
-        stats(upgrades=st["upgrades"] + 1, upgrading=True)   # the screen shows "Self-upgrade #n" while it works
+        self.begin_task()
         try:
-            self._fix(al, d, text)
+            update_alert(al["id"], status="fixing")
+            st = stats()
+            stats(upgrades=st["upgrades"] + 1, upgrading=True)   # the screen shows "Self-upgrade #n" while it works
+            try:
+                self._fix(al, d, text)
+            finally:
+                stats(upgrading=False)
         finally:
-            stats(upgrading=False)
+            self.end_task()
 
     def _fix(self, al: dict, d: Path, text: str) -> None:
         dirty = _upgrade_worktree_error(ROOT)
@@ -1320,7 +1346,11 @@ class Watchdog:
         self.ensure_monitor()
         while True:
             try:
-                self.handle_replies()                       # your answers are handled even off-stream
+                self.begin_task()
+                try:
+                    self.handle_replies()                       # your answers are handled
+                finally:
+                    self.end_task()
                 run_exists = self.playing_run() is not None
                 if not run_exists and not self.a.always:
                     self.next_check = max(self.next_check, time.time() + self.a.interval * 60)  # first one an hour in
@@ -1344,7 +1374,7 @@ def token() -> str:
     return TOKEN_FILE.read_text(encoding="utf-8").strip()
 
 
-def status_body(runs: Runs) -> dict:
+def status_body(runs: Runs, wd: "Watchdog | None" = None) -> dict:
     s = _json(STATUS) or {}
     d = runs.latest()
     live = (_json(d / "bot_live.json") or {}) if d else {}
@@ -1352,6 +1382,7 @@ def status_body(runs: Runs) -> dict:
     total = len(((meta.get("task_config") or {}).get("score") or {}).get("milestones", [])) or 1
     gm = live.get("game_minute") or 0
     return {"run_id": d.name if d else None,
+            "busy": bool(wd and wd.is_busy()),
             "game_time": f"{int(gm // 60)}:{int(gm % 60):02d}:{int(gm * 60 % 60):02d}",
             "rocket_pct": round(100 * len(live.get("milestones") or {}) / total, 1),
             "playing": bool(d and _running(d)), "last_check": s.get("last_check"),
@@ -1385,7 +1416,7 @@ def make_handler(runs: Runs, tok: str, wd: "Watchdog | None" = None):
             path, _, q = self.path.partition("?")
             if path == "/api/status":
                 try:
-                    return self._send(200, status_body(runs))
+                    return self._send(200, status_body(runs, wd))
                 except Exception as exc:  # noqa: BLE001
                     return self._send(500, {"error": str(exc)[:200]})
             if path == "/api/alerts":

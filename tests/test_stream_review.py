@@ -207,6 +207,24 @@ def test_watchdog_has_no_obs_control_api():
     assert "/api/stream/" not in source
 
 
+def test_watchdog_status_reports_active_tasks(tmp_path, monkeypatch):
+    import watchdog as w
+
+    monkeypatch.setattr(w, "STATUS", tmp_path / "status.json")
+    monkeypatch.setattr(w, "STATS", tmp_path / "stats.json")
+
+    class Runs:
+        def latest(self):
+            return None
+
+    dog = w.Watchdog.__new__(w.Watchdog)
+    dog.active_tasks = 1
+    assert w.status_body(Runs(), dog)["busy"] is True
+
+    dog.active_tasks = 0
+    assert w.status_body(Runs(), dog)["busy"] is False
+
+
 def test_watchdog_does_not_skip_new_run_for_alert_from_an_old_run(tmp_path, monkeypatch):
     import watchdog as w
 

@@ -220,6 +220,26 @@ raise SystemExit(asyncio.run(main()))
 }
 finally {
     if ($watchdogProcess) {
+        $tokenPath = Join-Path $repoRoot "secrets\phone_token"
+        if (Test-Path $tokenPath) {
+            $watchdogToken = (Get-Content $tokenPath -Raw).Trim()
+            while (-not $watchdogProcess.HasExited) {
+                try {
+                    $watchdogStatus = Invoke-RestMethod -Uri "http://127.0.0.1:8740/api/status" -Headers @{
+                        Authorization = "Bearer $watchdogToken"
+                    } -TimeoutSec 5
+                    if (-not $watchdogStatus.busy) {
+                        break
+                    }
+                    Write-Host "Warte auf laufende Watchdog-Aufgaben (z. B. Selbstverbesserung, Test oder Commit)..." -ForegroundColor Yellow
+                    Start-Sleep -Seconds 5
+                }
+                catch {
+                    Start-Sleep -Seconds 5
+                }
+            }
+        }
+
         $watchdogPids = @()
         if (-not $watchdogProcess.HasExited) {
             $watchdogPids += $watchdogProcess.Id
