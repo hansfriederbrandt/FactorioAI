@@ -2,6 +2,7 @@
 
 import json
 import time
+from pathlib import Path
 
 from arena.monitor import Runs
 
@@ -33,6 +34,15 @@ def test_monitor_reads_a_run_folder(tmp_path):
     assert trace["latest_seq"] == 3 and len(trace["calls"]) == 3
     assert trace["calls"][-1]["request"] == {"type": "stats"}
     assert trace["calls"][-1]["response"]["data"] == {"milestones": {"a": 300}}
+
+
+def test_monitor_upgrade_render_preserves_details_and_drafts():
+    html = (Path(__file__).resolve().parents[1] / "arena" / "monitor.html").read_text(encoding="utf-8")
+    assert 'details[data-upgrade-detail][open]' in html
+    assert 'data-upgrade-detail="${esc(a.id)}"' in html
+    assert 'openDetails.has(detail.dataset.upgradeDetail)' in html
+    assert 'textarea.upgrade-reply' in html
+    assert 'replyDrafts.get(replyId)' in html
 
 
 def test_python_trace_endpoint_serves_detailed_calls(tmp_path):

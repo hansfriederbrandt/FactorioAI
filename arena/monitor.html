@@ -440,6 +440,10 @@ async function postJSON(u, body) {
 
 function renderUpgrades(alerts) {
   const relevant = alerts.filter(a => a.run_id === current);
+  const openDetails = new Set(Array.from($("upgradeList").querySelectorAll("details[data-upgrade-detail][open]"),
+    detail => detail.dataset.upgradeDetail));
+  const replyDrafts = new Map(Array.from($("upgradeList").querySelectorAll("textarea.upgrade-reply"),
+    textarea => [textarea.id, textarea.value]));
   const openCount = relevant.filter(a => a.status === "open").length;
   const badge = $("upgradeBadge");
   badge.hidden = !openCount;
@@ -453,9 +457,11 @@ function renderUpgrades(alerts) {
     const waitingForResume = a.kind === "resume" || (["failed", "approval"].includes(a.kind) && !a.run_active);
     const canResume = a.kind === "resume" || !!a.can_resume;
     const status = a.status === "answered" ? `awaiting watchdog · ${a.reply && a.reply.decision || ""}` : a.status;
+    const replyId = `upgrade-text-${esc(a.id)}`;
+    const draft = replyDrafts.get(replyId) || "";
     const actions = a.status !== "open" ? `<div class="upgrade-status">${esc(status)}</div>` : `
-      <textarea class="upgrade-reply" id="upgrade-text-${esc(a.id)}" maxlength="4000"
-        placeholder="${waitingForResume ? "Optional note for Copilot if requesting another fix…" : "Optional instructions for the approved fix…"}"></textarea>
+      <textarea class="upgrade-reply" id="${replyId}" maxlength="4000"
+        placeholder="${waitingForResume ? "Optional note for Copilot if requesting another fix…" : "Optional instructions for the approved fix…"}">${esc(draft)}</textarea>
       <div class="upgrade-actions">
         ${waitingForResume
           ? `${canResume ? `<button class="btn primary" data-upgrade="${esc(a.id)}" data-decision="run" data-choice="continue">Continue from save</button>` : ""}
@@ -468,13 +474,20 @@ function renderUpgrades(alerts) {
       <div class="h"><span>${esc(a.title || "Watchdog report")} · ${esc(a.kind || "")}</span>
         <span class="upgrade-status">${esc(status)} · ${esc(a.created || "")}</span></div>
       <div>${esc(a.summary || "")}</div>
-      <details style="margin-top:8px"><summary class="muted" style="cursor:pointer">Analysis and proposed changes</summary>
+      <details data-upgrade-detail="${esc(a.id)}" style="margin-top:8px"><summary class="muted" style="cursor:pointer">Analysis and proposed changes</summary>
         <div class="upgrade-analysis">${esc(a.analysis || "No detailed analysis.")}</div>
         ${a.result ? `<div class="upgrade-analysis">${esc(a.result)}</div>` : ""}
       </details>
       ${actions}
     </article>`;
   }).join("");
+  $("upgradeList").querySelectorAll("details[data-upgrade-detail]").forEach(detail => {
+    detail.open = openDetails.has(detail.dataset.upgradeDetail);
+  });
+  replyDrafts.forEach((value, id) => {
+    const textarea = $(id);
+    if (textarea) textarea.value = value;
+  });
   $("upgradeList").querySelectorAll("button[data-upgrade]").forEach(button => {
     button.addEventListener("click", () => replyUpgrade(button));
   });
