@@ -10,6 +10,32 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "stream"))
 
 
+def test_copilot_request_retries_one_idle_timeout():
+    import watchdog as w
+
+    class Completions:
+        attempts = 0
+
+        def create(self, **kwargs):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise TimeoutError("session idle")
+            return {"ok": True}
+
+    class Client:
+        chat = type("Chat", (), {"completions": Completions()})()
+
+    result = w._create_copilot_response(
+        Client(),
+        "mai-code-2-flash",
+        [{"role": "user", "content": "Fix"}],
+        [],
+        600.0,
+    )
+    assert result == {"ok": True}
+    assert Client.chat.completions.attempts == 2
+
+
 def _run(tmp_path, events, live):
     d = tmp_path / "20261121-140755-c977a4"
     d.mkdir()

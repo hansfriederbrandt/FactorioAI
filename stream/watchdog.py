@@ -557,7 +557,8 @@ AGENT_WRITE_ROOTS = {"bots", "tests", "docs"}
 COPILOT_REVIEW_TURNS = 24
 COPILOT_REVIEW_TOOL_CALLS = 12
 COPILOT_FIX_TURNS = 64
-COPILOT_REQUEST_TIMEOUT_SECONDS = 300
+COPILOT_REQUEST_TIMEOUT_SECONDS = 600
+COPILOT_REQUEST_RETRIES = 1
 
 
 def _agent_path(root: Path, raw: str, write: bool = False) -> Path:
@@ -721,6 +722,26 @@ def _restore_copilot_changes(root: Path, state: dict) -> None:
             path.write_text(original, encoding="utf-8")
 
 
+def _create_copilot_response(client, model: str, messages: list[dict], tools: list[dict],
+                             timeout_seconds: float) -> Any:
+    """Retry one idle timeout; SDK sessions are fresh, so a retry cannot reuse partial tool state."""
+    for attempt in range(COPILOT_REQUEST_RETRIES + 1):
+        try:
+            return client.chat.completions.create(
+                model=model,
+                messages=messages,
+                tools=tools,
+                tool_choice="auto",
+                parallel_tool_calls=False,
+                response_format={"type": "json_object"},
+                timeout_seconds=timeout_seconds,
+            )
+        except TimeoutError:
+            if attempt >= COPILOT_REQUEST_RETRIES:
+                raise
+    raise AssertionError("unreachable")
+
+
 def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
                 state: dict | None = None, max_turns: int = COPILOT_REVIEW_TURNS,
                 timeout_seconds: float = COPILOT_REQUEST_TIMEOUT_SECONDS) -> dict:
@@ -747,9 +768,7 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
         forced_review_finish = False
         for turn in range(max_turns):
             request_tools = [] if forced_review_finish else tools
-            response = client.chat.completions.create(model=model, messages=messages, tools=request_tools,
-                                                      tool_choice="auto", parallel_tool_calls=False,
-                                                      timeout_seconds=timeout_seconds)
+            response = _create_copilot_response(client, model, messages, request_tools, timeout_seconds)
             message = response.choices[0].message
             calls = list(message.tool_calls or [])
             content = message.content or ""

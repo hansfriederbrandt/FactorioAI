@@ -332,7 +332,8 @@ class CopilotAdapter:
             }
 
     async def _create(self, model: str, messages: list[dict], tools: list[dict],
-                      parallel_tool_calls: bool, timeout_seconds: float = 120.0):
+                      parallel_tool_calls: bool, timeout_seconds: float = 120.0,
+                      response_format: dict | None = None):
         system, prompt = _copilot_messages(messages)
         calls: list[Call] = []
         sdk_tools = _copilot_tools(tools, calls, self._tool_type, self._tool_result_type)
@@ -352,7 +353,13 @@ class CopilotAdapter:
             self._requested_model = model
         unsubscribe = session.on(lambda event: self._record_usage(event, model))
         try:
-            response = await session.send_and_wait(prompt, timeout=timeout_seconds)
+            send_kwargs = {"timeout": timeout_seconds}
+            if response_format and response_format.get("type") == "json_object":
+                send_kwargs["response_schema"] = {
+                    "type": "object",
+                    "additionalProperties": True,
+                }
+            response = await session.send_and_wait(prompt, **send_kwargs)
             content = getattr(getattr(response, "data", None), "content", None) or ""
         finally:
             unsubscribe()
@@ -396,9 +403,13 @@ class CopilotAdapter:
         timeout_seconds = extra.get("timeout_seconds", 120)
         if not isinstance(timeout_seconds, (int, float)) or timeout_seconds < 1:
             raise ValueError("timeout_seconds must be a positive number")
+        response_format = extra.get("response_format")
+        if response_format is not None:
+            if not isinstance(response_format, dict) or response_format.get("type") != "json_object":
+                raise ValueError("Copilot response_format must be {'type': 'json_object'}")
         return self._submit(self._create(
             model, messages, list(tools), bool(extra.get("parallel_tool_calls", True)),
-            float(timeout_seconds)))
+            float(timeout_seconds), response_format))
 
     def close(self) -> None:
         if self._closed:

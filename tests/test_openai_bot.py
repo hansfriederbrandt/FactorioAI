@@ -191,6 +191,59 @@ def test_copilot_session_cleanup_errors_do_not_discard_response():
     assert result.choices[0].message.content == "review complete"
 
 
+def test_copilot_adapter_passes_json_object_as_response_schema():
+    class FakeSession:
+        session_id = "session"
+        sent = None
+
+        def on(self, handler):
+            return lambda: None
+
+        async def send_and_wait(self, prompt, **kwargs):
+            self.sent = (prompt, kwargs)
+            return NS(data=NS(content='{"fixed": true}'))
+
+        async def disconnect(self):
+            pass
+
+    class FakeClient:
+        def __init__(self):
+            self.session = FakeSession()
+
+        async def create_session(self, **kwargs):
+            return self.session
+
+        async def delete_session(self, session_id):
+            pass
+
+    adapter = object.__new__(openai_bot.CopilotAdapter)
+    adapter._client = FakeClient()
+    adapter._tool_set_type = type("ToolSet", (), {"add_custom": lambda self, name: self})
+    adapter._tool_type = type("Tool", (), {})
+    adapter._tool_result_type = type("ToolResult", (), {})
+    adapter._usage_lock = openai_bot.threading.Lock()
+    adapter._usage_api_calls = 0
+    adapter._usage_credits = 0.0
+    adapter._usage_credits_reported = False
+    adapter._usage_models = {}
+    adapter._requested_model = ""
+
+    result = asyncio.run(adapter._create(
+        "mai-code-2-flash",
+        [{"role": "system", "content": "System"}, {"role": "user", "content": "Return JSON"}],
+        [],
+        False,
+        600.0,
+        {"type": "json_object"},
+    ))
+    assert result.choices[0].message.content == '{"fixed": true}'
+    assert adapter._client.session.sent[1]["timeout"] == 600.0
+    assert adapter._client.session.sent[1]["response_schema"] == {
+        "type": "object",
+        "additionalProperties": True,
+    }
+
+
 @pytest.mark.parametrize(("model", "fusion_config"), [
     ("auto", None),
     ("fusion", {"capi": {"fusion_tier": "standard"}}),
