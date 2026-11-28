@@ -191,7 +191,7 @@ def test_copilot_session_cleanup_errors_do_not_discard_response():
     assert result.choices[0].message.content == "review complete"
 
 
-def test_copilot_adapter_passes_json_object_as_response_schema():
+def test_copilot_adapter_accepts_json_object_response_format_without_sdk_schema():
     class FakeSession:
         session_id = "session"
         sent = None
@@ -238,10 +238,7 @@ def test_copilot_adapter_passes_json_object_as_response_schema():
     ))
     assert result.choices[0].message.content == '{"fixed": true}'
     assert adapter._client.session.sent[1]["timeout"] == 600.0
-    assert adapter._client.session.sent[1]["response_schema"] == {
-        "type": "object",
-        "additionalProperties": True,
-    }
+    assert "response_schema" not in adapter._client.session.sent[1]
 
 
 @pytest.mark.parametrize(("model", "fusion_config"), [

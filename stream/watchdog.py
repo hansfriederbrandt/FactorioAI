@@ -733,7 +733,6 @@ def _create_copilot_response(client, model: str, messages: list[dict], tools: li
                 tools=tools,
                 tool_choice="auto",
                 parallel_tool_calls=False,
-                response_format={"type": "json_object"},
                 timeout_seconds=timeout_seconds,
             )
         except TimeoutError:

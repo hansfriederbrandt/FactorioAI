@@ -354,11 +354,6 @@ class CopilotAdapter:
         unsubscribe = session.on(lambda event: self._record_usage(event, model))
         try:
             send_kwargs = {"timeout": timeout_seconds}
-            if response_format and response_format.get("type") == "json_object":
-                send_kwargs["response_schema"] = {
-                    "type": "object",
-                    "additionalProperties": True,
-                }
             response = await session.send_and_wait(prompt, **send_kwargs)
             content = getattr(getattr(response, "data", None), "content", None) or ""
         finally:
