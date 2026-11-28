@@ -512,6 +512,21 @@ def is_frontier(goal: dict | None) -> bool:
         and not str(goal.get("reflex", "")).startswith(("rules:", "assessor:", "close-out:"))
 
 
+def is_red_science_frontier(goal: dict | None) -> bool:
+    """The automated automation-science factory is the primary production frontier."""
+    return bool(goal) and goal.get("do") == "build" and goal.get("module") == "factory" \
+        and goal.get("item") == "automation-science-pack"
+
+
+def pin_red_science(goals: list[dict]) -> dict | None:
+    """Move red science to the front of the plan without letting it displace urgent safety fixes."""
+    for i, goal in enumerate(goals):
+        if is_red_science_frontier(goal):
+            goals.insert(0, goals.pop(i))
+            return goals[0]
+    return None
+
+
 def may_interrupt(crew, alert_keys) -> bool:
     """May the goal in hand be paused for these alerts? Base-wide trouble: yes. A frontier goal: no (site
     problems wait for it; their fixes run right after it). Anything else: at most once every
@@ -548,6 +563,9 @@ def next_goal(crew, goals: list[dict], now: float) -> tuple[dict, str, float]:
     if not real:
         crew.plan_starved_since = None
     waited = plan_waited_min(crew, now)
+    # Red science is the first production frontier. Pin it ahead of close-out and later-plan work once it
+    # reaches the plan, while urgent coal/power/lab fixes still run first.
+    red = pin_red_science(goals)
     if crew.urgent or crew.closeout_queue:
         if real and getattr(crew, "plan_starved_since", None) is None:
             crew.plan_starved_since = now
@@ -556,6 +574,9 @@ def next_goal(crew, goals: list[dict], now: float) -> tuple[dict, str, float]:
                           and g.get("do") in QUICK_FIX_DOS), None)
             if quick is not None:
                 return crew.urgent.pop(quick), "urgent", waited
+            if red is not None:
+                crew.plan_starved_since = None
+                return goals.pop(0), "aged", waited
             while goals[0].get("do") == "wait":
                 goals.pop(0)
             # research passes through (no crew time); feeds, removes and links never take the aged turn
@@ -566,6 +587,9 @@ def next_goal(crew, goals: list[dict], now: float) -> tuple[dict, str, float]:
             return goal, "aged", waited
         if crew.urgent:
             return crew.urgent.pop(0), "urgent", waited
+        if red is not None:
+            crew.plan_starved_since = None
+            return goals.pop(0), "plan", waited
         return crew.closeout_queue.pop(0), "closeout", waited
     if goals:
         goal = goals.pop(0)

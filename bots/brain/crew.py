@@ -1711,6 +1711,9 @@ class Crew:
                 msg += "; " + self.link()
             except BuildError as exc:
                 msg += f"; linking its inputs failed for now: {str(exc)[:120]}"
+                from .agenda import agenda_of
+                agenda_of(self).propose(self, {"do": "link", "site": site.id,
+                                               "reflex": "rules: terminal factory input not yet belted"}, "rules")
         return msg
 
     PLATE_ORE = {"iron-plate": "iron-ore", "copper-plate": "copper-ore"}

@@ -32,7 +32,8 @@ from typing import Any
 from .belts import LINK_REACH
 
 FUELS = ("coal", "wood")
-CRITICAL = ("coal", "boiler", "power", "fuel", "pipe", "belt-foreign", "gap-", "labs-feed", "labs-topup")   # keys the rule floor fixes itself
+CRITICAL = ("coal", "boiler", "power", "fuel", "pipe", "belt-foreign", "gap-", "labs-feed", "labs-topup",
+            "labs-idle")   # keys the rule floor fixes itself
 SOON = ("rebuild-", "swap-", "ore-soon-", "trunk-", "modules-", "retire-", "headroom-", "scout-")  # keys it queues by itself without pausing the goal in hand (planned)
 FAR_LINK = "a link reaches"     # in a link failure: only the distance stopped it (Crew._link_port), a trunk fixes it
 TRUNK_AUTO_MAX = 600            # Manhattan tiles: a farther source is better made next to the site than belted over
@@ -899,13 +900,26 @@ def detect(crew) -> list[dict]:
     if starved:
         # coal piling up somewhere: the burners lack deliveries, not coal; else there is too little coal
         enough = b["net_per_min"] > 0 or b["stock"] >= 40 * len(starved)
-        out.append({"level": "warn", "key": "fuel-starved-mines",
-                    "what": f"{len(starved)} burner mine(s) out of fuel (sites {', '.join(str(s.id) for s in starved[:6])})"
-                            + (": hand-fed burners outgrew the foreman; replace them with electric_mine rows (coal "
-                               "by belt)" if enough else ": more burners than the coal supply feeds"),
-                    "fix": ({"do": "feed", "site": starved[0].id, "item": "coal", "count": 20 * int(
-                        starved[0].params.get("count", 2))} if enough else coal_fix(crew, max(
-                        -b["net_per_min"], 2.25 * sum(int(s.params.get("count", 1)) for s in starved))))})
+        electric = "electric-mining-drill" in getattr(crew.kn, "researched", set())
+        if enough and electric:
+            for s in starved[:3]:
+                r = s.params.get("resource")
+                n = max(2, int(s.params.get("count", 2)))
+                out.append({"level": "urgent", "key": f"burner-batch-replace-{s.id}",
+                            "what": f"burner mine site {s.id} is out of fuel; replace the burner row with electric "
+                                    f"drills in the next small batch",
+                            "fix": {"do": "replace", "site": s.id,
+                                    "with": {"do": "build", "module": "electric_mine", "resource": r,
+                                             "count": n, "into": s.params.get("into", "chest")},
+                                    "force": True}})
+        else:
+            out.append({"level": "warn", "key": "fuel-starved-mines",
+                        "what": f"{len(starved)} burner mine(s) out of fuel (sites {', '.join(str(s.id) for s in starved[:6])})"
+                                + (": hand-fed burners outgrew the foreman; replace them with electric_mine rows (coal "
+                                   "by belt)" if enough else ": more burners than the coal supply feeds"),
+                        "fix": ({"do": "feed", "site": starved[0].id, "item": "coal", "count": 20 * int(
+                            starved[0].params.get("count", 2))} if enough else coal_fix(crew, max(
+                            -b["net_per_min"], 2.25 * sum(int(s.params.get("count", 1)) for s in starved))))})
 
     # belt links that keep failing: say why once, so nobody keeps asking for the same link
     for q in (crew.stuck_links() if hasattr(crew, "stuck_links") else []):
@@ -1029,7 +1043,7 @@ def detect(crew) -> list[dict]:
                     "fix": {"do": "feed", "site": lab.id if lab else None, "item": "automation-science-pack"}})
     if base.of("labs") and not (w.research or {}).get("current"):
         fix = labs_idle_fix(crew)
-        out.append({"level": "warn", "key": "labs-idle",
+        out.append({"level": "urgent", "key": "labs-idle",
                     "what": "the labs have nothing to research",
                     "fix": fix})
     cur = crew.current

@@ -19,6 +19,16 @@ def _queues(urgent=(), closeout=()):
 GREEN = {"do": "build", "module": "factory", "item": "logistic-science-pack", "per_minute": 15}
 FIX = {"do": "link", "reflex": "assessor: x"}
 FEED = {"do": "feed", "site": 3, "item": "coal", "count": 10, "reflex": "rules: out of fuel"}
+RED = {"do": "build", "module": "factory", "item": "automation-science-pack", "per_minute": 6}
+
+
+def test_red_science_is_pinned_ahead_of_closeout_and_later_goals():
+    crew = _queues(closeout=[{"do": "replace", "site": 4}])
+    later = {"do": "build", "module": "pumpjack"}
+    plan = [later, dict(RED)]
+    goal, source, _ = upkeep.next_goal(crew, plan, now=40 * MIN)
+    assert goal["item"] == "automation-science-pack" and source == "plan"
+    assert plan == [later]
 
 
 def test_fixes_go_first_until_the_plan_has_waited_too_long():
