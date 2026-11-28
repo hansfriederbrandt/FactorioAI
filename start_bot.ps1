@@ -1,3 +1,13 @@
+param(
+    [Alias("GameLengthMinutes")]
+    [ValidateRange(1, 10080)]
+    [double]$GameMinutes = 60,
+
+    [Alias("WatchdogIntervalMinutes")]
+    [ValidateRange(1, 1440)]
+    [double]$WatchdogCheckMinutes = 20
+)
+
 $ErrorActionPreference = "Stop"
 
 $repoRoot = $PSScriptRoot
@@ -142,6 +152,8 @@ raise SystemExit(asyncio.run(main()))
     Write-Host ""
     Write-Host "Starte Factorio-Server und Bot. Das Spiel wartet bis zu $spectatorWaitSeconds Sekunden auf einen Zuschauer."
     Write-Host "Spielgeschwindigkeit: ${clockSpeed}x"
+    Write-Host "Spiellaenge: $GameMinutes Spielminuten"
+    Write-Host "Watchdog-Pruefintervall: $WatchdogCheckMinutes Minuten"
     Write-Host "Zum Zuschauen in Factorio 2.1.24: Multiplayer > Connect > 127.0.0.1:34300"
     Write-Host "Im Spiel kannst du im Chat /cam on eingeben."
     Write-Host ""
@@ -157,26 +169,28 @@ raise SystemExit(asyncio.run(main()))
         "--model", "mai-code-2-flash",
         "--overseer-effort", "none",
         "--watch", "$spectatorWaitSeconds",
+        "--game-minutes", "$GameMinutes",
         "--monitor", "$monitorPort"
     )
     $process = Start-Process -FilePath $pythonExe -ArgumentList $runArgs -WorkingDirectory $repoRoot -NoNewWindow -PassThru
     $watchdogRunning = Get-NetTCPConnection -LocalPort 8740 -State Listen -ErrorAction SilentlyContinue
-    if (-not $watchdogRunning) {
-        $watchdogArgs = @(
-            "stream/watchdog.py",
-            "--no-stream",
-            "--no-client",
-            "--no-game",
-            "--interval", "20",
-            "--model", "mai-code-2-flash"
-        )
-        $watchdogProcess = Start-Process -FilePath $pythonExe -ArgumentList $watchdogArgs `
-            -WorkingDirectory $repoRoot -NoNewWindow -PassThru
-        Write-Host "Watchdog gestartet (Prüfungen alle 20 Minuten auch ohne Stream): http://127.0.0.1:8740"
+    if ($watchdogRunning) {
+        $listenerProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $($watchdogRunning.OwningProcess)" `
+            -ErrorAction SilentlyContinue
+        if ($listenerProcess -and $listenerProcess.CommandLine -match '(?i)stream[\\/]+watchdog\.py') {
+            Stop-Process -Id $listenerProcess.ProcessId -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+        }
     }
-    else {
-        Write-Host "Watchdog läuft bereits auf Port 8740."
-    }
+
+    $watchdogArgs = @(
+        "stream/watchdog.py",
+        "--interval", "$WatchdogCheckMinutes",
+        "--model", "mai-code-2-flash"
+    )
+    $watchdogProcess = Start-Process -FilePath $pythonExe -ArgumentList $watchdogArgs `
+        -WorkingDirectory $repoRoot -NoNewWindow -PassThru
+    Write-Host "Watchdog gestartet (Prüfungen alle $WatchdogCheckMinutes Minuten): http://127.0.0.1:8740"
 
     $monitorOpened = $false
     $monitorDeadline = (Get-Date).AddMinutes(5)

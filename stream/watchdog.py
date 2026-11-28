@@ -1,6 +1,6 @@
-"""Stream watchdog: Copilot reviews the live run and the local monitor handles approvals.
+"""Watchdog: Copilot reviews the run and the local monitor handles approvals.
 
-    uv run python stream/watchdog.py              # keep running next to the stream
+    uv run python stream/watchdog.py              # keep watching the game run
     uv run python stream/watchdog.py --token      # print the optional phone API token
     uv run python stream/watchdog.py --packet     # print what the next review would see, no Copilot call
     uv run python stream/watchdog.py --check-now  # one review right now, print the verdict, no alert
@@ -17,19 +17,10 @@ Loop
 Optional phone API (enabled with --phone-api; bearer token from secrets/phone_token), on 0.0.0.0:--port (8740):
   GET /api/status · GET /api/alerts?status=open|all · GET /api/alerts/<id> · POST /api/alerts/<id>/reply
   {"decision": "fix"|"run", "text": "..."}
-  GET /api/stream · POST /api/stream/start {"countdown_min": 2} · POST /api/stream/stop ·
-  POST /api/stream/schedule {"enabled": bool, "start": "HH:MM", "end": "HH:MM"} (daily, local time; may cross midnight)
-  POST /api/stream/start {"reset": true} starts over (run #1, 0 upgrades, new game); POST /api/stream/reset
-  {"armed": true|false} makes the next start do that (GET /api/stream shows "reset_next");
-  POST /api/stream/fresh {"armed": true|false}: the next start begins a new game on a new map, counters kept
 
-Stream: start = Starting Soon scene, relay up, OBS streaming, Live after the countdown. Stop = Ending scene, then OBS
-stops and the relay closes. With the schedule on, that happens when the daily window opens and closes. Reviews only
-run while OBS is streaming (--always overrides). Counters for the overlay: runs/watch/stats.json (--reset-counters).
-Game: the bot plays only while the stream is live. Starting the stream resumes the run from its newest save (or starts
-a fresh run if the last one really ended); ending it makes the bot save and stop (--no-game turns this off).
-Game client: while live, the Factorio client on this PC is (re)started with --mp-connect whenever the run's game server
-restarts and nobody is connected (--keep-client: also off-stream; --no-client: never).
+The watchdog is independent of OBS and streaming. It reviews the current run continuously, pauses it safely for an
+approved self-upgrade, edits only bots/tests/docs, runs targeted tests, commits a passing fix, and resumes the run
+from its newest complete save.
 """
 from __future__ import annotations
 
@@ -61,9 +52,6 @@ REVIEWS = WATCH / "reviews"
 STATUS = WATCH / "status.json"
 TOKEN_FILE = ROOT / "secrets" / "phone_token"
 LOCK = threading.Lock()
-
-SCENE_LIVE, SCENE_UPGRADE, SCENE_BETWEEN = "Live", "Self-Upgrading", "Between Runs"
-OVERLAY_SOURCE = "Factorio Overlay"   # the browser source with /overlay in the Live scene
 
 def secrets_cfg() -> dict:
     """secrets/stream.json; "git_push": true makes an approved resume also push the fix commit."""
@@ -104,62 +92,16 @@ def clip(v, n: int = 300):
     return v
 
 
-# ------------------------------------------------------------------ OBS
-
-def obs_scene(name: str | None = None) -> str | None:
-    """Switch the live scene (when name is given) and return the current one; None if OBS is unreachable."""
-    try:
-        from obs_setup import connect
-        with connect() as c:                 # close every connection: open ones keep OBS from shutting down
-            if name:
-                c.set_current_program_scene(name)
-            return c.get_current_program_scene().scene_name
-    except (Exception, SystemExit) as exc:  # noqa: BLE001 - OBS closed, websocket off, obsws-python missing
-        if name:
-            log(f"OBS: could not switch to {name!r} ({str(exc)[:120]})")
-        return None
-
-
-def obs_call(fn: str, *args):
-    """One OBS request by name (start_stream, stop_stream, get_stream_status...); None if OBS is unreachable."""
-    try:
-        from obs_setup import connect
-        with connect() as c:
-            return getattr(c, fn)(*args)
-    except (Exception, SystemExit) as exc:  # noqa: BLE001
-        log(f"OBS: {fn} failed ({str(exc)[:120]})")
-        return None
-
-
-def obs_streaming() -> bool | None:
-    r = obs_call("get_stream_status")
-    return None if r is None else bool(r.output_active)
-
-
-# ------------------------------------------------------------------ stream on/off and the daily window
-
-STREAM_CFG = WATCH / "stream.json"   # {"schedule": {"enabled", "start": "HH:MM", "end": "HH:MM"}, "since": iso}
-SCENE_START, SCENE_END = "Starting Soon", "Ending"
-HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+STREAM_CFG = WATCH / "stream.json"
 
 
 def stream_cfg(**changes) -> dict:
     with LOCK:
         c = _json(STREAM_CFG) or {}
-        c.setdefault("schedule", {"enabled": False, "start": "18:00", "end": "23:00"})
         c.update(changes)
         WATCH.mkdir(parents=True, exist_ok=True)
         STREAM_CFG.write_text(json.dumps(c, indent=2), encoding="utf-8")
         return c
-
-
-def in_window(sched: dict, now: datetime | None = None) -> bool:
-    """Local-time daily window; an end before the start runs past midnight (22:00-02:00)."""
-    if not sched.get("enabled"):
-        return False
-    t = (now or datetime.now()).strftime("%H:%M")
-    s, e = sched["start"], sched["end"]
-    return s <= t < e if s <= e else (t >= s or t < e)
 
 
 # ------------------------------------------------------------------ child processes, all without windows
@@ -171,7 +113,7 @@ HIDDEN = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000} if
 
 
 def kill_tree(pid: int) -> None:
-    """The process and everything it started (the relay's ffmpeg, a monitor's server)."""
+    """The process and everything it started."""
     if sys.platform == "win32":
         _run(["taskkill", "/PID", str(pid), "/T", "/F"])
     else:
@@ -274,7 +216,7 @@ def _hard_map(survey: dict | None) -> tuple[str, str]:
 
 
 def vet_seeds(want: int, max_tries: int = 60) -> None:
-    """Off-stream job: try random seeds until `want` good maps are in the pool. Never while a run plays."""
+    """Try random seeds until `want` good maps are in the pool. Never while a run plays."""
     good = 0
     for i in range(max_tries):
         seed = random.randrange(1, 2**31 - 1)
@@ -289,14 +231,6 @@ def vet_seeds(want: int, max_tries: int = 60) -> None:
     log(f"vetted {i + 1} seeds, {good} added; pool now {len(stream_cfg().get('seed_pool') or [])}")
 
 
-# ------------------------------------------------------------------ the stream PC's Factorio client
-
-STEAM_FACTORIO = 427520          # Factorio's Steam app id
-FACTORIO_GUESSES = [r"E:\SteamLibrary\steamapps\common\Factorio\bin\x64\factorio.exe",
-                    r"C:\Program Files (x86)\Steam\steamapps\common\Factorio\bin\x64\factorio.exe",
-                    r"C:\Program Files\Factorio\bin\x64\factorio.exe"]
-
-
 def _run(cmd: list[str], timeout: int = 20) -> str:
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
@@ -307,93 +241,6 @@ def _run(cmd: list[str], timeout: int = 20) -> str:
 
 def factorio_running() -> bool:
     return "factorio.exe" in _run(["tasklist", "/FI", "IMAGENAME eq factorio.exe", "/NH"]).lower()
-
-
-def factorio_exe() -> str | None:
-    """Where the game client is: remembered in runs/watch/stream.json, else a running client's path, else guesses."""
-    known = stream_cfg().get("factorio_exe")
-    if known and Path(known).exists():
-        return known
-    running = _run(["powershell", "-NoProfile", "-Command",
-                    "(Get-Process factorio -ErrorAction SilentlyContinue | Select-Object -First 1).Path"]).strip()
-    for cand in [running, *FACTORIO_GUESSES]:
-        if cand and Path(cand).exists():
-            stream_cfg(factorio_exe=cand)
-            return cand
-    return None
-
-
-class ClientKeeper:
-    """Keeps this PC's Factorio client connected to the run's game server, so the stream shows the game again by
-    itself after a resume or a fresh run (each one is a new container on the same spectator port).
-    Reads the container's log: "to(InGame)" means the server is up, [JOIN]/[LEAVE] lines say whether anyone is
-    watching. When the server is up and nobody is connected, it restarts the client with --mp-connect (at most
-    3 tries per server, 2 minutes apart). The scenario turns the follow camera on for whoever joins."""
-
-    def __init__(self):
-        self.container: str | None = None
-        self.launched_at = 0.0
-        self.tries = 0
-
-    @staticmethod
-    def port(runs: Runs) -> int:
-        d = runs.latest()
-        meta = (_json(d / "meta.json") or {}) if d else {}
-        return int((meta.get("backend") or {}).get("spectator_port_udp") or 34300)
-
-    @staticmethod
-    def server_state(cid: str) -> tuple[bool, bool]:
-        out = _run(["docker", "logs", "--tail", "20000", cid], timeout=30)
-        watching = 0
-        for line in out.splitlines():
-            if "[JOIN]" in line:
-                watching += 1
-            elif "[LEAVE]" in line:
-                watching = max(0, watching - 1)
-        return "to(InGame)" in out, watching > 0
-
-    def tick(self, runs: Runs) -> None:
-        port = self.port(runs)
-        cid = _run(["docker", "ps", "--filter", f"publish={port}/udp", "--format", "{{.ID}}"]).strip().split("\n")[0]
-        if not cid or " " in cid:                  # no game server right now (between runs), or docker is down
-            self.container = None
-            return
-        if cid != self.container:
-            self.container, self.tries, self.launched_at = cid, 0, 0.0
-            log(f"client: game server on port {port} is container {cid[:12]}")
-        ready, watching = self.server_state(cid)
-        if watching:
-            self.tries = 0
-            return
-        if not ready or time.time() - self.launched_at < 120 or self.tries >= 3:
-            if self.tries == 3:
-                log("client: 3 tries without a join; check the Factorio window (login, version 2.1.24, whitelist)")
-                self.tries += 1
-            return
-        self.launch(port)
-
-    def launch(self, port: int) -> None:
-        exe = factorio_exe()
-        if not exe:
-            log("client: factorio.exe not found; set factorio_exe in runs/watch/stream.json")
-            self.tries = 3
-            return
-        if factorio_running():
-            _run(["taskkill", "/IM", "factorio.exe", "/F"])
-            time.sleep(4)
-        if "steamapps" in exe.lower() and sys.platform == "win32":
-            # Steam asks before it runs a game with arguments it didn't set itself, so the Steam copy starts through
-            # Steam with no arguments: put "--mp-connect 127.0.0.1:34300" in Factorio's Launch Options in Steam.
-            os.startfile(f"steam://rungameid/{STEAM_FACTORIO}")
-            how = "through Steam (Launch Options: --mp-connect 127.0.0.1:34300)"
-        else:
-            flags = HIDDEN
-            subprocess.Popen([exe, "--mp-connect", f"127.0.0.1:{port}"], cwd=str(Path(exe).parent),
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
-            how = f"connecting to 127.0.0.1:{port}"
-        self.tries += 1
-        self.launched_at = time.time()
-        log(f"client: started Factorio {how} (try {self.tries})")
 
 
 # ------------------------------------------------------------------ alerts
@@ -1000,7 +847,7 @@ def _commit_copilot_fix(root: Path, state: dict, number: int, summary: str, repo
     return (head.stdout.strip() if head.returncode == 0 else "created"), None
 
 
-REVIEW_PROMPT = """You are the hourly Copilot reviewer for a live stream where an AI bot plays stock Factorio entirely on its \
+REVIEW_PROMPT = """You are the periodic Copilot reviewer for an AI bot playing stock Factorio entirely on its \
 own (task freeplay: from nothing to launching a rocket). Review the run the way the organizer's engineer does when \
 asked "go through the run and find everything that went wrong, don't overlook anything": judge how the whole bot \
 performs, not whether it is moving at all.
@@ -1030,7 +877,7 @@ and exactly what blocks it. How long until the next stage at this pace?
 4. Base health: sites standing still (base[].health in bot_live.json) and why; mines and patches running out \
 (ore_outlook, upkeep); power headroom; fluids; repeated repairs; build loops.
 5. Planner quality: overseer, assessor and strategist notes. Did their orders help, and were they cheap?
-6. Stream: the "stream" field. Is OBS streaming the Live scene, the relay up, the game client open?
+6. Run state: the "game" field. Is the bot playing and the game client open?
 For EVERY finding, also confirm it in the data, find its cause, and decide whether it is noise or a real problem. \
 Look for what the findings do not cover: rework instead of growth, the same problem in another form, decisions \
 that will block a later stage (oil, blue science, the silo), resources running out, waste.
@@ -1082,7 +929,7 @@ why the issue is systemic, the exact bot-side fix, and the smallest test that pr
 facts from hypotheses. Include failed approaches and misleading symptoms where relevant. Use "ok" only if no
 code-worthy systemic problem was found."""
 
-FIX_PROMPT = """The live stream shows the "Self-Upgrading" screen. The bot's run {run_id} is saved and stopped. \
+FIX_PROMPT = """The watchdog paused the bot's run {run_id} for a self-upgrade. The run is saved and stopped. \
 The organizer read the watchdog's analysis and approved a fix.
 
 ## Current run packet
@@ -1106,8 +953,7 @@ need and why. The changes will be discarded until that scope is approved.
 Fix the systemic cause, not only this instance, and add or update focused tests. Do not commit: after a successful \
 test run the watchdog verifies and commits your allowed changes on the currently checked-out branch. It never pushes \
 until the organizer approves resuming.
-Decide whether the run should restart from scratch or continue from its save. This is a live stream: the goal is \
-steady, watchable progress, not the fastest finish. Viewers should not watch hours of the bot untangling its own mess. \
+Decide whether the run should restart from scratch or continue from its save. The goal is steady, recoverable progress, not the fastest finish. Do not leave the bot untangling the same mess for hours. \
 Restart when the base is badly tangled (lots of broken, walled-in or churned sites, routing failures piling up), when \
 untangling would take longer than rebuilding to the same point, or when the fix only helps early-game decisions the \
 run is already past. Continue when the base is basically \
@@ -1154,13 +1000,7 @@ class Watchdog:
             return "waiting"
         full_run = getattr(self.a, "full_run", False)
         p = packet(d, self.a.interval * 60, self.prev.get(d.name), full_run=full_run)
-        try:                                         # what viewers get: a run nobody can see is not progressing
-            st = self.stream_state()
-            p["stream"] = {"obs_streaming": st["streaming"], "scene": st["scene"],
-                           "relay_running": bool(stray_pids(r"stream.relay\.py")),
-                           "game_client_running": factorio_running()}
-        except Exception as exc:  # noqa: BLE001 - the review goes on without it
-            p["stream"] = {"error": str(exc)[:120]}
+        p["game"] = {"playing": bool(d and _running(d)), "game_client_running": factorio_running()}
         REVIEWS.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         pp = REVIEWS / f"{stamp}-{d.name}-packet.json"
@@ -1241,12 +1081,10 @@ class Watchdog:
                       "No files were changed. Commit or stash existing bot, test and docs changes, then approve another fix.",
                       run_active=_running(d), can_resume=bool([s for s in saves(d) if s["complete"]]))
             return
-        obs_scene(SCENE_UPGRADE)
         if _running(d):
             log(f"{al['id']}: stopping the run (it saves at its next safe point)")
             request = request_control(d, "stop")
             if not request.get("ok"):
-                obs_scene(SCENE_LIVE)
                 update_alert(al["id"], status="closed", result=request.get("error", "Could not stop the run"))
                 new_alert(d.name, "failed", "Could not stop the run", request.get("error", "stop request failed"),
                           "No code changes were made. Let the run continue or try fixing again.",
@@ -1257,7 +1095,6 @@ class Watchdog:
                 time.sleep(5)
         if _running(d):
             message = "The run did not stop within 15 minutes; Copilot was not allowed to edit the code."
-            obs_scene(SCENE_LIVE)
             update_alert(al["id"], status="closed", result=message)
             new_alert(d.name, "failed", "Self-upgrade cancelled: run still active", message, message,
                       run_active=True, can_resume=bool([save for save in saves(d) if save["complete"]]))
@@ -1265,7 +1102,6 @@ class Watchdog:
         complete = [save for save in saves(d) if save["complete"]]
         if not complete:
             message = "No complete save is available; Copilot was not allowed to edit the code."
-            obs_scene(SCENE_LIVE)
             update_alert(al["id"], status="closed", result=message)
             new_alert(d.name, "failed", "Self-upgrade cancelled: no save", message, message,
                       run_active=False, can_resume=False)
@@ -1344,15 +1180,11 @@ class Watchdog:
             subprocess.Popen([sys.executable, "-c", "import sys; from arena.cli import main; main(sys.argv[1:])",
                               *argv, "--monitor", "0"], cwd=str(ROOT), stdout=fh, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, **flags)
-        if not quiet:
-            obs_scene(SCENE_BETWEEN)
-            threading.Timer(120, obs_scene, args=(SCENE_LIVE,)).start()   # a fresh world takes a bit longer to boot
         self.check_comeback("starting a fresh run", d.name, fresh=True, alert_id=self._answering)
         log(f"started a fresh run like {d.name} on seed {seed} ({'checked' if vetted else 'unchecked'} map, "
             f"log {log_path.name})")
         pushed = git_push() if secrets_cfg().get("git_push") and not quiet else ""
-        live = "" if quiet else " Stream goes back to Live in 2 min."
-        return f"Started a fresh run on a new map (seed {seed}).{live}{pushed}"
+        return f"Started a fresh run on a new map (seed {seed}).{pushed}"
 
     def resume(self, d: Path, quiet: bool = False) -> str:
         done = [s for s in saves(d) if s["complete"]]
@@ -1362,43 +1194,18 @@ class Watchdog:
         r = request_resume(d, last["name"])
         if not r.get("ok"):
             return "Resume failed: " + r.get("error", "?")
-        if not quiet:
-            obs_scene(SCENE_BETWEEN)
-            threading.Timer(90, obs_scene, args=(SCENE_LIVE,)).start()   # the game takes about a minute to load
         log(f"resumed {d.name} from {last['name']}")
         self.check_comeback(f"resuming {d.name}", d.name, fresh=False, alert_id=self._answering)
         pushed = git_push() if secrets_cfg().get("git_push") and not quiet else ""
-        live = "" if quiet else " Stream goes back to Live in 90 s."
-        return f"Resumed from {last['name']} (game minute {last['minute']}).{live}{pushed}"
+        return f"Resumed from {last['name']} (game minute {last['minute']}).{pushed}"
 
-    # ---- stream on/off (phone buttons and the daily window)
+    # ---- monitor and run restart
 
-    relay: subprocess.Popen | None = None
     monitor: subprocess.Popen | None = None
     _answering: str | None = None             # the alert a restart answers, for its check result
-    was_in_window: bool | None = None        # None until the first pass
-
-    def clean_strays(self) -> None:
-        """Relays (and their ffmpeg) left by an earlier watchdog would fight over the port: end them."""
-        for pid in stray_pids(r"stream.relay\.py") + stray_pids(r"ffmpeg.*127\.0\.0\.1:1935"):
-            if self.relay is not None and pid == self.relay.pid:
-                continue
-            kill_tree(pid)
-            log(f"ended a leftover relay process ({pid})")
-
-    def ensure_relay(self) -> None:
-        if self.relay is None or self.relay.poll() is not None:
-            self.relay = None
-            self.clean_strays()
-            WATCH.mkdir(parents=True, exist_ok=True)
-            fh = open(WATCH / "relay.log", "ab")
-            self.relay = subprocess.Popen([sys.executable, str(ROOT / "stream" / "relay.py")], cwd=str(ROOT),
-                                          stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **HIDDEN)
-            log("relay started")
-            time.sleep(2)                       # let ffmpeg open its port before OBS connects
 
     def ensure_monitor(self) -> None:
-        """The overlay and the screens come from `arena monitor` (port 8730); only needed while live."""
+        """The local monitor (port 8730) handles watchdog approvals."""
         if port_open(8730):
             return
         WATCH.mkdir(parents=True, exist_ok=True)
@@ -1411,42 +1218,13 @@ class Watchdog:
                 break
             time.sleep(0.5)
         log("monitor started" if port_open(8730) else "monitor did not come up (see runs/watch/monitor.log)")
-        if port_open(8730):                          # pages that loaded while it was down are blank: reload them
-            self.reset_cards()
-
-    def shut_down_helpers(self) -> None:
-        """After the stream: the relay and the monitor go and the game client closes. The bot's run ends by itself
-        once its save is done (a background thread waits for that and logs it)."""
-        for name in ("relay", "monitor"):
-            proc = getattr(self, name)
-            if proc is not None and proc.poll() is None:
-                kill_tree(proc.pid)
-                log(f"{name} closed")
-            setattr(self, name, None)
-        self.clean_strays()
-        for pid in stray_pids(r"main\(\[.monitor.\]\)"):    # a monitor started by an earlier watchdog
-            kill_tree(pid)
-            log(f"ended a leftover monitor ({pid})")
-        if factorio_running():
-            _run(["taskkill", "/IM", "factorio.exe"])      # ask nicely first
-            for _ in range(10):
-                if not factorio_running():
-                    break
-                time.sleep(1)
-            if factorio_running():
-                _run(["taskkill", "/IM", "factorio.exe", "/F"])
-            log("game client closed")
-        d = self.runs.latest()
-        if d is not None and _running(d):
-            threading.Thread(target=self._wait_run_end, args=(d,), daemon=True).start()
 
     # ---- after a restart: check that everything really came back
 
     def check_comeback(self, label: str, old: str, fresh: bool, alert_id: str | None = None,
                        deadline_s: float = 6 * 60) -> None:
         """Runs in the background after a resume or a fresh run. Within the deadline, every part must be back:
-        the bot playing, the game server up, the game client watching and, when the stream is live, OBS on the Live
-        scene with the overlay following this run. All fine: a quiet line in the log (and on the alert it answers).
+        the bot playing and the game server up. All fine: a quiet line in the log (and on the alert it answers).
         Anything missing: an alert to the phone that says what didn't come back."""
         threading.Thread(target=self._check_comeback, args=(label, old, fresh, alert_id, deadline_s),
                          daemon=True).start()
@@ -1455,16 +1233,11 @@ class Watchdog:
         d = self.runs.latest()
         ok = {"run": bool(d) and (d.name != old if fresh else d.name == old)}
         ok["bot playing"] = bool(ok["run"] and _running(d))
-        cid = _run(["docker", "ps", "--filter", f"publish={ClientKeeper.port(self.runs)}/udp",
+        meta = (_json(d / "meta.json") or {}) if d else {}
+        port = int((meta.get("backend") or {}).get("spectator_port_udp") or 34300)
+        cid = _run(["docker", "ps", "--filter", f"publish={port}/udp",
                     "--format", "{{.ID}}"]).strip().split("\n")[0]
-        ready, watching = ClientKeeper.server_state(cid) if cid and " " not in cid else (False, False)
-        ok["game server up"] = ready
-        live = bool(obs_streaming())
-        if live:                                     # the client and the picture only matter while on air
-            ok["game client watching"] = watching
-            ok["stream on the Live scene"] = obs_scene() == SCENE_LIVE
-            ov = _run(["curl", "-s", "-m", "3", "http://127.0.0.1:8730/api/overlay/latest"])
-            ok["overlay following this run"] = bool(d) and f'"id": "{d.name}"' in ov.replace('":"', '": "')
+        ok["game server up"] = bool(cid and " " not in cid)
         ok["_run_id"] = d.name if d else None
         return ok
 
@@ -1499,24 +1272,23 @@ class Watchdog:
         log(f"bot run {d.name} " + ("saved and stopped" if not _running(d) else "still runs after 15 min: check it"))
 
     def start_game(self, fresh: bool = False) -> str:
-        """The bot plays only while the stream is live. Carry on the stream's run from its newest save when it was
-        stopped at the end of the last stream; start a fresh run with the same settings when it really ended."""
+        """Resume the newest stopped run or start a fresh run from the saved launch settings."""
         d = self.runs.latest()
         if d is None:
             return "no earlier run to copy the settings from: start the first run by hand"
         if _running(d):
             ctl = _json(d / "control.json") or {}
             if ctl.get("cmd") == "stop" and time.time() - ctl.get("at", 0) < 15 * 60:
-                # still saving from the last stream's end: carry on as soon as that save is done
+                # still saving after a stop: carry on as soon as that save is done
                 threading.Thread(target=self._start_after_stop, args=(d,), daemon=True).start()
-                return "the bot is still saving from the last stream; it carries on as soon as that is done"
+                return "the bot is still saving; it carries on as soon as that is done"
             return "the bot is already playing"
         if fresh:                                   # a new game was asked for: new map, from scratch
             return self.start_fresh(d, quiet=True)
         result = _json(d / "result.json") or {}
         done = [sv for sv in saves(d) if sv["complete"]]
         newest = max(done, key=lambda sv: sv["minute"] or 0) if done else None
-        # a run the stream stopped ends with a "stop" save; a finished run (rocket, give-up) has none to carry on
+        # a stopped run ends with a "stop" save; a finished run (rocket, give-up) has none to carry on
         if newest and newest.get("kind") == "stop" and result.get("end_reason") in (None, "ended_by_team"):
             return self.resume(d, quiet=True)
         return self.start_fresh(d, quiet=True)
@@ -1531,170 +1303,26 @@ class Watchdog:
         t0 = time.time()
         while _running(d) and time.time() - t0 < 10 * 60:
             time.sleep(5)
-        if obs_streaming():
-            log("game: " + self.start_game())
+        log("game: " + self.start_game())
 
     def stop_game(self) -> str:
         d = self.runs.latest()
         if d is None or not _running(d):
             return "the bot was not playing"
         r = request_control(d, "stop")
-        log(f"stream ending: the bot saves and stops ({r.get('note') or r.get('error')})")
-        return "the bot saves and stops at its next safe point; it carries on from there next stream"
-
-    def reset_cards(self, countdown_min: float = 2) -> None:
-        """Reload every screen so none shows a stale clock or finished countdown; Starting Soon gets the real wait.
-        The game overlay reloads too: a browser source that loaded while the monitor was down stays blank for good."""
-        from obs_setup import SCREENS
-        obs_call("press_input_properties_button", OVERLAY_SOURCE, "refreshnocache")
-        for scene, src, path in SCREENS:
-            if scene == SCENE_START:
-                obs_call("set_input_settings", src, {"url": f"http://127.0.0.1:8730/screen?mode=starting"
-                                                            f"&t={max(0, countdown_min):g}&v={int(time.time())}"}, True)
-            obs_call("press_input_properties_button", src, "refreshnocache")
-
-    end_timer: threading.Timer | None = None
-
-    def start_stream(self, countdown_min: float = 2, reset: bool = False) -> dict:
-        ending = self.end_timer is not None and self.end_timer.is_alive()
-        if ending:                                  # Start during the outro: stay on air and begin again
-            self.end_timer.cancel()
-            self.end_timer = None
-            log("start pressed during the outro: staying live")
-        was_live = bool(obs_streaming())
-        if was_live and not ending:
-            return self.stream_state(note="already live")
-        self.ensure_monitor()
-        if not was_live:
-            self.ensure_relay()
-        self.reset_cards(countdown_min)
-        obs_scene(SCENE_START)
-        if not was_live:
-            obs_call("start_stream")                # its reply can be slow or time out: check the real state instead
-            for _ in range(20):
-                if obs_streaming():
-                    break
-                time.sleep(1)
-            else:
-                log("OBS did not go live within 20 s")
-                return self.stream_state(note="OBS did not start streaming (is it open? check its Stream settings)")
-            stream_cfg(since=now_iso())
-        game = ""
-        reset = reset or bool(stream_cfg().get("reset_next"))
-        fresh = reset or bool(stream_cfg().get("fresh_next"))
-        if stream_cfg().get("fresh_next"):
-            stream_cfg(fresh_next=False)
-            log("fresh_next: this start begins a new game on a new map (counters kept)")
-        if reset:                                   # the show starts over: run #1, 0 upgrades, a new map
-            stats(since=datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S"), upgrades=0, upgrading=False, first_run=1)
-            stream_cfg(reset_next=False)
-            log("reset: counters back to run #1 and 0 upgrades; a new game starts")
-        if stream_cfg().get("game_with_stream", True) and not self.a.no_game:
-            try:
-                d = self.runs.latest()
-                if fresh and d is not None and _running(d):
-                    request_control(d, "stop")      # the old game saves and ends; the new one waits for its slot
-                    threading.Thread(target=self._fresh_after_stop, args=(d,), daemon=True).start()
-                    game = "the old game saves and stops, then a new game starts"
-                else:
-                    game = self.start_game(fresh=fresh)
-            except Exception as exc:  # noqa: BLE001 - the stream goes on even if the game won't start
-                game = f"could not start the game: {exc!r}"[:200]
-            log("game: " + game)
-        threading.Timer(max(0, countdown_min) * 60, obs_scene, args=(SCENE_LIVE,)).start()
-        self.next_check = time.time() + self.a.interval * 60           # first review an hour into the stream
-        log(f"stream started; Live in {countdown_min} min")
-        return self.stream_state(note=f"live; switching to the game in {countdown_min:g} min. {game}".strip())
-
-    def stop_stream(self, outro_s: float = 30) -> dict:
-        if not obs_streaming():
-            return self.stream_state(note="not live")
-        if self.end_timer is not None and self.end_timer.is_alive():
-            return self.stream_state(note="already ending")
-        obs_call("press_input_properties_button", "Screen: Ending", "refreshnocache")
-        obs_scene(SCENE_END)
-        game = ""
-        if stream_cfg().get("game_with_stream", True) and not self.a.no_game:
-            game = self.stop_game()
-
-        def end():
-            obs_call("stop_stream")
-            for _ in range(20):
-                if not obs_streaming():
-                    break
-                time.sleep(1)
-            stream_cfg(since=None)
-            self.reset_cards()                      # fresh cards, and OBS waits on Starting Soon for the next stream
-            obs_scene(SCENE_START)
-            time.sleep(3)                           # let the cards load before their server goes
-            self.shut_down_helpers()
-            self.end_timer = None
-            log("stream ended")
-        self.end_timer = threading.Timer(outro_s, end)
-        self.end_timer.start()
-        log(f"stream ending in {outro_s:g} s")
-        return self.stream_state(note=f"ending: the stream stops in {outro_s:g} s. {game}".strip())
-
-    def stream_state(self, note: str = "") -> dict:
-        c = stream_cfg()
-        if self.a.no_stream:
-            return {"streaming": False, "obs": False, "since": None, "scene": "no-stream",
-                    "schedule": c["schedule"], "reset_next": bool(c.get("reset_next")),
-                    "fresh_next": bool(c.get("fresh_next")), "note": note}
-        live = obs_streaming()
-        return {"streaming": bool(live), "obs": live is not None, "since": c.get("since") if live else None,
-                "scene": obs_scene() or "unknown", "schedule": c["schedule"], "reset_next": bool(c.get("reset_next")),
-                "fresh_next": bool(c.get("fresh_next")),
-                "note": note}
-
-    def follow_schedule(self) -> None:
-        if self.was_in_window is None:              # first pass after start-up: remember, don't act
-            self.was_in_window = in_window(stream_cfg()["schedule"])
-            return
-        """Start when the daily window opens and stop when it closes (only on those edges, so a button pressed in
-        between wins until the next edge)."""
-        now_in = in_window(stream_cfg()["schedule"])
-        if now_in and not self.was_in_window:
-            log("schedule: window open")
-            self.start_stream()
-        elif self.was_in_window and not now_in:
-            log("schedule: window closed")
-            self.stop_stream()
-        self.was_in_window = now_in
+        log(f"the bot saves and stops ({r.get('note') or r.get('error')})")
+        return "the bot saves and stops at its next safe point"
 
     def loop(self) -> None:
         self.next_check = time.time() + (0 if self.a.now else self.a.interval * 60)
-        log(f"watchdog: reviews every {self.a.interval} min while the stream is live")
-        if self.a.no_stream:
-            log("watchdog: no-stream mode; reviews the latest run even when it is stopped")
-        stats()                                     # first start: the stream's counters begin now (run #1)
-        if not self.a.no_stream and not obs_streaming():  # off air: nothing from an earlier session should still run
-            self.clean_strays()
-            for pid in stray_pids(r"main\(\[.monitor.\]\)"):
-                kill_tree(pid)
-                log(f"ended a leftover monitor ({pid})")
-        live, live_at, keeper, kept_at = False, 0.0, ClientKeeper(), 0.0
+        log(f"watchdog: reviews every {self.a.interval} min")
+        stats()
+        self.ensure_monitor()
         while True:
             try:
-                if not self.a.no_stream:
-                    self.follow_schedule()
                 self.handle_replies()                       # your answers are handled even off-stream
-                if time.time() - live_at > 30:
-                    live, live_at = (True if self.a.no_stream or self.a.always else bool(obs_streaming()), time.time())
-                    if live and not port_open(8730):
-                        self.ensure_monitor()               # live but the overlay's server is gone: bring it back
-                if (live or self.a.keep_client) and not self.a.no_client and time.time() - kept_at > 15:
-                    kept_at = time.time()
-                    # "live" can be 30 s old: ask OBS now, or the client comes back right after the stream ends
-                    # (20261121: the stream ended at 20:00:45 and Factorio was started again at 20:00:46)
-                    if self.a.keep_client or obs_streaming():
-                        keeper.tick(self.runs)              # reconnect the game client after a server restart
-                    else:
-                        live = False
                 run_exists = self.playing_run() is not None
-                if not live and not run_exists and not self.a.always:
-                    # No stream and no run to inspect: wait for the next stream/run instead of calling
-                    # Copilot and reporting "no run is playing" every interval.
+                if not run_exists and not self.a.always:
                     self.next_check = max(self.next_check, time.time() + self.a.interval * 60)  # first one an hour in
                 elif time.time() >= self.next_check:
                     v = self.review()
@@ -1723,10 +1351,10 @@ def status_body(runs: Runs) -> dict:
     meta = (_json(d / "meta.json") or {}) if d else {}
     total = len(((meta.get("task_config") or {}).get("score") or {}).get("milestones", [])) or 1
     gm = live.get("game_minute") or 0
-    return {"run_id": d.name if d else None, "scene": obs_scene() or "unknown",
+    return {"run_id": d.name if d else None,
             "game_time": f"{int(gm // 60)}:{int(gm % 60):02d}:{int(gm * 60 % 60):02d}",
             "rocket_pct": round(100 * len(live.get("milestones") or {}) / total, 1),
-            "playing": bool(d and _running(d)), "streaming": bool(obs_streaming()), "last_check": s.get("last_check"),
+            "playing": bool(d and _running(d)), "last_check": s.get("last_check"),
             "last_verdict": s.get("last_verdict", "ok"), "next_check": s.get("next_check"), "note": s.get("note", "")}
 
 
@@ -1755,8 +1383,6 @@ def make_handler(runs: Runs, tok: str, wd: "Watchdog | None" = None):
             if not self._authed():
                 return
             path, _, q = self.path.partition("?")
-            if path == "/api/stream" and wd:
-                return self._send(200, wd.stream_state())
             if path == "/api/status":
                 try:
                     return self._send(200, status_body(runs))
@@ -1771,36 +1397,6 @@ def make_handler(runs: Runs, tok: str, wd: "Watchdog | None" = None):
                 return self._send(200, a)
             self._send(404, {"error": "not found"})
 
-        def _stream(self, what: str, body: dict):
-            if what == "start":
-                return self._send(200, wd.start_stream(float(body.get("countdown_min", 2)), bool(body.get("reset"))))
-            if what == "reset":                     # the next start begins a new game with fresh counters
-                stream_cfg(reset_next=bool(body.get("armed", True)))
-                return self._send(200, wd.stream_state(note="the next start resets the counters and starts a new game"
-                                                       if body.get("armed", True) else "reset cancelled"))
-            if what == "fresh":                     # the next start begins a new game on a new map, counters kept
-                stream_cfg(fresh_next=bool(body.get("armed", True)))
-                return self._send(200, wd.stream_state(note="the next start begins a new game on a new map"
-                                                       if body.get("armed", True) else "fresh map cancelled"))
-            if what == "stop":
-                return self._send(200, wd.stop_stream())
-            if what == "schedule":
-                sched = dict(stream_cfg()["schedule"])
-                for k in ("start", "end"):
-                    if k in body:
-                        if not HHMM.match(str(body[k])):
-                            return self._send(400, {"error": f"{k} is HH:MM (24 h)"})
-                        sched[k] = body[k]
-                if "enabled" in body:
-                    sched["enabled"] = bool(body["enabled"])
-                if sched["start"] == sched["end"]:
-                    return self._send(400, {"error": "start and end must differ"})
-                stream_cfg(schedule=sched)
-                wd.was_in_window = in_window(sched)    # a new window applies from its next edge, not right now
-                log(f"schedule: {sched}")
-                return self._send(200, wd.stream_state(note="schedule saved"))
-            return self._send(404, {"error": "stream/start, stream/stop or stream/schedule"})
-
         def do_POST(self):  # noqa: N802
             if not self._authed():
                 return
@@ -1810,12 +1406,6 @@ def make_handler(runs: Runs, tok: str, wd: "Watchdog | None" = None):
                 body = json.loads(self.rfile.read(n) or b"{}")
             except ValueError:
                 return self._send(400, {"error": "body must be JSON"})
-            if path.startswith("/api/stream/") and wd:
-                try:
-                    return self._stream(path.rsplit("/", 1)[-1], body)
-                except Exception as exc:  # noqa: BLE001 - answer with the error instead of dropping the connection
-                    log(f"phone request {path} failed: {exc!r}")
-                    return self._send(500, {"error": f"the PC hit an error: {exc!r}"[:300]})
             m = re.fullmatch(r"/api/alerts/([0-9a-f-]{10,40})/reply", path)
             if not m:
                 return self._send(404, {"error": "not found"})
@@ -1914,38 +1504,14 @@ def main() -> None:
                    help="generate a complete Markdown postmortem for a stopped/completed run (default: latest)")
     p.add_argument("--full-run", action="store_true",
                    help="include all available events and actions instead of only the recent review window")
-    p.add_argument("--always", action="store_true", help="review even while the stream is off")
-    p.add_argument("--no-stream", action="store_true",
-                   help="run the watchdog without OBS/stream scheduling; review stopped and running runs")
-    p.add_argument("--keep-client", action="store_true",
-                   help="keep the Factorio client connected even while the stream is off (default: only while live)")
-    p.add_argument("--no-client", action="store_true", help="never start or restart the Factorio client")
-    p.add_argument("--no-game", action="store_true",
-                   help="don't start/stop the bot's run with the stream (also: \"game_with_stream\": false in "
-                        "runs/watch/stream.json)")
-    p.add_argument("--reset-counters", action="store_true", help="the stream starts over: run #1, 0 upgrades")
-    p.add_argument("--reset-next", action="store_true",
-                   help="the next stream start resets the counters and starts a new game (new random map)")
-    p.add_argument("--cancel-reset", action="store_true", help="undo --reset-next")
-    p.add_argument("--fresh-next", action="store_true",
-                   help="the next stream start begins a new game on a new map, keeping the counters (run # goes up)")
-    p.add_argument("--cancel-fresh", action="store_true", help="undo --fresh-next")
+    p.add_argument("--always", action="store_true", help="run reviews even when no game run exists")
+    p.add_argument("--reset-counters", action="store_true", help="reset run counters: run #1, 0 upgrades")
     p.add_argument("--vet-seeds", type=int, metavar="N",
-                   help="off-stream: boot random maps until N good ones are in the seed pool (about a minute each)")
+                   help="boot random maps until N good ones are in the seed pool (about a minute each)")
     a = p.parse_args()
-    if a.reset_next or a.cancel_reset:
-        stream_cfg(reset_next=bool(a.reset_next))
-        print("the next stream start resets the counters (run #1, 0 upgrades) and starts a new game"
-              if a.reset_next else "reset cancelled: the next start carries on the current game")
-        return
-    if a.fresh_next or a.cancel_fresh:
-        stream_cfg(fresh_next=bool(a.fresh_next))
-        print("the next stream start begins a new game on a new map (counters kept)"
-              if a.fresh_next else "fresh map cancelled: the next start carries on the current game")
-        return
     if a.vet_seeds:
         if Runs(RUNS).latest() is not None and _running(Runs(RUNS).latest()):
-            sys.exit("a run is playing: vet seeds off-stream (it uses the same game slot)")
+            sys.exit("a run is playing: vet seeds only while no run is playing")
         vet_seeds(a.vet_seeds)
         return
     if a.postmortem:

@@ -35,6 +35,12 @@ uv run arena local-run --backend factorio --task freeplay-open --bot brain --str
 uv run arena monitor            # live page and the OBS overlay on http://127.0.0.1:8730
 ```
 
+To start the hosted bot run with a fixed game duration and watchdog interval:
+
+```powershell
+.\start_bot.ps1 -GameMinutes 90 -WatchdogCheckMinutes 10
+```
+
 For the Copilot provider, install its optional SDK and sign in once with Copilot CLI:
 
 ```bash

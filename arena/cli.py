@@ -81,6 +81,18 @@ def cmd_local_run(args) -> None:
         s.competition.factorio.advance_speed = args.speed
     if args.clock_speed is not None:                # realtime levels: run the game faster than real time
         s.tasks[args.task] = s.tasks[args.task].model_copy(update={"clock_speed": args.clock_speed})
+    if getattr(args, "game_minutes", None) is not None:
+        if args.game_minutes <= 0:
+            raise SystemExit("--game-minutes must be greater than zero")
+        task = s.tasks[args.task]
+        speed = args.clock_speed if args.clock_speed is not None else task.clock_speed
+        ticks = max(3600, round(args.game_minutes * 3600))
+        wall_seconds = max(60, round(args.game_minutes * 60 / max(speed, 0.01)) + 900)
+        budgets = task.budgets.model_copy(update={
+            "ticks": ticks,
+            "wall_clock_seconds": wall_seconds,
+        })
+        s.tasks[args.task] = task.model_copy(update={"budgets": budgets})
     tmp = Path(tempfile.mkdtemp(prefix="arena-local-"))
     s.secrets_dir = tmp
     s.runs_dir = s.root / "runs" / "local"
@@ -493,6 +505,8 @@ def main(argv: list[str] | None = None) -> None:
                    help="serve the live monitor page on 127.0.0.1:PORT while the run plays (0 = off)")
     p.add_argument("--clock-speed", type=float,
                    help="realtime levels: game speed while the clock runs (e.g. 2 = twice real time)")
+    p.add_argument("--game-minutes", type=float, metavar="MINUTES",
+                   help="limit the run to this many game minutes")
     p.add_argument("--director", choices=["scripted", "openai"], default="scripted",
                    help="crew bot: who plans; openai uses --model and --max-cost (bills your key)")
     p.add_argument("--placer", choices=["search", "llm", "best", "fallback"], default="search",

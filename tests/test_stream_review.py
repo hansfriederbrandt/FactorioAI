@@ -192,6 +192,21 @@ def test_watchdog_reviews_the_newest_game_not_an_older_running_game(tmp_path):
     assert dog.playing_run() == newest
 
 
+def test_watchdog_has_no_obs_control_api():
+    import watchdog as w
+
+    forbidden = (
+        "obs_scene", "obs_call", "obs_streaming", "stream_state",
+        "start_stream", "stop_stream", "follow_schedule", "ensure_relay",
+    )
+    assert not any(hasattr(w, name) for name in forbidden)
+
+    source = (ROOT / "stream" / "watchdog.py").read_text(encoding="utf-8")
+    assert "obsws-python" not in source
+    assert "ensure_relay" not in source
+    assert "/api/stream/" not in source
+
+
 def test_watchdog_does_not_skip_new_run_for_alert_from_an_old_run(tmp_path, monkeypatch):
     import watchdog as w
 

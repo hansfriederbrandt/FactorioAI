@@ -42,8 +42,8 @@ All Copilot requests use the SDK-supported `auto` model unless `--model` explici
 The review schedule continues for the latest run even if the bot or stream is stopped. If no run exists, the watchdog
 waits for the next run instead of reviewing an empty run.
 
-For a local run with no OBS stream, start it with:
-`uv run --no-sync python stream/watchdog.py --no-stream --no-client --no-game`
+Start the watchdog independently of OBS or streaming:
+`uv run --no-sync python stream/watchdog.py`
 
 - **ok:** nothing happens.
 - **unsure:** Copilot looks again after 20 minutes.
@@ -81,8 +81,7 @@ uv run --no-sync python stream/watchdog.py --token       # token for the optiona
 uv run --no-sync python stream/watchdog.py --phone-api   # expose it on the network (trusted network only)
 uv run --no-sync python stream/watchdog.py --packet      # what the next review sees
 uv run --no-sync python stream/watchdog.py --packet --full-run  # full-game review packet, no Copilot call
-uv run --no-sync --with obsws-python python stream/watchdog.py --check-now   # one review now, no alert
-uv run --no-sync --with obsws-python python stream/obs_setup.py --switch "Fixing Bugs"
+uv run --no-sync python stream/watchdog.py --check-now   # one review now, no alert
 ```
 
 ## YouTube (horizontal + vertical)

@@ -26,7 +26,7 @@ if ($LASTEXITCODE -ne 0) {
 Push-Location $repoRoot
 try {
     Write-Host "Starte jetzt die Gesamtauswertung des neuesten Games..."
-    & $pythonExe stream/watchdog.py --check-now --full-run --no-stream
+    & $pythonExe stream/watchdog.py --check-now --full-run
     if ($LASTEXITCODE -ne 0) {
         Write-Host "Die Analyse wurde mit Exit-Code $LASTEXITCODE beendet." -ForegroundColor Red
         exit $LASTEXITCODE
