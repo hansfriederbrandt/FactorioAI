@@ -1147,7 +1147,8 @@ class Watchdog:
             write_status(last_check=now_iso(), last_verdict="ok", note="no run is playing")
             log("review: no run is playing")
             return "idle"
-        open_ = [x for x in load_alerts() if x["status"] in ("open", "answered", "fixing")]
+        open_ = [x for x in load_alerts()
+                 if x["status"] in ("open", "answered", "fixing") and x.get("run_id") == d.name]
         if open_ and alert:
             log(f"review skipped: alert {open_[-1]['id']} is still waiting for you")
             return "waiting"

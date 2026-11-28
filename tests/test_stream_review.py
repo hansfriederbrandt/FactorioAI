@@ -192,6 +192,47 @@ def test_watchdog_reviews_the_newest_game_not_an_older_running_game(tmp_path):
     assert dog.playing_run() == newest
 
 
+def test_watchdog_does_not_skip_new_run_for_alert_from_an_old_run(tmp_path, monkeypatch):
+    import watchdog as w
+
+    run = tmp_path / "20261128-150000-newest"
+    run.mkdir()
+
+    class Args:
+        interval = 20
+        unsure_interval = 20
+        model = None
+        full_run = False
+
+    dog = w.Watchdog.__new__(w.Watchdog)
+    dog.a = Args()
+    dog.runs = type("Runs", (), {"latest": lambda self: run})()
+    dog.prev = {}
+
+    monkeypatch.setattr(w, "RUNS", tmp_path)
+    monkeypatch.setattr(w, "REVIEWS", tmp_path / "reviews")
+    monkeypatch.setattr(w, "load_alerts", lambda: [{
+        "id": "old-alert",
+        "run_id": "20261128-140000-old",
+        "status": "open",
+    }])
+    monkeypatch.setattr(w, "packet", lambda *_args, **_kwargs: {
+        "run_id": run.name,
+        "game_minute": 30,
+        "flags": [],
+    })
+    monkeypatch.setattr(w, "run_copilot", lambda *_args, **_kwargs: {
+        "verdict": "ok",
+        "certain": True,
+        "title": "Still moving",
+        "summary": "No new problem.",
+        "analysis": "",
+        "improvements": [],
+    })
+
+    assert dog.review() == "ok"
+
+
 def test_copilot_review_tools_are_read_only_and_fixer_edits_are_scoped(tmp_path):
     import watchdog as w
 
