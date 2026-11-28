@@ -145,7 +145,11 @@ def test_copilot_history_and_terminal_tools_preserve_arena_dispatch():
         ("call_2", "observe", {"radius": 7})]
 
 
-def test_copilot_adapter_returns_captured_calls_to_arena_loop():
+@pytest.mark.parametrize(("model", "fusion_config"), [
+    ("auto", None),
+    ("fusion", {"capi": {"fusion_tier": "standard"}}),
+])
+def test_copilot_adapter_returns_captured_calls_to_arena_loop(model, fusion_config):
     class FakeTool:
         def __init__(self, **kwargs):
             self.__dict__.update(kwargs)
@@ -214,14 +218,15 @@ def test_copilot_adapter_returns_captured_calls_to_arena_loop():
     adapter._usage_models = {}
     adapter._requested_model = ""
     result = asyncio.run(adapter._create(
-        "auto",
+        model,
         [{"role": "system", "content": "System rules"}, {"role": "user", "content": "Start"}],
         [{"function": {"name": "observe", "description": "Look around",
                        "parameters": {"type": "object", "properties": {}}}}],
         False,
         300.0,
     ))
-    assert options["model"] == "auto"
+    assert options["model"] == model
+    assert options.get("github") == fusion_config
     assert options["inference"] == {"allow_multiple_tool_calls": False}
     assert options["tools"]["available_tools"].name == "*"
     assert options["tools"]["definitions"][0].is_terminal is True
@@ -230,7 +235,7 @@ def test_copilot_adapter_returns_captured_calls_to_arena_loop():
     assert result.choices[0].message.tool_calls[0].function.name == "observe"
     assert json.loads(result.choices[0].message.tool_calls[0].function.arguments) == {"radius": 9}
     assert adapter.usage_summary() == {
-        "api_calls": 2, "credits": 1.5, "models": {"copilot-model-x": 1}, "requested_model": "auto",
+        "api_calls": 2, "credits": 1.5, "models": {"copilot-model-x": 1}, "requested_model": model,
     }
     assert session.disconnected is True
     assert session.handler is None

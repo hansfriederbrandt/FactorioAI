@@ -44,11 +44,12 @@ copilot
 uv run python -m arena.cli local-run --backend factorio --task freeplay-green --bot brain --strategist openai --provider copilot
 ```
 
-Copilot usage is charged against the signed-in account's Copilot allowance/AI credits. The bot cannot apply
-its USD `--max-cost` cap to Copilot; configure an AI credits budget in GitHub. Copilot uses its SDK-supported `auto`
-model selection for the brain roles and does not support the overseer's reasoning-effort setting. It is not supported
-for the crew model roles. The monitor reports SDK-measured AI credits and models by role for new runs; runs made
-before this telemetry was added have no historical Copilot usage data.
+Copilot usage is charged against the signed-in account's Copilot allowance/AI credits. By default, the bot selects
+Copilot Fusion Standard through the SDK; paid Copilot plans receive the documented 30% model-cost discount on Fusion
+through December 31, 2026. You can override the model with `--model`. The bot cannot apply its USD `--max-cost` cap
+to Copilot; configure an AI credits budget in GitHub. Copilot does not support the overseer's reasoning-effort setting
+or the crew model roles. The monitor reports SDK-measured AI credits and models by role for new runs; runs made before
+this telemetry was added have no historical Copilot usage data.
 
 Watch it in the game: join as a spectator (Factorio 2.1.24, Multiplayer > Connect to `127.0.0.1:34300`, after
 adding your Factorio username to `docker/config/server-whitelist.json`).

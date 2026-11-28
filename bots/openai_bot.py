@@ -66,7 +66,7 @@ PROVIDERS: dict[str, dict[str, Any]] = {
     "openai": {"base_url": None, "key_env": "OPENAI_API_KEY", "model": "gpt-6.1-terra"},
     "ollama": {"base_url": "http://localhost:11434/v1", "key_env": None, "model": "qwen3:8b"},
     "ollama-cloud": {"base_url": "https://ollama.com/v1", "key_env": "OLLAMA_API_KEY", "model": "gpt-oss:120b"},
-    "copilot": {"base_url": None, "key_env": None, "model": "auto"},
+    "copilot": {"base_url": None, "key_env": None, "model": "fusion"},
 }
 
 # USD per 1M tokens: (input, cached input, output). Reasoning tokens are billed as output.
@@ -336,15 +336,18 @@ class CopilotAdapter:
         system, prompt = _copilot_messages(messages)
         calls: list[Call] = []
         sdk_tools = _copilot_tools(tools, calls, self._tool_type, self._tool_result_type)
-        session = await self._client.create_session(
-            model=model,
-            system_message={"mode": "append", "content": system},
-            inference={"allow_multiple_tool_calls": parallel_tool_calls},
-            tools={
+        session_options = {
+            "model": model,
+            "system_message": {"mode": "append", "content": system},
+            "inference": {"allow_multiple_tool_calls": parallel_tool_calls},
+            "tools": {
                 "available_tools": self._tool_set_type().add_custom("*"),
                 "definitions": sdk_tools,
             },
-        )
+        }
+        if model.casefold() == "fusion":
+            session_options["github"] = {"capi": {"fusion_tier": "standard"}}
+        session = await self._client.create_session(**session_options)
         with self._usage_lock:
             self._requested_model = model
         unsubscribe = session.on(lambda event: self._record_usage(event, model))

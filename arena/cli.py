@@ -162,11 +162,13 @@ def cmd_local_run(args) -> None:
                     import openai_bot  # type: ignore
                     from dotenv_lite import load_env  # type: ignore
                     load_env()
-                    model = args.model or ("auto" if args.provider == "copilot" else "gpt-6.1-terra")
+                    copilot_model = openai_bot.PROVIDERS["copilot"]["model"]
+                    designer_model = copilot_model if args.provider == "copilot" else "gpt-6.1-sol"
+                    model = args.model or (copilot_model if args.provider == "copilot" else "gpt-6.1-terra")
                     assessor_model = args.assessor_model or (
-                        "auto" if args.provider == "copilot" else "gpt-6.1-terra")
+                        copilot_model if args.provider == "copilot" else "gpt-6.1-terra")
                     overseer_model = args.overseer_model or (
-                        "auto" if args.provider == "copilot" else "gpt-6.1-sol")
+                        copilot_model if args.provider == "copilot" else "gpt-6.1-sol")
                     strategist = LLMStrategist(openai_bot.make_client(args.provider, None, None), model,
                                                session.task.public(), max_cost_usd=max_cost,
                                                log=lambda *a: print(*a, flush=True))
@@ -177,7 +179,7 @@ def cmd_local_run(args) -> None:
                 designer = None
                 if args.placer != "search" or args.designer_model:
                     from fab.bench import make_designer  # type: ignore
-                    designer = make_designer(args.designer_model or "gpt-6.1-sol",
+                    designer = make_designer(args.designer_model or designer_model,
                                              None if args.designer_effort == "none" else args.designer_effort,
                                              args.designer_max_cost or max_cost, args.provider)
                     print(f"factory chiplets: placer {args.placer}, designer {designer.model} "
@@ -227,7 +229,7 @@ def cmd_local_run(args) -> None:
                     from brain.designer import ChipletDesigner  # type: ignore
                     if designer is None:
                         from fab.bench import make_designer  # type: ignore
-                        designer = make_designer(args.designer_model or "gpt-6.1-sol",
+                        designer = make_designer(args.designer_model or designer_model,
                                                  None if args.designer_effort == "none" else args.designer_effort,
                                                  args.designer_max_cost or max_cost, args.provider)
                     chiplets = ChipletDesigner(designer, mode=args.designs, log=lambda *a: print(*a, flush=True))
