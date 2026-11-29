@@ -1111,6 +1111,14 @@ generalizes, tests run and their results, what to watch after resuming"}}"""
 
 # ------------------------------------------------------------------ the loop
 
+def _result_marker(run: Path) -> tuple[int, int, int] | None:
+    try:
+        stat = (run / "result.json").stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+
+
 class Watchdog:
     def __init__(self, a):
         self.a = a
@@ -1483,11 +1491,13 @@ class Watchdog:
         if not done:
             return "No complete save to resume from: start it by hand."
         last = max(done, key=lambda s: s["minute"] or 0)
+        previous_result = _result_marker(d)
         r = request_resume(d, last["name"])
         if not r.get("ok"):
             return "Resume failed: " + r.get("error", "?")
         log(f"resumed {d.name} from {last['name']}")
-        self.check_comeback(f"resuming {d.name}", d.name, fresh=False, alert_id=self._answering)
+        self.check_comeback(f"resuming {d.name}", d.name, fresh=False, alert_id=self._answering,
+                            previous_result=previous_result)
         return f"Resumed from {last['name']} (game minute {last['minute']})."
 
     # ---- monitor and run restart
@@ -1513,11 +1523,11 @@ class Watchdog:
     # ---- after a restart: check that everything really came back
 
     def check_comeback(self, label: str, old: str, fresh: bool, alert_id: str | None = None,
-                       deadline_s: float = 6 * 60) -> None:
+                       deadline_s: float = 6 * 60, previous_result: tuple[int, int, int] | None = None) -> None:
         """Runs in the background after a resume or a fresh run. Within the deadline, every part must be back:
         the bot playing and the game server up. All fine: a quiet line in the log (and on the alert it answers).
         Anything missing: an alert to the phone that says what didn't come back."""
-        threading.Thread(target=self._check_comeback, args=(label, old, fresh, alert_id, deadline_s),
+        threading.Thread(target=self._check_comeback, args=(label, old, fresh, alert_id, deadline_s, previous_result),
                          daemon=True).start()
 
     def comeback_state(self, old: str, fresh: bool) -> dict:
@@ -1532,10 +1542,24 @@ class Watchdog:
         ok["_run_id"] = d.name if d else None
         return ok
 
-    def _check_comeback(self, label: str, old: str, fresh: bool, alert_id: str | None, deadline_s: float) -> None:
+    def _check_comeback(self, label: str, old: str, fresh: bool, alert_id: str | None, deadline_s: float,
+                        previous_result: tuple[int, int, int] | None = None) -> None:
         t0, state = time.time(), {}
         while time.time() - t0 < deadline_s:
             time.sleep(15)
+            d = self.runs.latest()
+            if d and (d.name != old if fresh else d.name == old):
+                marker = _result_marker(d)
+                if marker is not None and (fresh or marker != previous_result):
+                    result = _json(d / "result.json") or {}
+                    if result.get("status") in ("finished", "void"):
+                        reason = result.get("end_reason") or "unknown reason"
+                        message = f"The game stopped after {label}: {reason}. Comeback checks stopped."
+                        log(f"check: {message}")
+                        new_alert(d.name, "check", f"After {label}: game stopped", message,
+                                  message + "\n\nCheck the run's result and newest log for details.",
+                                  run_active=False)
+                        return
             state = self.comeback_state(old, fresh)
             if all(v for k, v in state.items() if not k.startswith("_")):
                 parts = ", ".join(k for k in state if not k.startswith("_"))
@@ -1795,9 +1819,7 @@ def run_postmortem(d: Path, model: str | None = None) -> dict:
     if "error" in out:
         return {"ok": False, "packet": str(pp), "verdict": str(vp), "error": out["error"]}
 
-    postmortems = ROOT / "docs" / "postmortems"
-    postmortems.mkdir(parents=True, exist_ok=True)
-    rp = postmortems / f"{stamp}-{d.name}-postmortem.md"
+    rp = d / "postmortem.md"
     rp.write_text(postmortem_markdown(d, p, out), encoding="utf-8")
     return {"ok": True, "packet": str(pp), "verdict": str(vp), "report": str(rp),
             "verdict_value": out.get("verdict"), "title": out.get("title"), "summary": out.get("summary")}

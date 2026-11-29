@@ -53,6 +53,7 @@ watchdog from before this feature must be stopped and restarted once before its 
 To stop only the watchdogs from this checkout, run `python .\stop_watchdog.py`. It waits for active watchdog
 work to finish; the bot remains running. Custom-port instances are included. A watchdog started with a relative
 script path must report its checkout identity; older instances that cannot be verified are left running with an error.
+After the watchdog starts or resumes a game, comeback checks stop early and report the reason if a final result appears.
 
 For the Copilot provider, install its optional SDK and sign in once with Copilot CLI:
 

@@ -190,6 +190,7 @@ def test_run_postmortem_writes_packet_verdict_and_report(tmp_path, monkeypatch):
     assert Path(result["packet"]).is_file()
     assert Path(result["verdict"]).is_file()
     assert Path(result["report"]).is_file()
+    assert Path(result["report"]) == d / "postmortem.md"
     assert Path(result["report"]).read_text(encoding="utf-8").startswith("# Repeated coal routing")
 
 
@@ -207,6 +208,125 @@ def test_watchdog_keeps_a_stopped_run_reviewable(tmp_path):
     dog = w.Watchdog.__new__(w.Watchdog)
     dog.runs = LatestRuns()
     assert dog.playing_run() == d
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_comeback_check_stops_when_new_run_result_appears(tmp_path, monkeypatch, fresh):
+    import watchdog as w
+    from types import SimpleNamespace
+
+    old = "old-run"
+    run = tmp_path / ("new-run" if fresh else old)
+    run.mkdir()
+    result = run / "result.json"
+    if not fresh:
+        result.write_text(json.dumps({"status": "finished", "end_reason": "ended_by_team"}))
+    previous = w._result_marker(run)
+    checks, alerts = [], []
+    now = [0]
+
+    def sleep(seconds):
+        now[0] += seconds
+        if now[0] == 30:
+            result.write_text(json.dumps({"status": "finished", "end_reason": "time_up", "score": 143}))
+
+    monkeypatch.setattr(w.time, "time", lambda: now[0])
+    monkeypatch.setattr(w.time, "sleep", sleep)
+    monkeypatch.setattr(w, "log", lambda *_args: None)
+    monkeypatch.setattr(w, "new_alert", lambda *args, **kwargs: alerts.append((args, kwargs)))
+    dog = w.Watchdog.__new__(w.Watchdog)
+    dog.runs = SimpleNamespace(latest=lambda: run)
+    monkeypatch.setattr(dog, "comeback_state",
+                        lambda *_args: checks.append(now[0]) or {"run": True, "bot playing": False,
+                                                               "game server up": False, "_run_id": run.name})
+
+    dog._check_comeback("resume", old, fresh, None, 360, previous)
+
+    assert checks == [15]
+    assert now[0] == 30
+    assert len(alerts) == 1
+    assert alerts[0][0][0] == run.name
+    assert "time_up" in alerts[0][0][3]
+
+
+def test_comeback_check_keeps_waiting_for_a_resuming_run(tmp_path, monkeypatch):
+    import watchdog as w
+    from types import SimpleNamespace
+
+    run = tmp_path / "old-run"
+    run.mkdir()
+    (run / "result.json").write_text(json.dumps({"status": "finished", "end_reason": "ended_by_team"}))
+    previous = w._result_marker(run)
+    checks = []
+    now = [0]
+    monkeypatch.setattr(w.time, "time", lambda: now[0])
+    monkeypatch.setattr(w.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(w, "log", lambda *_args: None)
+    monkeypatch.setattr(w, "write_status", lambda **_kwargs: None)
+    monkeypatch.setattr(w, "new_alert", lambda *_args, **_kwargs: pytest.fail("startup should not fail"))
+    dog = w.Watchdog.__new__(w.Watchdog)
+    dog.runs = SimpleNamespace(latest=lambda: run)
+
+    def state(*_args):
+        checks.append(now[0])
+        if now[0] == 30:
+            (run / "result.json").unlink()
+            return {"run": True, "bot playing": True, "game server up": True, "_run_id": run.name}
+        return {"run": True, "bot playing": False, "game server up": False, "_run_id": run.name}
+
+    monkeypatch.setattr(dog, "comeback_state", state)
+    dog._check_comeback("resume", run.name, False, None, 360, previous)
+    assert checks == [15, 30]
+
+
+def test_resume_captures_previous_result_before_starting_process(tmp_path, monkeypatch):
+    import watchdog as w
+
+    run = tmp_path / "old-run"
+    run.mkdir()
+    result = run / "result.json"
+    result.write_text(json.dumps({"status": "finished", "end_reason": "ended_by_team"}))
+    previous = w._result_marker(run)
+    calls = []
+    monkeypatch.setattr(w, "saves", lambda _run: [{"complete": True, "name": "save", "minute": 26}])
+
+    def resume(_run, _save):
+        result.unlink()
+        return {"ok": True}
+
+    monkeypatch.setattr(w, "request_resume", resume)
+    monkeypatch.setattr(w, "log", lambda *_args: None)
+    dog = w.Watchdog.__new__(w.Watchdog)
+    dog._answering = None
+    monkeypatch.setattr(dog, "check_comeback", lambda *args, **kwargs: calls.append((args, kwargs)))
+
+    dog.resume(run)
+    assert calls[0][1]["previous_result"] == previous
+
+
+def test_comeback_check_reports_startup_timeout_without_new_result(tmp_path, monkeypatch):
+    import watchdog as w
+    from types import SimpleNamespace
+
+    run = tmp_path / "old-run"
+    run.mkdir()
+    (run / "result.json").write_text(json.dumps({"status": "finished", "end_reason": "ended_by_team"}))
+    previous = w._result_marker(run)
+    alerts = []
+    now = [0]
+    monkeypatch.setattr(w.time, "time", lambda: now[0])
+    monkeypatch.setattr(w.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    monkeypatch.setattr(w, "log", lambda *_args: None)
+    monkeypatch.setattr(w, "new_alert", lambda *args, **kwargs: alerts.append(args))
+    dog = w.Watchdog.__new__(w.Watchdog)
+    dog.runs = SimpleNamespace(latest=lambda: run)
+    monkeypatch.setattr(dog, "comeback_state",
+                        lambda *_args: {"run": True, "bot playing": False, "game server up": False,
+                                        "_run_id": run.name})
+
+    dog._check_comeback("resume", run.name, False, None, 30, previous)
+    assert len(alerts) == 1
+    assert "bot playing, game server up missing" in alerts[0][2]
 
 
 def test_upgrade_worktree_error_lists_scoped_dirty_files(tmp_path):
