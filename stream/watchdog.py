@@ -873,14 +873,33 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
 
 def _upgrade_worktree_error(root: Path) -> str | None:
     try:
-        result = subprocess.run(["git", "status", "--porcelain", "--ignore-submodules=none", "--untracked-files=all", "--", "bots", "tests",
-                                "docs"], cwd=str(root), capture_output=True, text=True, encoding="utf-8", timeout=15)
+        result = subprocess.run(["git", "status", "--porcelain=v1", "-z", "--no-renames",
+                                 "--ignore-submodules=none", "--untracked-files=all",
+                                 "--", "bots", "tests", "docs"],
+                                cwd=str(root), capture_output=True, text=True, encoding="utf-8", timeout=15)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"Could not check the Git worktree: {exc}"
     if result.returncode:
         return f"Git status failed: {(result.stderr or result.stdout)[-300:]}"
-    if result.stdout.strip():
-        return "Bot, test, or docs files already have uncommitted changes. Commit or stash them before approving a self-upgrade."
+    dirty = []
+    for entry in result.stdout.split("\0"):
+        if len(entry) < 3:
+            continue
+        code, path = entry[:2], entry[3:]
+        labels = []
+        if code[0] != " ":
+            labels.append({"M": "modified", "A": "added", "D": "deleted", "R": "renamed", "C": "copied",
+                           "U": "unmerged", "?": "untracked"}.get(code[0], code[0]))
+        if code[1] != " ":
+            labels.append({"M": "modified", "A": "added", "D": "deleted", "R": "renamed", "C": "copied",
+                           "U": "unmerged", "?": "untracked"}.get(code[1], code[1]))
+        dirty.append(f"{path} ({', '.join(dict.fromkeys(labels))})" if labels else path)
+    if dirty:
+        shown = "; ".join(dirty[:20])
+        if len(dirty) > 20:
+            shown += f"; and {len(dirty) - 20} more"
+        return "Bot, test, or docs files already have uncommitted changes: " + shown + \
+               ". Commit or stash them before approving a self-upgrade."
     return None
 
 

@@ -209,6 +209,35 @@ def test_watchdog_keeps_a_stopped_run_reviewable(tmp_path):
     assert dog.playing_run() == d
 
 
+def test_upgrade_worktree_error_lists_scoped_dirty_files(tmp_path):
+    import subprocess
+    import watchdog as w
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True)
+
+    git("init")
+    git("config", "user.name", "Upgrade Test")
+    git("config", "user.email", "upgrade@example.invalid")
+    (tmp_path / "bots").mkdir()
+    (tmp_path / "tests").mkdir()
+    bot = tmp_path / "bots" / "crew.py"
+    test = tmp_path / "tests" / "test_new.py"
+    bot.write_text("before\n", encoding="utf-8")
+    test.write_text("def test_new():\n    pass\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "initial")
+
+    assert w._upgrade_worktree_error(tmp_path) is None
+
+    bot.write_text("after\n", encoding="utf-8")
+    test.unlink()
+
+    error = w._upgrade_worktree_error(tmp_path)
+    assert "bots/crew.py (modified)" in error
+    assert "tests/test_new.py (deleted)" in error
+
+
 def test_watchdog_stops_review_schedule_without_an_active_run(tmp_path, monkeypatch):
     import watchdog as w
     from types import SimpleNamespace
