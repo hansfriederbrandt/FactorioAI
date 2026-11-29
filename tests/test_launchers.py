@@ -171,8 +171,10 @@ def test_force_stop_pattern_matches_launched_bot_but_not_watchdog():
 def test_stopping_watchdog_waits_for_active_work(monkeypatch):
     statuses = iter([{"busy": True}, {"busy": False}])
     killed = []
-    monkeypatch.setattr(stop_watchdog, "_listener_pid", lambda: 4321)
-    monkeypatch.setattr(stop_watchdog, "_process_command_line", lambda _pid: 'python "C:\\repo\\stream\\watchdog.py"')
+    command = f'python "{stop_watchdog.ROOT / "stream" / "watchdog.py"}"'
+    monkeypatch.setattr(stop_watchdog, "_listeners",
+                        lambda: [{"pid": 4321, "port": 8740, "command": command}])
+    monkeypatch.setattr(stop_watchdog, "_process_command_line", lambda _pid: command)
     monkeypatch.setattr(stop_watchdog, "watchdog_status", lambda **_kwargs: next(statuses))
     monkeypatch.setattr(stop_watchdog.time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(stop_watchdog.shutil, "which", lambda _name: "taskkill.exe")
@@ -185,8 +187,8 @@ def test_stopping_watchdog_waits_for_active_work(monkeypatch):
 
 
 def test_stopping_watchdog_leaves_unrelated_listener_running(monkeypatch):
-    monkeypatch.setattr(stop_watchdog, "_listener_pid", lambda: 4321)
-    monkeypatch.setattr(stop_watchdog, "_process_command_line", lambda _pid: "python other_server.py")
+    monkeypatch.setattr(stop_watchdog, "_listeners",
+                        lambda: [{"pid": 4321, "port": 8740, "command": "python other_server.py"}])
     monkeypatch.setattr(stop_watchdog.subprocess, "run",
                         lambda *_args, **_kwargs: pytest.fail("unrelated process must not be stopped"))
 
@@ -195,10 +197,12 @@ def test_stopping_watchdog_leaves_unrelated_listener_running(monkeypatch):
 
 
 def test_stopping_watchdog_refuses_changed_listener(monkeypatch):
-    pids = iter([4321, 5678])
-    monkeypatch.setattr(stop_watchdog, "_listener_pid", lambda: next(pids))
-    monkeypatch.setattr(stop_watchdog, "_process_command_line", lambda _pid: "python stream/watchdog.py")
+    command = f'python "{stop_watchdog.ROOT / "stream" / "watchdog.py"}"'
+    listeners = iter([[{"pid": 4321, "port": 8740, "command": command}],
+                      [{"pid": 5678, "port": 8740, "command": command}]])
+    monkeypatch.setattr(stop_watchdog, "_listeners", lambda: next(listeners))
     monkeypatch.setattr(stop_watchdog, "watchdog_status", lambda **_kwargs: {"busy": False})
+    monkeypatch.setattr(stop_watchdog.shutil, "which", lambda _name: "taskkill.exe")
     monkeypatch.setattr(stop_watchdog.subprocess, "run",
                         lambda *_args, **_kwargs: pytest.fail("new listener must not be stopped"))
 
@@ -208,21 +212,100 @@ def test_stopping_watchdog_refuses_changed_listener(monkeypatch):
 
 def test_stopping_watchdog_surfaces_unavailable_status(monkeypatch, capsys):
     monkeypatch.setattr(stop_watchdog, "reexec_with_system_python", lambda: None)
-    monkeypatch.setattr(stop_watchdog, "_listener_pid", lambda: 4321)
-    monkeypatch.setattr(stop_watchdog, "_process_command_line", lambda _pid: "python stream/watchdog.py")
+    command = f'python "{stop_watchdog.ROOT / "stream" / "watchdog.py"}"'
+    monkeypatch.setattr(stop_watchdog, "_listeners",
+                        lambda: [{"pid": 4321, "port": 8740, "command": command}])
     monkeypatch.setattr(stop_watchdog, "watchdog_status", lambda **_kwargs: None)
+    monkeypatch.setattr(stop_watchdog.shutil, "which", lambda _name: "taskkill.exe")
     monkeypatch.setattr(stop_watchdog.subprocess, "run",
                         lambda *_args, **_kwargs: pytest.fail("unverified process must not be stopped"))
 
     assert stop_watchdog.main([]) == 1
-    assert "status is unavailable" in capsys.readouterr().err
+    assert "status on port 8740 is unavailable" in capsys.readouterr().err
 
 
 def test_stopping_absent_watchdog_succeeds(monkeypatch):
     monkeypatch.setattr(stop_watchdog, "reexec_with_system_python", lambda: None)
-    monkeypatch.setattr(stop_watchdog, "_listener_pid", lambda: None)
+    monkeypatch.setattr(stop_watchdog, "_listeners", lambda: [])
 
     assert stop_watchdog.main([]) == 0
+
+
+def test_stopping_all_repository_watchdogs_on_different_ports(monkeypatch):
+    command = f'python "{stop_watchdog.ROOT / "stream" / "watchdog.py"}"'
+    listeners = [{"pid": 4321, "port": 8740, "command": command},
+                 {"pid": 4322, "port": 8741, "command": command}]
+    checked, killed = [], []
+    monkeypatch.setattr(stop_watchdog, "_listeners", lambda: listeners)
+    monkeypatch.setattr(stop_watchdog, "_process_command_line", lambda _pid: command)
+    monkeypatch.setattr(stop_watchdog, "watchdog_status",
+                        lambda **kwargs: checked.append(kwargs["port"]) or {"busy": False})
+    monkeypatch.setattr(stop_watchdog.shutil, "which", lambda _name: "taskkill.exe")
+    monkeypatch.setattr(stop_watchdog.subprocess, "run",
+                        lambda args, **_kwargs: killed.append(args) or type("Result", (), {"returncode": 0})())
+
+    stop_watchdog.stop_watchdog()
+
+    assert checked == [8740, 8741]
+    assert killed == [["taskkill.exe", "/PID", "4321", "/F"], ["taskkill.exe", "/PID", "4322", "/F"]]
+
+
+def test_watchdog_status_uses_requested_port(monkeypatch, tmp_path):
+    import launcher_common
+
+    token_file = tmp_path / "token"
+    token_file.write_text("test-token", encoding="utf-8")
+    calls = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def read(self):
+            return b'{"busy": false, "playing": false, "model": "test"}'
+
+    monkeypatch.setattr(launcher_common, "WATCHDOG_TOKEN", token_file)
+    monkeypatch.setattr(launcher_common.socket, "create_connection",
+                        lambda address, **_kwargs: calls.append(address) or Response())
+    monkeypatch.setattr(launcher_common, "urlopen",
+                        lambda request, **_kwargs: calls.append(request.full_url) or Response())
+
+    assert launcher_common.watchdog_status(port=8741)["busy"] is False
+    assert calls == [("127.0.0.1", 8741), "http://127.0.0.1:8741/api/status"]
+
+
+def test_relative_watchdog_requires_matching_authenticated_identity():
+    command = "python stream\\watchdog.py"
+    with pytest.raises(RuntimeError, match="Cannot verify"):
+        stop_watchdog._is_repository_watchdog(command, {"busy": False}, 4321)
+    assert stop_watchdog._is_repository_watchdog(
+        command, {"pid": 4321, "root": str(stop_watchdog.ROOT)}, 4321)
+    assert not stop_watchdog._is_repository_watchdog(
+        command, {"pid": 4321, "root": str(stop_watchdog.ROOT.parent)}, 4321)
+
+
+def test_stopping_watchdog_refuses_unlistening_repository_process(monkeypatch):
+    command = f'python "{stop_watchdog.ROOT / "stream" / "watchdog.py"}"'
+    monkeypatch.setattr(stop_watchdog, "_listeners",
+                        lambda: [{"pid": 4321, "port": 0, "command": command}])
+    monkeypatch.setattr(stop_watchdog.subprocess, "run",
+                        lambda *_args, **_kwargs: pytest.fail("unverified process must not be stopped"))
+
+    with pytest.raises(RuntimeError, match="no listening API"):
+        stop_watchdog.stop_watchdog()
+
+
+def test_stopping_watchdog_does_not_stop_another_checkout(monkeypatch):
+    command = f'python "{stop_watchdog.ROOT.parent / "other" / "stream" / "watchdog.py"}"'
+    monkeypatch.setattr(stop_watchdog, "_listeners",
+                        lambda: [{"pid": 4321, "port": 8741, "command": command}])
+    monkeypatch.setattr(stop_watchdog.subprocess, "run",
+                        lambda *_args, **_kwargs: pytest.fail("another checkout must not be stopped"))
+
+    stop_watchdog.stop_watchdog()
 
 
 @pytest.mark.parametrize("force", [False, True])

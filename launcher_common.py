@@ -164,9 +164,9 @@ def check_launch_requirements(atlas: bool = False) -> tuple[str, str]:
     return executable, docker
 
 
-def watchdog_status(timeout: float = 1.0) -> dict | None:
+def watchdog_status(timeout: float = 1.0, port: int = 8740) -> dict | None:
     try:
-        with socket.create_connection(("127.0.0.1", 8740), timeout=timeout):
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
             pass
     except OSError:
         return None
@@ -174,18 +174,18 @@ def watchdog_status(timeout: float = 1.0) -> dict | None:
     try:
         token = WATCHDOG_TOKEN.read_text(encoding="utf-8").strip()
     except OSError as exc:
-        raise RuntimeError(f"Port 8740 is occupied but the watchdog token is unavailable: {exc}") from exc
+        raise RuntimeError(f"Port {port} is occupied but the watchdog token is unavailable: {exc}") from exc
     if not token:
-        raise RuntimeError("Port 8740 is occupied but the watchdog token is empty.")
+        raise RuntimeError(f"Port {port} is occupied but the watchdog token is empty.")
 
-    request = Request(WATCHDOG_URL + "/api/status", headers={"Authorization": f"Bearer {token}"})
+    request = Request(f"http://127.0.0.1:{port}/api/status", headers={"Authorization": f"Bearer {token}"})
     try:
         with urlopen(request, timeout=timeout) as response:
             status = json.loads(response.read())
     except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"Port 8740 is occupied but the watchdog API did not respond: {exc}") from exc
+        raise RuntimeError(f"Port {port} is occupied but the watchdog API did not respond: {exc}") from exc
     if not isinstance(status, dict) or not {"busy", "playing", "model"}.issubset(status):
-        raise RuntimeError("Port 8740 is occupied by a service that is not the watchdog API.")
+        raise RuntimeError(f"Port {port} is occupied by a service that is not the watchdog API.")
     return status
 
 

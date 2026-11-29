@@ -1597,7 +1597,7 @@ def status_body(runs: Runs, wd: "Watchdog | None" = None) -> dict:
         reviewing = bool(wd and (getattr(wd, "reviewing", False) or getattr(wd, "pending_review", False)))
         review_paused = bool(wd and getattr(wd, "review_paused", False))
         next_check = getattr(wd, "next_check", None) if wd else None
-    return {"run_id": d.name if d else None,
+    return {"run_id": d.name if d else None, "pid": os.getpid(), "root": str(ROOT),
             "busy": bool(wd and wd.is_busy()),
             "reviewing": reviewing,
             "review_paused": review_paused,

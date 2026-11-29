@@ -2,37 +2,84 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import time
 
-from launcher_common import reexec_with_system_python, watchdog_status
+from pathlib import Path
+
+from launcher_common import ROOT, reexec_with_system_python, watchdog_status
 
 WATCHDOG_PORT = 8740
 WATCHDOG_PROCESS_PATTERN = re.compile(r"(?i)(?:^|[\\/\s\"])stream[\\/]watchdog\.py(?:\s|\"|$)")
+WATCHDOG_SCRIPT_PATTERN = re.compile(
+    r'(?i)(?:^|\s)(?:"([^"]*stream[\\/]watchdog\.py)"|([^\s"]*stream[\\/]watchdog\.py))(?=\s|$)'
+)
 
 
-def _listener_pid() -> int | None:
-    netstat = shutil.which("netstat.exe") or shutil.which("netstat")
-    if not netstat:
-        raise RuntimeError("netstat is required to locate the watchdog listener.")
+def _listeners() -> list[dict]:
+    powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+    if not powershell:
+        raise RuntimeError("PowerShell is required to locate watchdog listeners.")
+    query = """
+$ErrorActionPreference = 'Stop'
+$listeners = @(Get-NetTCPConnection -State Listen)
+$watchdogs = @(Get-CimInstance Win32_Process | Where-Object {
+    $_.Name -match '(?i)^python(?:w|[0-9.]*)?\\.exe$' -and
+    $_.CommandLine -match '(?i)stream[\\\\/]watchdog\\.py' -and
+    $_.CommandLine -notmatch '(?i)(?:^|\\s)--(?:token|packet|check-now|postmortem|reset-counters|vet-seeds)(?:\\s|=|$)'
+})
+$processes = @{}
+foreach ($process in $watchdogs) { $processes[$process.ProcessId] = $process }
+$items = @(foreach ($listener in $listeners) {
+    $pidValue = $listener.OwningProcess
+    if ($listener.LocalPort -eq 8740 -and -not $processes.ContainsKey($pidValue)) {
+        $processes[$pidValue] = Get-CimInstance Win32_Process -Filter "ProcessId = $pidValue"
+    }
+    $process = $processes[$pidValue]
+    if ($listener.LocalPort -eq 8740 -or $process) {
+        [PSCustomObject]@{pid = $pidValue; port = $listener.LocalPort;
+                          command = $process.CommandLine}
+    }
+})
+foreach ($process in $watchdogs) {
+    if (-not ($listeners | Where-Object { $_.OwningProcess -eq $process.ProcessId })) {
+        $items += [PSCustomObject]@{pid = $process.ProcessId; port = 0; command = $process.CommandLine}
+    }
+}
+ConvertTo-Json -InputObject @($items) -Compress
+"""
     result = subprocess.run(
-        [netstat, "-ano", "-p", "tcp"], capture_output=True, text=True, check=False,
+        [powershell, "-NoProfile", "-NonInteractive", "-Command", query],
+        capture_output=True, text=True, check=False,
     )
     if result.returncode:
         raise RuntimeError((result.stderr or result.stdout).strip() or "Could not inspect listening ports.")
-    for line in result.stdout.splitlines():
-        fields = line.split()
-        if (len(fields) >= 5 and fields[0].upper() == "TCP"
-                and fields[3].upper() == "LISTENING"
-                and fields[1].rsplit(":", 1)[-1] == str(WATCHDOG_PORT)):
-            try:
-                return int(fields[-1])
-            except ValueError as exc:
-                raise RuntimeError("Could not parse the watchdog listener PID.") from exc
-    return None
+    try:
+        listeners = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("PowerShell returned invalid listener data.") from exc
+    if not isinstance(listeners, list):
+        raise RuntimeError("PowerShell returned invalid listener data.")
+    return listeners
+
+
+def _is_repository_watchdog(command: str, status: dict | None = None, pid: int | None = None) -> bool:
+    match = WATCHDOG_SCRIPT_PATTERN.search(command)
+    if not match:
+        return False
+    script = Path(match.group(1) or match.group(2))
+    if not script.is_absolute():
+        if not status or status.get("pid") != pid or not isinstance(status.get("root"), str):
+            raise RuntimeError("Cannot verify a watchdog started with a relative script path; leaving it running.")
+        return os.path.normcase(os.path.realpath(status["root"])) == os.path.normcase(os.path.realpath(ROOT))
+    return os.path.normcase(os.path.realpath(script)) == os.path.normcase(
+        os.path.realpath(ROOT / "stream" / "watchdog.py")
+    )
 
 
 def _process_command_line(pid: int) -> str:
@@ -50,41 +97,57 @@ def _process_command_line(pid: int) -> str:
 
 
 def stop_watchdog() -> None:
-    pid = _listener_pid()
-    if pid is None:
+    listeners = _listeners()
+    targets = {}
+    for listener in listeners:
+        pid, port, command = listener["pid"], listener["port"], listener["command"] or ""
+        if not WATCHDOG_PROCESS_PATTERN.search(command):
+            if port == WATCHDOG_PORT:
+                raise RuntimeError("Port 8740 belongs to another process; leaving it running.")
+            continue
+        match = WATCHDOG_SCRIPT_PATTERN.search(command)
+        if match and not Path(match.group(1) or match.group(2)).is_absolute():
+            if not port:
+                raise RuntimeError(f"Cannot verify watchdog PID {pid} without a listening API; leaving it running.")
+            status = watchdog_status(timeout=5, port=port)
+            if status is None:
+                raise RuntimeError(f"Watchdog status on port {port} is unavailable; leaving it running.")
+        else:
+            status = None
+        if _is_repository_watchdog(command, status, pid):
+            if not port:
+                raise RuntimeError(f"Watchdog PID {pid} has no listening API; leaving it running.")
+            targets[pid] = port
+    if not targets:
         print("No running watchdog found.")
         return
-    if not WATCHDOG_PROCESS_PATTERN.search(_process_command_line(pid)):
-        raise RuntimeError("Port 8740 belongs to another process; leaving it running.")
-
-    while True:
-        status = watchdog_status(timeout=5)
-        if status is None:
-            if _listener_pid() is None:
-                print("Watchdog has already stopped.")
-                return
-            raise RuntimeError("Watchdog status is unavailable; leaving the listener running.")
-        if not isinstance(status["busy"], bool):
-            raise RuntimeError("Watchdog returned an invalid busy status; leaving it running.")
-        if not status["busy"]:
-            break
-        print("Waiting for active watchdog work to finish before stopping it...")
-        time.sleep(5)
-
-    current_pid = _listener_pid()
-    if current_pid is None:
-        print("Watchdog has already stopped.")
-        return
-    if current_pid != pid or not WATCHDOG_PROCESS_PATTERN.search(_process_command_line(pid)):
-        raise RuntimeError("The watchdog listener changed while stopping; leaving it running.")
-
     taskkill = shutil.which("taskkill.exe") or shutil.which("taskkill")
     if not taskkill:
         raise RuntimeError("taskkill is unavailable; the watchdog was not stopped.")
-    result = subprocess.run([taskkill, "/PID", str(pid), "/F"], capture_output=True, text=True, check=False)
-    if result.returncode:
-        raise RuntimeError(f"Could not stop watchdog PID {pid}: {(result.stderr or result.stdout).strip()}")
-    print(f"Watchdog stopped (PID {pid}).")
+    for pid, port in targets.items():
+        while True:
+            status = watchdog_status(timeout=5, port=port)
+            if status is None:
+                if not any(row["pid"] == pid and row["port"] == port for row in _listeners()):
+                    print(f"Watchdog already stopped (PID {pid}).")
+                    break
+                raise RuntimeError(f"Watchdog status on port {port} is unavailable; leaving it running.")
+            if not isinstance(status["busy"], bool):
+                raise RuntimeError("Watchdog returned an invalid busy status; leaving it running.")
+            if not status["busy"]:
+                current = _listeners()
+                if not any(row["pid"] == pid and row["port"] == port for row in current):
+                    raise RuntimeError("The watchdog listener changed while stopping; leaving it running.")
+                if not _is_repository_watchdog(_process_command_line(pid), status, pid):
+                    raise RuntimeError("The watchdog process changed while stopping; leaving it running.")
+                result = subprocess.run([taskkill, "/PID", str(pid), "/F"], capture_output=True, text=True,
+                                        check=False)
+                if result.returncode:
+                    raise RuntimeError(f"Could not stop watchdog PID {pid}: {(result.stderr or result.stdout).strip()}")
+                print(f"Watchdog stopped (PID {pid}).")
+                break
+            print(f"Waiting for active watchdog work on port {port} to finish before stopping it...")
+            time.sleep(5)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -1,6 +1,7 @@
 """The monitor page's data: run folders in, one JSON view out; the brain bot's telemetry file."""
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -147,6 +148,7 @@ def test_monitor_proxies_manual_review_and_live_status(tmp_path, monkeypatch):
         with urlopen(f"{url}/api/watchdog") as response:
             status = json.loads(response.read())
         assert status["run_id"] == run.name and status["next_check"]
+        assert status["pid"] == os.getpid() and status["root"] == str(w.ROOT)
         assert status["model"] == "mai-code-2-flash" and status["last_review_usage"]["credits"] == 0.4
         denied = Request(f"{url}/api/watchdog/review", data=b"{}", method="POST")
         try:

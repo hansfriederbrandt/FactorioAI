@@ -48,8 +48,9 @@ python .\start_watchdog.py --watchdog-check-minutes 10
 ```
 
 Starting the bot automatically reuses this watchdog, or starts it if it is not already running.
-To stop only the watchdog, run `python .\stop_watchdog.py`. It waits for active watchdog work to finish;
-the bot remains running.
+To stop only the watchdogs from this checkout, run `python .\stop_watchdog.py`. It waits for active watchdog
+work to finish; the bot remains running. Custom-port instances are included. A watchdog started with a relative
+script path must report its checkout identity; older instances that cannot be verified are left running with an error.
 
 For the Copilot provider, install its optional SDK and sign in once with Copilot CLI:
 
