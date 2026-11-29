@@ -18,6 +18,7 @@ MONITOR_PORT = 8730
 TASK = "freeplay-open"
 CLOCK_SPEED = 2
 SPECTATOR_WAIT_SECONDS = 120
+DEFAULT_MODEL = "mai-code-2-flash"
 
 
 def _bounded_float(label: str, minimum: float, maximum: float):
@@ -49,10 +50,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=_bounded_float("Watchdog interval", 1, 1440),
         default=20,
     )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"Copilot model for the brain (default: {DEFAULT_MODEL})",
+    )
     return parser
 
 
-def run_arguments(game_minutes: float) -> list[str]:
+def run_arguments(game_minutes: float, model: str = DEFAULT_MODEL) -> list[str]:
     return [
         "-m", "arena.cli", "local-run",
         "--backend", "factorio",
@@ -61,7 +67,7 @@ def run_arguments(game_minutes: float) -> list[str]:
         "--bot", "brain",
         "--strategist", "openai",
         "--provider", "copilot",
-        "--model", "mai-code-2-flash",
+        "--model", model,
         "--overseer-effort", "none",
         "--watch", str(SPECTATOR_WAIT_SECONDS),
         "--game-minutes", format(game_minutes, "g"),
@@ -76,6 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Starting the Factorio server and bot; waiting up to {SPECTATOR_WAIT_SECONDS} seconds for a spectator.")
     print(f"Game speed: {CLOCK_SPEED}x")
     print(f"Game length: {args.game_minutes:g} game minutes")
+    print(f"Brain model: {args.model}")
     print(f"Watchdog review interval: {args.watchdog_check_minutes} minutes")
     print("Connect in Factorio 2.1.24: Multiplayer > Connect > 127.0.0.1:34300")
     print("In game, enter /cam on in chat to spectate.")
@@ -87,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     monitor_url = f"http://127.0.0.1:{MONITOR_PORT}"
-    process = make_run_process(executable, run_arguments(args.game_minutes))
+    process = make_run_process(executable, run_arguments(args.game_minutes, args.model))
     try:
         wait_for_monitor(process, monitor_url)
         exit_code = process.wait()

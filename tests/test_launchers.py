@@ -13,13 +13,14 @@ def test_brain_launcher_arguments_preserve_run_configuration():
     args = start_bot.build_parser().parse_args([
         "--game-length-minutes", "90",
         "--watchdog-interval-minutes", "10",
+        "--model", "fusion",
     ])
 
     assert args.game_minutes == 90
     assert args.watchdog_check_minutes == 10
-    command = start_bot.run_arguments(args.game_minutes)
+    command = start_bot.run_arguments(args.game_minutes, args.model)
     assert command[command.index("--task") + 1] == "freeplay-open"
-    assert command[command.index("--model") + 1] == "mai-code-2-flash"
+    assert command[command.index("--model") + 1] == "fusion"
     assert command[command.index("--game-minutes") + 1] == "90"
 
 
