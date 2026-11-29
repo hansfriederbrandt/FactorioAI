@@ -132,7 +132,8 @@ def test_monitor_proxies_manual_review_and_live_status(tmp_path, monkeypatch):
     monkeypatch.setattr(w, "STATUS", tmp_path / "watch" / "status.json")
     monkeypatch.setattr(w, "STATS", tmp_path / "watch" / "stats.json")
     monkeypatch.setattr(w, "load_alerts", lambda: [])
-    dog = w.Watchdog(SimpleNamespace(now=False, interval=20, unsure_interval=5, model="fusion"))
+    monkeypatch.setattr(w, "_running", lambda _d: True)
+    dog = w.Watchdog(SimpleNamespace(now=False, interval=20, unsure_interval=5, model=None))
     dog.runs = Runs(tmp_path)
     watchdog_server = ThreadingHTTPServer(("127.0.0.1", 0), w.make_handler(dog.runs, "test-token", dog))
     w.write_status(api_port=watchdog_server.server_port,
@@ -146,7 +147,7 @@ def test_monitor_proxies_manual_review_and_live_status(tmp_path, monkeypatch):
         with urlopen(f"{url}/api/watchdog") as response:
             status = json.loads(response.read())
         assert status["run_id"] == run.name and status["next_check"]
-        assert status["model"] == "fusion" and status["last_review_usage"]["credits"] == 0.4
+        assert status["model"] == "mai-code-2-flash" and status["last_review_usage"]["credits"] == 0.4
         denied = Request(f"{url}/api/watchdog/review", data=b"{}", method="POST")
         try:
             urlopen(denied)

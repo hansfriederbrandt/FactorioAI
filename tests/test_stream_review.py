@@ -10,10 +10,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "stream"))
 
 
-def test_watchdog_copilot_default_is_fusion():
+def test_watchdog_copilot_default_is_mai_code_2_flash():
     import watchdog as w
 
-    assert w.COPILOT_WATCHDOG_MODEL == "fusion"
+    assert w.COPILOT_WATCHDOG_MODEL == "mai-code-2-flash"
 
 
 def test_copilot_request_retries_one_idle_timeout():
@@ -207,6 +207,42 @@ def test_watchdog_keeps_a_stopped_run_reviewable(tmp_path):
     assert dog.playing_run() == d
 
 
+def test_watchdog_stops_review_schedule_without_an_active_run(tmp_path, monkeypatch):
+    import watchdog as w
+    from types import SimpleNamespace
+
+    run = tmp_path / "20261128-145600-stopped"
+    run.mkdir()
+    monkeypatch.setattr(w, "STATUS", tmp_path / "status.json")
+    monkeypatch.setattr(w, "_running", lambda _d: False)
+    dog = w.Watchdog(SimpleNamespace(now=False, interval=20, unsure_interval=20, model=None))
+    dog.runs = SimpleNamespace(latest=lambda: run)
+
+    assert dog.sync_review_schedule() is False
+    assert dog.next_check is None
+    assert json.loads((tmp_path / "status.json").read_text())["next_check"] is None
+    assert dog.request_review() == "No active run is available to review."
+
+
+def test_watchdog_reschedules_when_a_run_becomes_active(tmp_path, monkeypatch):
+    import watchdog as w
+    from types import SimpleNamespace
+
+    run = tmp_path / "20261128-150000-active"
+    run.mkdir()
+    monkeypatch.setattr(w, "STATUS", tmp_path / "status.json")
+    monkeypatch.setattr(w, "STATS", tmp_path / "stats.json")
+    monkeypatch.setattr(w.time, "time", lambda: 1000)
+    monkeypatch.setattr(w, "_running", lambda _d: True)
+    dog = w.Watchdog(SimpleNamespace(now=False, interval=20, unsure_interval=20, model=None))
+    dog.runs = SimpleNamespace(latest=lambda: run)
+    dog.next_check = None
+    dog.first_review_pending = False
+
+    assert dog.sync_review_schedule() is True
+    assert dog.next_check == 2200
+
+
 def test_watchdog_reviews_the_newest_game_not_an_older_running_game(tmp_path):
     import watchdog as w
 
@@ -268,6 +304,7 @@ def test_manual_review_updates_open_report_and_resets_schedule(tmp_path, monkeyp
     monkeypatch.setattr(w, "STATS", tmp_path / "stats.json")
     monkeypatch.setattr(w, "REVIEWS", tmp_path / "reviews")
     monkeypatch.setattr(w.time, "time", lambda: 1000)
+    monkeypatch.setattr(w, "_running", lambda _d: True)
     alerts = [{"id": "existing", "run_id": run.name, "kind": "problems", "status": "open"}]
     monkeypatch.setattr(w, "load_alerts", lambda: alerts)
     monkeypatch.setattr(w, "packet", lambda *_a, **_kw: {"game_minute": 30, "flags": []})

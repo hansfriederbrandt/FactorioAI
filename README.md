@@ -20,7 +20,7 @@ change on the current branch. The run then continues from its save or restarts, 
   [factorio-ai-arena](https://github.com/tesserac-ai/factorio-ai-arena) extended for the whole game (real tech tree,
   milestones up to a rocket launch, save and resume of long runs).
 - **Stream** (`stream/`): OBS scenes, the overlay and screens, a multistream relay with a vertical cut for phones, and
-  the watchdog: every hour Copilot reviews the run and sends approvals to the local monitor. See
+  the watchdog: every 20 minutes during an active run, Copilot reviews the run and sends approvals to the local monitor. See
   [stream/README.md](stream/README.md).
 
 ## Run it

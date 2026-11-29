@@ -6,7 +6,8 @@
     uv run python stream/watchdog.py --check-now  # one review right now, print the verdict, no alert
 
 Loop
-  1. Every --interval minutes (60) it builds a review packet from the playing run (runs/watch/reviews/).
+  1. Every --interval minutes (20 by default), while a run is active, it builds a review packet
+     (runs/watch/reviews/). The review schedule pauses when no run is active.
   2. Copilot reads it with read-only code tools and answers ok / unsure / problems / stuck.
      ok: nothing happens. unsure: it looks again after --unsure-interval minutes (20). stuck and certain: an alert
      with the problem analysis appears in the monitor's Upgrades tab.
@@ -559,7 +560,7 @@ COPILOT_REVIEW_TOOL_CALLS = 12
 COPILOT_FIX_TURNS = 64
 COPILOT_REQUEST_TIMEOUT_SECONDS = 600
 COPILOT_REQUEST_RETRIES = 1
-COPILOT_WATCHDOG_MODEL = "fusion"
+COPILOT_WATCHDOG_MODEL = "mai-code-2-flash"
 COPILOT_READ_MAX_CHARS = 50000
 COPILOT_READ_MAX_LINES = 500
 
@@ -1070,12 +1071,27 @@ class Watchdog:
         self.pending_review = False
         self.reviewing = False
         self.wake = threading.Event()
+        self.first_review_pending = a.now
         self.next_check = time.time() + (0 if a.now else a.interval * 60)
+
+    def sync_review_schedule(self) -> bool:
+        """Schedule reviews only while the newest run is active."""
+        d = self.playing_run()
+        if not getattr(self.a, "always", False) and not (d and _running(d)):
+            with LOCK:
+                self.next_check = None
+            write_status(next_check=None)
+            return False
+        with LOCK:
+            if self.next_check is None:
+                delay = 0 if self.first_review_pending else self.a.interval * 60
+                self.next_check = time.time() + delay
+        return True
 
     def request_review(self) -> str | None:
         d = self.playing_run()
-        if d is None:
-            return "No run is available to review."
+        if d is None or not _running(d):
+            return "No active run is available to review."
         alerts = [a for a in load_alerts() if a.get("run_id") == d.name
                   and a.get("status") in ("open", "answered", "fixing")]
         if any(a["status"] != "open" or a.get("kind") not in ("problems", "stuck") for a in alerts):
@@ -1097,6 +1113,7 @@ class Watchdog:
                 return
             self.pending_review = False
             self.reviewing = True
+            self.first_review_pending = False
         minutes = self.a.unsure_interval
         try:
             verdict = self.review(force=manual)
@@ -1485,11 +1502,7 @@ class Watchdog:
                     self.handle_replies()                       # your answers are handled
                 finally:
                     self.end_task()
-                run_exists = self.playing_run() is not None
-                if not run_exists and not self.a.always:
-                    with LOCK:
-                        self.next_check = max(self.next_check, time.time() + self.a.interval * 60)
-                else:
+                if self.sync_review_schedule():
                     self.review_due()
             except Exception as exc:  # noqa: BLE001 - one bad pass must not end the watch
                 log("watchdog error:", repr(exc)[:300])
@@ -1669,7 +1682,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Periodic Copilot review of the run, including stopped runs, with monitor approvals.")
     p.add_argument("--interval", type=float, default=20, help="minutes between reviews (20)")
     p.add_argument("--unsure-interval", type=float, default=20, help="minutes to the next review after 'unsure'")
-    p.add_argument("--model", help="Copilot model (default: fusion)")
+    p.add_argument("--model", help=f"Copilot model (default: {COPILOT_WATCHDOG_MODEL})")
     p.add_argument("--port", type=int, default=8740)
     p.add_argument("--phone-api", action="store_true",
                    help="expose the optional token-authenticated phone API on all network interfaces")
