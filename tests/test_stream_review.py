@@ -243,6 +243,47 @@ def test_watchdog_reschedules_when_a_run_becomes_active(tmp_path, monkeypatch):
     assert dog.next_check == 2200
 
 
+def test_fixing_pauses_and_resumes_review_timer(tmp_path, monkeypatch):
+    import watchdog as w
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    now = [1000]
+    monkeypatch.setattr(w, "STATUS", tmp_path / "status.json")
+    monkeypatch.setattr(w.time, "time", lambda: now[0])
+
+    def fake_stats(**changes):
+        state = getattr(fake_stats, "state", {"upgrades": 0})
+        state.update(changes)
+        fake_stats.state = state
+        return state
+
+    monkeypatch.setattr(w, "stats", fake_stats)
+    monkeypatch.setattr(w, "update_alert", lambda *_args, **_kwargs: None)
+    dog = w.Watchdog.__new__(w.Watchdog)
+    dog.active_tasks = 0
+    dog.next_check = 1100
+    dog.review_paused = False
+    dog.paused_review_seconds = None
+
+    def fix_while_paused(*_args):
+        assert dog.review_paused is True
+        assert dog.next_check is None
+        assert w.status_body(
+            SimpleNamespace(latest=lambda: None), dog
+        )["review_paused"] is True
+        now[0] = 2000
+
+    dog._fix = fix_while_paused
+    dog.fix({"id": "alert"}, Path("run"), "")
+
+    assert dog.review_paused is False
+    assert dog.next_check == 2100
+    assert w.status_body(
+        SimpleNamespace(latest=lambda: None), dog
+    )["review_paused"] is False
+
+
 def test_watchdog_reviews_the_newest_game_not_an_older_running_game(tmp_path):
     import watchdog as w
 
@@ -529,7 +570,6 @@ def test_self_upgrade_pipeline_commits_edits_and_creates_resume_alert(tmp_path, 
     monkeypatch.setattr(w, "saves", lambda _run: [{"complete": True, "path": "save.zip"}])
     monkeypatch.setattr(w, "packet", lambda *_args, **_kwargs: {"run_id": run_dir.name, "game_minute": 200})
     monkeypatch.setattr(w, "stats", fake_stats)
-    monkeypatch.setattr(w, "secrets_cfg", lambda: {"git_push": False})
     monkeypatch.setattr(w, "log", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(w, "update_alert", lambda aid, **changes: alert_updates.append((aid, changes)))
     monkeypatch.setattr(w, "new_alert", lambda *_args, **details: alerts.append((_args, details)))
@@ -582,6 +622,21 @@ def test_self_upgrade_pipeline_commits_edits_and_creates_resume_alert(tmp_path, 
     assert (tmp_path / "tests" / "test_copper_lab_gate.py").is_file()
     assert any(args[1] == "resume" for args, _details in alerts)
     assert ("upgrade-alert", {"restart": False}) in alert_updates
+
+    bot_file.write_text("before\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_copper_lab_gate.py").unlink()
+    alerts.clear()
+
+    def failed_commit(_root, state, *_args):
+        state["commit_attempted"] = True
+        return None, "Git commit timed out"
+
+    monkeypatch.setattr(w, "_commit_copilot_fix", failed_commit)
+    dog._fix(alert, run_dir, "")
+    assert bot_file.read_text(encoding="utf-8") == "after\n"
+    assert (tmp_path / "tests" / "test_copper_lab_gate.py").is_file()
+    assert alerts[-1][0][2] == "Self-upgrade needs Git recovery"
+    assert alerts[-1][1]["can_resume"] is False
 
 
 def test_self_upgrade_commit_only_commits_its_scoped_files(tmp_path):
@@ -654,3 +709,110 @@ def test_self_upgrade_commit_includes_new_test_file(tmp_path):
         "bots/brain.py",
         "tests/test_copper_lab_gate.py",
     }
+
+
+def test_self_upgrade_commits_submodule_and_parent(tmp_path, monkeypatch):
+    import subprocess
+    import watchdog as w
+
+    def git(directory, *args):
+        return subprocess.run(["git", *args], cwd=directory, check=True, capture_output=True, text=True)
+
+    atlas = tmp_path / "atlas-source"
+    atlas.mkdir()
+    git(atlas, "init")
+    git(atlas, "config", "user.name", "Upgrade Test")
+    git(atlas, "config", "user.email", "upgrade@example.invalid")
+    (atlas / "bot.py").write_text("before\n", encoding="utf-8")
+    git(atlas, "add", ".")
+    git(atlas, "commit", "-m", "initial")
+
+    root = tmp_path / "parent"
+    root.mkdir()
+    git(root, "init")
+    git(root, "config", "user.name", "Upgrade Test")
+    git(root, "config", "user.email", "upgrade@example.invalid")
+    git(root, "-c", "protocol.file.allow=always", "submodule", "add", str(atlas), "bots/atlas")
+    git(root, "commit", "-am", "initial")
+    checkout = root / "bots" / "atlas"
+    git(checkout, "config", "user.name", "Upgrade Test")
+    git(checkout, "config", "user.email", "upgrade@example.invalid")
+    (checkout / "bot.py").write_text("after\n", encoding="utf-8")
+    (root / "tests").mkdir()
+    (root / "tests" / "test_atlas.py").write_text("def test_atlas(): pass\n", encoding="utf-8")
+
+    state = {"tests_run": True, "tests_passed": True,
+             "changed": {"bots/atlas/bot.py", "tests/test_atlas.py"}}
+    commit, error = w._commit_copilot_fix(root, state, 1, "Fix Atlas", "Tested.")
+
+    assert error is None and commit
+    assert git(checkout, "show", "HEAD:bot.py").stdout == "after\n"
+    assert git(root, "rev-parse", "HEAD:bots/atlas").stdout == git(checkout, "rev-parse", "HEAD").stdout
+    assert set(git(root, "show", "--format=", "--name-only", "HEAD").stdout.splitlines()) == {
+        "bots/atlas", "tests/test_atlas.py",
+    }
+    assert not git(root, "status", "--porcelain").stdout
+
+    (checkout / "bot.py").write_text("another fix\n", encoding="utf-8")
+    (root / "tests" / "test_atlas.py").write_text("def test_atlas(): assert True\n", encoding="utf-8")
+    real_run = subprocess.run
+
+    def fail_parent_commit(args, **kwargs):
+        if args[:2] == ["git", "commit"] and kwargs.get("cwd") == str(root):
+            return subprocess.CompletedProcess(args, 1, "", "parent commit rejected")
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(w.subprocess, "run", fail_parent_commit)
+    state = {"tests_run": True, "tests_passed": True,
+             "changed": {"bots/atlas/bot.py", "tests/test_atlas.py"}}
+    commit, error = w._commit_copilot_fix(root, state, 2, "Fix again", "Tested.")
+
+    assert commit is None and "parent commit rejected" in error
+    assert state["commit_attempted"] and state["submodule_commits"] == ["bots/atlas"]
+    assert git(checkout, "show", "HEAD:bot.py").stdout == "another fix\n"
+    assert git(root, "rev-parse", "HEAD:bots/atlas").stdout != git(checkout, "rev-parse", "HEAD").stdout
+    assert (root / "tests" / "test_atlas.py").read_text(encoding="utf-8") == "def test_atlas(): assert True\n"
+
+
+def test_self_upgrade_rejects_unexpected_submodule_edits(tmp_path):
+    import subprocess
+    import watchdog as w
+
+    def git(directory, *args):
+        return subprocess.run(["git", *args], cwd=directory, check=True, capture_output=True, text=True)
+
+    atlas = tmp_path / "atlas-source"
+    atlas.mkdir()
+    git(atlas, "init")
+    git(atlas, "config", "user.name", "Upgrade Test")
+    git(atlas, "config", "user.email", "upgrade@example.invalid")
+    (atlas / "bot.py").write_text("before\n", encoding="utf-8")
+    git(atlas, "add", ".")
+    git(atlas, "commit", "-m", "initial")
+    root = tmp_path / "parent"
+    root.mkdir()
+    git(root, "init")
+    git(root, "config", "user.name", "Upgrade Test")
+    git(root, "config", "user.email", "upgrade@example.invalid")
+    git(root, "-c", "protocol.file.allow=always", "submodule", "add", str(atlas), "bots/atlas")
+    git(root, "commit", "-am", "initial")
+    checkout = root / "bots" / "atlas"
+    (checkout / "bot.py").write_text("after\n", encoding="utf-8")
+    (checkout / "extra.py").write_text("unrelated\n", encoding="utf-8")
+    old_head = git(checkout, "rev-parse", "HEAD").stdout
+
+    commit, error = w._commit_copilot_fix(
+        root, {"tests_run": True, "tests_passed": True, "changed": {"bots/atlas/bot.py"}}, 1, "Fix", "Tested.",
+    )
+
+    assert commit is None and "changed-file" in error
+    assert git(checkout, "rev-parse", "HEAD").stdout == old_head
+    assert (checkout / "extra.py").read_text(encoding="utf-8") == "unrelated\n"
+
+    (checkout / "extra.py").unlink()
+    git(checkout, "checkout", "--detach")
+    commit, error = w._commit_copilot_fix(
+        root, {"tests_run": True, "tests_passed": True, "changed": {"bots/atlas/bot.py"}}, 1, "Fix", "Tested.",
+    )
+    assert commit is None and "Check out a branch" in error
+    assert git(checkout, "rev-parse", "HEAD").stdout == old_head

@@ -74,6 +74,10 @@ On Windows, start Docker Desktop and sign in to Copilot CLI once (`copilot`), th
 then starts the `freeplay-open` brain run and opens the live monitor. Install missing dependencies with
 `python -m pip install --user -e ".[copilot]"`. Factorio spectators have 120 seconds to join after the server starts.
 To start the Atlas variant, run `python .\start_bot_atlas.py`.
+Atlas is a Git submodule using the `hansfriederbrandt/AtlasFactorioAI` fork. The watchdog commits approved fixes
+locally, including a separate Atlas commit and the parent repository's updated submodule pointer when needed; it
+does not push automatically. Check out a branch in `bots/atlas` before an Atlas self-upgrade. To share such fixes,
+publish the Atlas commit to the fork before publishing the parent commit.
 Run `python .\stop_bot.py` to request a saved stop, or add `--force` to terminate the bot immediately
 without guaranteeing a save. The watchdog remains running.
 Run `python .\stop_all.py` to stop both; it waits for the bot to finish saving and for watchdog work to finish.

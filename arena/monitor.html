@@ -462,7 +462,9 @@ function renderWatchdog() {
   const due = s.next_check && Date.parse(s.next_check);
   const seconds = due ? Math.max(0, Math.ceil((due - Date.now()) / 1000)) : null;
   const countdown = seconds == null ? "not scheduled" : `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-  $("reviewSchedule").textContent = `${s.reviewing ? "Review in progress" : "Next review: " + countdown} · latest run: ${s.run_id || "none"} · model: ${s.model || "not reported"}`;
+  const schedule = s.review_paused ? "Review timer paused while fixing"
+    : s.reviewing ? "Review in progress" : "Next review: " + countdown;
+  $("reviewSchedule").textContent = `${schedule} · latest run: ${s.run_id || "none"} · model: ${s.model || "not reported"}`;
   const u = s.last_review_usage;
   const credits = u && u.credits != null ? `${Number(u.credits).toFixed(6)} AI credits` : "not reported";
   const models = u && Object.keys(u.models || {}).join(", ");

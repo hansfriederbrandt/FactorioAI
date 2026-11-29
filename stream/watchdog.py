@@ -54,19 +54,6 @@ STATUS = WATCH / "status.json"
 TOKEN_FILE = ROOT / "secrets" / "phone_token"
 LOCK = threading.Lock()
 
-def secrets_cfg() -> dict:
-    """secrets/stream.json; "git_push": true makes an approved resume also push the fix commit."""
-    return _json(ROOT / "secrets" / "stream.json") or {}
-
-
-def git_push() -> str:
-    """Push the fix commits, after the organizer approved resuming. Only if this folder is a git repo with a remote."""
-    if not (ROOT / ".git").exists():
-        return " (git push skipped: not a git repository)"
-    r = subprocess.run(["git", "push"], cwd=str(ROOT), capture_output=True, text=True, timeout=120)
-    return " Pushed to git." if r.returncode == 0 else f" (git push failed: {(r.stderr or r.stdout)[-150:]})"
-
-
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -885,7 +872,7 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
 
 def _upgrade_worktree_error(root: Path) -> str | None:
     try:
-        result = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all", "--", "bots", "tests",
+        result = subprocess.run(["git", "status", "--porcelain", "--ignore-submodules=none", "--untracked-files=all", "--", "bots", "tests",
                                 "docs"], cwd=str(root), capture_output=True, text=True, encoding="utf-8", timeout=15)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"Could not check the Git worktree: {exc}"
@@ -902,40 +889,82 @@ def _commit_copilot_fix(root: Path, state: dict, number: int, summary: str, repo
     paths = sorted(state.get("changed") or [])
     if not paths:
         return None, "Copilot reported a fix but made no file changes."
+    staged: list[tuple[Path, list[str]]] = []
+
+    def git(directory: Path, *args: str, timeout: int = 15) -> str:
+        result = subprocess.run(["git", *args], cwd=str(directory), capture_output=True, text=True,
+                                encoding="utf-8", timeout=timeout)
+        if result.returncode:
+            raise RuntimeError(f"Git {args[0]} failed: {(result.stderr or result.stdout)[-500:]}")
+        return result.stdout
+
+    def dirty(directory: Path, *scope: str) -> set[str]:
+        output = git(directory, "status", "--porcelain", "-z", "--no-renames", "--ignore-submodules=none",
+                     "--untracked-files=all", "--", *scope)
+        return {entry[3:] for entry in output.split("\0") if entry}
+
     try:
-        status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all", "--", "bots", "tests",
-                                "docs"], cwd=str(root), capture_output=True, text=True, encoding="utf-8", timeout=15)
-        if status.returncode:
-            return None, f"Git status failed: {(status.stderr or status.stdout)[-300:]}"
-        dirty = {line[3:].strip().replace("\\", "/") for line in status.stdout.splitlines() if len(line) > 3}
-        if dirty != set(paths):
+        entries = git(root, "ls-files", "--stage", "-z", "--", "bots", "tests", "docs").split("\0")
+        submodules = {entry.split("\t", 1)[1] for entry in entries if entry.startswith("160000 ")}
+        groups: dict[str, list[str]] = {}
+        parent_paths: list[str] = []
+        for path in paths:
+            matching = [name for name in submodules if path.startswith(name + "/")]
+            if matching:
+                name = max(matching, key=len)
+                groups.setdefault(name, []).append(path[len(name) + 1:])
+            else:
+                parent_paths.append(path)
+        expected = set(parent_paths) | set(groups)
+        if dirty(root, "bots", "tests", "docs") != expected:
             return None, "The changed-file list no longer matches Copilot's edits; no commit was made."
-        add = subprocess.run(["git", "add", "--", *paths], cwd=str(root),
-                             capture_output=True, text=True, encoding="utf-8", timeout=15)
-        if add.returncode:
-            return None, f"Git add failed: {(add.stderr or add.stdout)[-500:]}"
-        check = subprocess.run(["git", "diff", "--cached", "--check", "--", *paths], cwd=str(root),
-                               capture_output=True, text=True, encoding="utf-8", timeout=15)
-        if check.returncode:
-            subprocess.run(["git", "reset", "-q", "HEAD", "--", *paths], cwd=str(root),
-                           capture_output=True, text=True, timeout=15)
-            return None, f"Git whitespace check failed: {(check.stderr or check.stdout)[-500:]}"
+        for name, child_paths in groups.items():
+            child = root / name
+            if dirty(child, ".") != set(child_paths):
+                return None, f"The changed-file list no longer matches Copilot's edits in {name}; no commit was made."
+            if git(root, "rev-parse", f"HEAD:{name}").strip() != git(child, "rev-parse", "HEAD").strip():
+                return None, f"The {name} submodule HEAD changed during the fix; no commit was made."
+            try:
+                git(child, "symbolic-ref", "--quiet", "HEAD")
+            except RuntimeError as exc:
+                raise RuntimeError(f"Check out a branch in {name} before a self-upgrade.") from exc
+
         subject_summary = re.sub(r"\s+", " ", summary).strip()[:100] or "approved bot fix"
         subject = f"Self-upgrade #{number}: {subject_summary}"
         body = re.sub(r"\s+", " ", report).strip()[:1000] or f"Organizer-approved fix for run {number}."
-        commit = subprocess.run(["git", "commit", "--only", "-m", subject, "-m", body,
-                                 "-m", "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>",
-                                 "--", *paths], cwd=str(root), capture_output=True, text=True, encoding="utf-8",
-                                timeout=120)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return None, f"Git commit failed: {exc}"
-    if commit.returncode:
-        subprocess.run(["git", "reset", "-q", "HEAD", "--", *paths], cwd=str(root),
-                       capture_output=True, text=True, timeout=15)
-        return None, f"Git commit failed: {(commit.stderr or commit.stdout)[-500:]}"
-    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(root), capture_output=True,
-                          text=True, encoding="utf-8", timeout=15)
-    return (head.stdout.strip() if head.returncode == 0 else "created"), None
+        message = ["-m", subject, "-m", body,
+                   "-m", "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>"]
+        repositories = [(root / name, child_paths) for name, child_paths in sorted(groups.items())]
+        if parent_paths:
+            repositories.append((root, parent_paths))
+        for directory, repo_paths in repositories:
+            staged.append((directory, repo_paths))
+            git(directory, "add", "--", *repo_paths)
+            git(directory, "diff", "--cached", "--check", "--", *repo_paths)
+        for name, child_paths in sorted(groups.items()):
+            child = root / name
+            state["commit_attempted"] = True
+            git(child, "commit", "--only", *message, "--", *child_paths, timeout=120)
+            state.setdefault("submodule_commits", []).append(name)
+        all_parent_paths = parent_paths + sorted(groups)
+        if groups:
+            staged.append((root, sorted(groups)))
+            git(root, "add", "--", *sorted(groups))
+        state["commit_attempted"] = True
+        git(root, "commit", "--only", *message, "--", *all_parent_paths, timeout=120)
+        state["parent_committed"] = True
+        return git(root, "rev-parse", "--short", "HEAD").strip(), None
+    except (OSError, subprocess.TimeoutExpired, RuntimeError) as exc:
+        cleanup_errors = []
+        for directory, repo_paths in staged:
+            try:
+                git(directory, "reset", "-q", "HEAD", "--", *repo_paths)
+            except (OSError, subprocess.TimeoutExpired, RuntimeError) as cleanup_exc:
+                cleanup_errors.append(str(cleanup_exc))
+        detail = f"Git commit failed: {exc}"
+        if cleanup_errors:
+            detail += " Index cleanup failed: " + "; ".join(cleanup_errors)
+        return None, detail
 
 
 REVIEW_PROMPT = """You are the periodic Copilot reviewer for an AI bot playing stock Factorio entirely on its \
@@ -1044,8 +1073,8 @@ Only make changes covered by the approved plan and organizer's instructions. If 
 a larger redesign, a deletion or anything not approved, stop with "needs_approval" set and describe exactly what you \
 need and why. The changes will be discarded until that scope is approved.
 Fix the systemic cause, not only this instance, and add or update focused tests. Do not commit: after a successful \
-test run the watchdog verifies and commits your allowed changes on the currently checked-out branch. It never pushes \
-until the organizer approves resuming.
+test run the watchdog verifies and commits your allowed changes locally, including any affected submodule. \
+It does not push commits.
 Decide whether the run should restart from scratch or continue from its save. The goal is steady, recoverable progress, not the fastest finish. Do not leave the bot untangling the same mess for hours. \
 Restart when the base is badly tangled (lots of broken, walled-in or churned sites, routing failures piling up), when \
 untangling would take longer than rebuilding to the same point, or when the fix only helps early-game decisions the \
@@ -1070,12 +1099,16 @@ class Watchdog:
         self.active_tasks = 0
         self.pending_review = False
         self.reviewing = False
+        self.review_paused = False
+        self.paused_review_seconds: float | None = None
         self.wake = threading.Event()
         self.first_review_pending = a.now
         self.next_check = time.time() + (0 if a.now else a.interval * 60)
 
     def sync_review_schedule(self) -> bool:
         """Schedule reviews only while the newest run is active."""
+        if self.review_paused:
+            return False
         d = self.playing_run()
         if not getattr(self.a, "always", False) and not (d and _running(d)):
             with LOCK:
@@ -1087,6 +1120,31 @@ class Watchdog:
                 delay = 0 if self.first_review_pending else self.a.interval * 60
                 self.next_check = time.time() + delay
         return True
+
+    def pause_review_schedule(self) -> None:
+        with LOCK:
+            if self.review_paused:
+                return
+            self.paused_review_seconds = (
+                max(0, self.next_check - time.time()) if self.next_check is not None else None
+            )
+            self.next_check = None
+            self.review_paused = True
+        write_status(next_check=None)
+
+    def resume_review_schedule(self) -> None:
+        with LOCK:
+            if not self.review_paused:
+                return
+            remaining = self.paused_review_seconds
+            self.next_check = time.time() + remaining if remaining is not None else None
+            self.paused_review_seconds = None
+            self.review_paused = False
+            next_check = self.next_check
+        write_status(next_check=(
+            datetime.fromtimestamp(next_check, timezone.utc).isoformat(timespec="seconds")
+            if next_check is not None else None
+        ))
 
     def request_review(self) -> str | None:
         d = self.playing_run()
@@ -1107,6 +1165,8 @@ class Watchdog:
 
     def review_due(self) -> None:
         with LOCK:
+            if self.review_paused:
+                return
             manual = self.pending_review
             due = manual or time.time() >= self.next_check
             if not due:
@@ -1242,6 +1302,7 @@ class Watchdog:
         self.begin_task()
         try:
             update_alert(al["id"], status="fixing")
+            self.pause_review_schedule()
             st = stats()
             stats(upgrades=st["upgrades"] + 1, upgrading=True)   # the screen shows "Self-upgrade #n" while it works
             try:
@@ -1250,6 +1311,7 @@ class Watchdog:
                 stats(upgrading=False)
         finally:
             self.end_task()
+            self.resume_review_schedule()
 
     def _fix(self, al: dict, d: Path, text: str) -> None:
         dirty = _upgrade_worktree_error(ROOT)
@@ -1322,20 +1384,27 @@ class Watchdog:
         number = stats()["upgrades"]
         commit, commit_error = _commit_copilot_fix(ROOT, state, number, out.get("summary", ""), out.get("report", ""))
         if commit_error:
-            _restore_copilot_changes(ROOT, state)
-            new_alert(d.name, "failed", "Self-upgrade not committed", commit_error,
-                      f"{commit_error}\n\nCopilot's uncommitted edits were discarded. Fix it = retry after resolving "
-                      "the cause; Continue = resume unchanged.", can_resume=True)
+            if state.get("commit_attempted"):
+                new_alert(d.name, "failed", "Self-upgrade needs Git recovery", commit_error,
+                          f"{commit_error}\n\nA commit may have been created. Changes were preserved; inspect "
+                          "the parent and submodule Git status and complete recovery before retrying or resuming.",
+                          can_resume=False)
+            else:
+                _restore_copilot_changes(ROOT, state)
+                new_alert(d.name, "failed", "Self-upgrade not committed", commit_error,
+                          f"{commit_error}\n\nCopilot's uncommitted edits were discarded. Fix it = retry after resolving "
+                          "the cause; Continue = resume unchanged.", can_resume=True)
             return
         out["report"] = (out.get("report") or "") + f"\n\nCommitted on the current branch as `{commit}`."
-        push = ", and push the commit to git" if secrets_cfg().get("git_push") else ""
+        if state.get("submodule_commits"):
+            out["report"] += "\n\nSubmodule commits are local and must be published before the parent commit."
         restart = bool(out.get("restart"))
         how = "start a fresh run (new run number)" if restart else "continue this run from its save"
         title = f"Fix ready: {'restart' if restart else 'continue'} the run?"
         new_alert(d.name, "resume", title, out.get("summary", ""),
                   (out.get("report") or "")
                   + f"\n\n## Restart or continue\n**Recommendation: {how}.** {out.get('restart_reason') or ''}\n\n---\n"
-                  f"Let it run = {how}{push}, then back to Live. Write \"restart\" or \"continue\" in the text to "
+                  f"Let it run = {how}, then back to Live. Write \"restart\" or \"continue\" in the text to "
                   "override. Fix it = another round with your text.")
         update_alert(al["id"], restart=restart)
 
@@ -1361,8 +1430,7 @@ class Watchdog:
         self.check_comeback("starting a fresh run", d.name, fresh=True, alert_id=self._answering)
         log(f"started a fresh run like {d.name} on seed {seed} ({'checked' if vetted else 'unchecked'} map, "
             f"log {log_path.name})")
-        pushed = git_push() if secrets_cfg().get("git_push") and not quiet else ""
-        return f"Started a fresh run on a new map (seed {seed}).{pushed}"
+        return f"Started a fresh run on a new map (seed {seed})."
 
     def resume(self, d: Path, quiet: bool = False) -> str:
         done = [s for s in saves(d) if s["complete"]]
@@ -1374,8 +1442,7 @@ class Watchdog:
             return "Resume failed: " + r.get("error", "?")
         log(f"resumed {d.name} from {last['name']}")
         self.check_comeback(f"resuming {d.name}", d.name, fresh=False, alert_id=self._answering)
-        pushed = git_push() if secrets_cfg().get("git_push") and not quiet else ""
-        return f"Resumed from {last['name']} (game minute {last['minute']}).{pushed}"
+        return f"Resumed from {last['name']} (game minute {last['minute']})."
 
     # ---- monitor and run restart
 
@@ -1528,10 +1595,12 @@ def status_body(runs: Runs, wd: "Watchdog | None" = None) -> dict:
     gm = live.get("game_minute") or 0
     with LOCK:
         reviewing = bool(wd and (getattr(wd, "reviewing", False) or getattr(wd, "pending_review", False)))
+        review_paused = bool(wd and getattr(wd, "review_paused", False))
         next_check = getattr(wd, "next_check", None) if wd else None
     return {"run_id": d.name if d else None,
             "busy": bool(wd and wd.is_busy()),
             "reviewing": reviewing,
+            "review_paused": review_paused,
             "model": (wd.a.model or COPILOT_WATCHDOG_MODEL) if wd and hasattr(wd, "a") else None,
             "last_review_usage": s.get("last_review_usage"), "last_review_model": s.get("last_review_model"),
             "game_time": f"{int(gm // 60)}:{int(gm % 60):02d}:{int(gm * 60 % 60):02d}",

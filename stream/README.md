@@ -62,7 +62,7 @@ Use the monitor page on the same PC (`http://127.0.0.1:8730`) to respond:
   Its `read_file` tool can read 1-based inclusive line ranges (up to 500 lines and 50,000 characters at a time),
   so it can inspect sections beyond the beginning of long files without expanding its access.
 - **Continue from save / Restart on a new map:** shown after a successful fix. This is the human's approval to
-  resume; only then can the optional Git push run (`"git_push": true` in `secrets/stream.json`).
+  resume. Watchdog commits stay local; publish submodule commits before the parent commit when sharing them.
 
 ### Optional phone API
 
