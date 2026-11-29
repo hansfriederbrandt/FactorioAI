@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import math
 import os
 import random
 import re
@@ -1104,6 +1105,29 @@ class Watchdog:
         self.wake = threading.Event()
         self.first_review_pending = a.now
         self.next_check = time.time() + (0 if a.now else a.interval * 60)
+        self.schedule_revision = 0
+
+    def reset_review_interval(self, minutes: float) -> None:
+        d = self.playing_run()
+        active = getattr(self.a, "always", False) or bool(d and _running(d))
+        with LOCK:
+            self.a.interval = minutes
+            self.schedule_revision += 1
+            self.first_review_pending = False
+            if self.review_paused:
+                self.paused_review_seconds = minutes * 60
+                self.next_check = None
+            elif self.reviewing or not active:
+                self.next_check = None
+            else:
+                self.next_check = time.time() + minutes * 60
+            next_check = self.next_check
+        write_status(next_check=(
+            datetime.fromtimestamp(next_check, timezone.utc).isoformat(timespec="seconds")
+            if next_check is not None else None
+        ))
+        self.wake.set()
+        log(f"watchdog: review interval reset to {minutes:g} min")
 
     def sync_review_schedule(self) -> bool:
         """Schedule reviews only while the newest run is active."""
@@ -1168,12 +1192,13 @@ class Watchdog:
             if self.review_paused:
                 return
             manual = self.pending_review
-            due = manual or time.time() >= self.next_check
+            due = manual or (self.next_check is not None and time.time() >= self.next_check)
             if not due:
                 return
             self.pending_review = False
             self.reviewing = True
             self.first_review_pending = False
+            schedule_revision = self.schedule_revision
         minutes = self.a.unsure_interval
         try:
             verdict = self.review(force=manual)
@@ -1181,6 +1206,8 @@ class Watchdog:
         finally:
             with LOCK:
                 self.reviewing = False
+                if self.schedule_revision != schedule_revision:
+                    minutes = self.a.interval
                 self.next_check = time.time() + minutes * 60
                 next_check = self.next_check
             write_status(next_check=datetime.fromtimestamp(next_check, timezone.utc).isoformat(timespec="seconds"))
@@ -1601,6 +1628,7 @@ def status_body(runs: Runs, wd: "Watchdog | None" = None) -> dict:
             "busy": bool(wd and wd.is_busy()),
             "reviewing": reviewing,
             "review_paused": review_paused,
+            "interval_minutes": wd.a.interval if wd and hasattr(wd, "a") else None,
             "model": (wd.a.model or COPILOT_WATCHDOG_MODEL) if wd and hasattr(wd, "a") else None,
             "last_review_usage": s.get("last_review_usage"), "last_review_model": s.get("last_review_model"),
             "game_time": f"{int(gm // 60)}:{int(gm % 60):02d}:{int(gm * 60 % 60):02d}",
@@ -1664,6 +1692,15 @@ def make_handler(runs: Runs, tok: str, wd: "Watchdog | None" = None):
                 body = json.loads(self.rfile.read(n) or b"{}")
             except ValueError:
                 return self._send(400, {"error": "body must be JSON"})
+            if path == "/api/schedule":
+                if wd is None:
+                    return self._send(503, {"error": "Watchdog scheduler is unavailable."})
+                minutes = body.get("interval_minutes") if isinstance(body, dict) else None
+                if (isinstance(minutes, bool) or not isinstance(minutes, (int, float))
+                        or not 1 <= minutes <= 1440 or not math.isfinite(minutes)):
+                    return self._send(400, {"error": "interval_minutes must be between 1 and 1440."})
+                wd.reset_review_interval(float(minutes))
+                return self._send(200, {"ok": True, "interval_minutes": minutes})
             m = re.fullmatch(r"/api/alerts/([0-9a-f-]{10,40})/reply", path)
             if not m:
                 return self._send(404, {"error": "not found"})

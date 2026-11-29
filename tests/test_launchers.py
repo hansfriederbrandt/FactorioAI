@@ -32,6 +32,20 @@ def test_atlas_launcher_uses_atlas_and_accepts_game_length_alias():
     assert command[command.index("--game-minutes") + 1] == "45"
 
 
+@pytest.mark.parametrize("argv,interval", [([], 20), (["--watchdog-check-minutes", "10"], 10)])
+def test_brain_launcher_passes_requested_watchdog_interval(monkeypatch, argv, interval):
+    seen = []
+    monkeypatch.setattr(start_bot, "reexec_with_system_python", lambda: None)
+    monkeypatch.setattr(start_bot, "check_launch_requirements", lambda: ("python.exe", None))
+    monkeypatch.setattr(start_bot, "start_watchdog", lambda executable, minutes: seen.append((executable, minutes)))
+    monkeypatch.setattr(start_bot, "make_run_process",
+                        lambda *_args: type("Process", (), {"wait": lambda _self: 0})())
+    monkeypatch.setattr(start_bot, "wait_for_monitor", lambda *_args: True)
+
+    assert start_bot.main(argv) == 0
+    assert seen == [("python.exe", interval)]
+
+
 @pytest.mark.parametrize("value", ["0", "10081", "nan", "inf"])
 def test_launcher_rejects_out_of_range_game_lengths(value):
     with pytest.raises(SystemExit):
@@ -94,15 +108,54 @@ def test_standalone_watchdog_accepts_interval():
     assert args.watchdog_check_minutes == 10
 
 
-def test_starting_bot_reuses_a_running_watchdog(monkeypatch):
+def test_starting_bot_reuses_a_running_watchdog(monkeypatch, tmp_path):
+    import json
+
     import launcher_common
 
+    token_file = tmp_path / "token"
+    token_file.write_text("test-token", encoding="utf-8")
+    requests = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def read(self):
+            return b'{"ok": true, "interval_minutes": 20}'
+
+    monkeypatch.setattr(launcher_common, "WATCHDOG_TOKEN", token_file)
+    monkeypatch.setattr(launcher_common, "urlopen",
+                        lambda request, **_kwargs: requests.append(request) or Response())
     monkeypatch.setattr(launcher_common, "watchdog_status",
                         lambda **_kwargs: {"busy": False, "playing": True, "model": "mai-code-2-flash"})
     monkeypatch.setattr(launcher_common.subprocess, "Popen",
                         lambda *_args, **_kwargs: pytest.fail("should reuse the existing watchdog"))
 
     start_watchdog("python.exe", 20)
+    assert requests[0].full_url == "http://127.0.0.1:8740/api/schedule"
+    assert json.loads(requests[0].data) == {"interval_minutes": 20}
+    assert requests[0].get_header("Authorization") == "Bearer test-token"
+
+
+def test_reusing_old_watchdog_reports_that_it_needs_restart(monkeypatch, tmp_path):
+    import launcher_common
+    from urllib.error import HTTPError
+
+    token_file = tmp_path / "token"
+    token_file.write_text("test-token", encoding="utf-8")
+    monkeypatch.setattr(launcher_common, "WATCHDOG_TOKEN", token_file)
+    monkeypatch.setattr(launcher_common, "watchdog_status", lambda **_kwargs: {"busy": False})
+
+    def unsupported(*_args, **_kwargs):
+        raise HTTPError("http://127.0.0.1:8740/api/schedule", 404, "not found", {}, None)
+
+    monkeypatch.setattr(launcher_common, "urlopen", unsupported)
+    with pytest.raises(RuntimeError, match="Stop and restart"):
+        start_watchdog("python.exe", 10)
 
 
 def test_starting_bot_starts_a_missing_watchdog(monkeypatch):

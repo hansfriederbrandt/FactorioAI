@@ -6,6 +6,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "stream"))
 
@@ -241,6 +243,98 @@ def test_watchdog_reschedules_when_a_run_becomes_active(tmp_path, monkeypatch):
 
     assert dog.sync_review_schedule() is True
     assert dog.next_check == 2200
+
+
+def test_resetting_watchdog_interval_restarts_the_active_timer(tmp_path, monkeypatch):
+    import watchdog as w
+    from types import SimpleNamespace
+
+    run = tmp_path / "20261128-150000-active"
+    run.mkdir()
+    monkeypatch.setattr(w, "STATUS", tmp_path / "status.json")
+    monkeypatch.setattr(w, "WATCH", tmp_path)
+    monkeypatch.setattr(w.time, "time", lambda: 1000)
+    monkeypatch.setattr(w, "_running", lambda _d: True)
+    dog = w.Watchdog(SimpleNamespace(now=False, interval=20, unsure_interval=5, model=None))
+    dog.runs = SimpleNamespace(latest=lambda: run)
+    dog.next_check = 1050
+
+    dog.reset_review_interval(10)
+
+    assert dog.a.interval == 10 and dog.next_check == 1600
+    assert json.loads((tmp_path / "status.json").read_text())["next_check"] == "1970-01-01T00:26:40+00:00"
+
+    monkeypatch.setattr(w, "_running", lambda _d: False)
+    dog.reset_review_interval(20)
+    assert dog.next_check is None
+    monkeypatch.setattr(w, "_running", lambda _d: True)
+    assert dog.sync_review_schedule() is True
+    assert dog.next_check == 2200
+
+
+def test_resetting_watchdog_interval_during_pause_or_review(tmp_path, monkeypatch):
+    import watchdog as w
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(w, "STATUS", tmp_path / "status.json")
+    monkeypatch.setattr(w, "WATCH", tmp_path)
+    monkeypatch.setattr(w.time, "time", lambda: 1000)
+    monkeypatch.setattr(w, "_running", lambda _d: True)
+    dog = w.Watchdog(SimpleNamespace(now=True, interval=20, unsure_interval=5, model=None))
+    dog.runs = SimpleNamespace(latest=lambda: tmp_path)
+    dog.pause_review_schedule()
+    dog.reset_review_interval(10)
+    assert dog.next_check is None and dog.paused_review_seconds == 600
+    dog.resume_review_schedule()
+    assert dog.next_check == 1600
+
+    dog.next_check = 1000
+    monkeypatch.setattr(dog, "review", lambda **_kwargs: dog.reset_review_interval(15) or "unsure")
+    dog.review_due()
+    assert dog.next_check == 1900
+
+
+def test_watchdog_schedule_api_requires_auth_and_valid_interval(tmp_path, monkeypatch):
+    import launcher_common
+    import watchdog as w
+    from http.server import ThreadingHTTPServer
+    from threading import Thread
+    from types import SimpleNamespace
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    monkeypatch.setattr(w, "STATUS", tmp_path / "status.json")
+    monkeypatch.setattr(w, "WATCH", tmp_path)
+    dog = w.Watchdog(SimpleNamespace(now=False, interval=20, unsure_interval=5, model=None))
+    dog.runs = SimpleNamespace(latest=lambda: None)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), w.make_handler(dog.runs, "test-token", dog))
+    worker = Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    url = f"http://127.0.0.1:{server.server_port}/api/schedule"
+    try:
+        for body, token, code in [(b'{"interval_minutes": 10}', None, 401),
+                                  (b'{"interval_minutes": true}', "test-token", 400),
+                                  (b'{"interval_minutes": 0}', "test-token", 400)]:
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            with pytest.raises(HTTPError) as error:
+                urlopen(Request(url, data=body, headers=headers))
+            assert error.value.code == code
+        request = Request(url, data=b'{"interval_minutes": 10}',
+                          headers={"Authorization": "Bearer test-token"})
+        with urlopen(request) as response:
+            assert json.loads(response.read()) == {"ok": True, "interval_minutes": 10}
+        assert dog.a.interval == 10 and dog.next_check is None
+        token_file = tmp_path / "token"
+        token_file.write_text("test-token", encoding="utf-8")
+        monkeypatch.setattr(launcher_common, "WATCHDOG_TOKEN", token_file)
+        monkeypatch.setattr(launcher_common, "WATCHDOG_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setattr(launcher_common, "watchdog_status", lambda **_kwargs: {"busy": False})
+        launcher_common.start_watchdog("python.exe", 20)
+        assert dog.a.interval == 20 and dog.next_check is None
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
 
 
 def test_fixing_pauses_and_resumes_review_timer(tmp_path, monkeypatch):

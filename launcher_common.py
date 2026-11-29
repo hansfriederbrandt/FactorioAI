@@ -195,7 +195,27 @@ def start_watchdog(executable: str, interval_minutes: float) -> None:
     except RuntimeError as exc:
         fail(str(exc))
     if existing is not None:
-        print(f"Watchdog is already running and will be reused: {WATCHDOG_URL}")
+        try:
+            token = WATCHDOG_TOKEN.read_text(encoding="utf-8").strip()
+            request = Request(
+                WATCHDOG_URL + "/api/schedule",
+                data=json.dumps({"interval_minutes": interval_minutes}).encode("utf-8"),
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(request, timeout=5) as response:
+                result = json.loads(response.read())
+        except HTTPError as exc:
+            if exc.code == 404:
+                raise RuntimeError("The running watchdog cannot update its schedule. Stop and restart it once "
+                                   "to use the updated watchdog.") from exc
+            raise RuntimeError(f"Could not reset the watchdog schedule: HTTP {exc.code}") from exc
+        except (OSError, URLError, TimeoutError, ValueError) as exc:
+            raise RuntimeError(f"Could not reset the watchdog schedule: {exc}") from exc
+        if not isinstance(result, dict) or result.get("ok") is not True \
+                or result.get("interval_minutes") != interval_minutes:
+            raise RuntimeError("Watchdog returned an invalid schedule response.")
+        print(f"Watchdog reused; review interval reset to {interval_minutes:g} minutes: {WATCHDOG_URL}")
         return
 
     WATCH_DIR.mkdir(parents=True, exist_ok=True)

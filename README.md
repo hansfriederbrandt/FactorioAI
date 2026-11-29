@@ -47,7 +47,9 @@ The watchdog can also be started separately:
 python .\start_watchdog.py --watchdog-check-minutes 10
 ```
 
-Starting the bot automatically reuses this watchdog, or starts it if it is not already running.
+Starting the bot automatically reuses this watchdog, resetting its review interval and timer to the supplied
+`--watchdog-check-minutes` value (20 minutes by default), or starts it if it is not already running. A running
+watchdog from before this feature must be stopped and restarted once before its schedule can be changed this way.
 To stop only the watchdogs from this checkout, run `python .\stop_watchdog.py`. It waits for active watchdog
 work to finish; the bot remains running. Custom-port instances are included. A watchdog started with a relative
 script path must report its checkout identity; older instances that cannot be verified are left running with an error.
