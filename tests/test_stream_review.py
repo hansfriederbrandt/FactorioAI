@@ -781,7 +781,8 @@ def test_watchdog_range_pagination_never_splits_a_line(tmp_path):
     assert "exceeds" in read({"path": "bots/large.py", "start_line": 1, "end_line": 1})["error"]
 
 
-def test_self_upgrade_pipeline_commits_edits_and_creates_resume_alert(tmp_path, monkeypatch):
+@pytest.mark.parametrize("has_save", [True, False])
+def test_self_upgrade_pipeline_commits_edits_and_creates_resume_alert(tmp_path, monkeypatch, has_save):
     import subprocess
     import watchdog as w
 
@@ -817,7 +818,7 @@ def test_self_upgrade_pipeline_commits_edits_and_creates_resume_alert(tmp_path, 
     monkeypatch.setattr(w, "REVIEWS", reviews_dir)
     monkeypatch.setattr(w, "_upgrade_worktree_error", lambda _root: None)
     monkeypatch.setattr(w, "_running", lambda _run: False)
-    monkeypatch.setattr(w, "saves", lambda _run: [{"complete": True, "path": "save.zip"}])
+    monkeypatch.setattr(w, "saves", lambda _run: [{"complete": True, "path": "save.zip"}] if has_save else [])
     monkeypatch.setattr(w, "packet", lambda *_args, **_kwargs: {"run_id": run_dir.name, "game_minute": 200})
     monkeypatch.setattr(w, "stats", fake_stats)
     monkeypatch.setattr(w, "log", lambda *_args, **_kwargs: None)
@@ -881,8 +882,12 @@ def test_self_upgrade_pipeline_commits_edits_and_creates_resume_alert(tmp_path, 
     }
     assert bot_file.read_text(encoding="utf-8") == "after\n"
     assert (tmp_path / "tests" / "test_copper_lab_gate.py").is_file()
-    assert any(args[1] == "resume" for args, _details in alerts)
-    assert ("upgrade-alert", {"restart": False}) in alert_updates
+    resume_args, resume_details = next((args, details) for args, details in alerts if args[1] == "resume")
+    assert resume_details["can_resume"] is has_save
+    assert resume_details["restart"] is not has_save
+    if not has_save:
+        assert "No complete save is available" in resume_args[4]
+    assert ("upgrade-alert", {"restart": not has_save}) in alert_updates
 
     bot_file.write_text("before\n", encoding="utf-8")
     (tmp_path / "tests" / "test_copper_lab_gate.py").unlink()
@@ -898,6 +903,56 @@ def test_self_upgrade_pipeline_commits_edits_and_creates_resume_alert(tmp_path, 
     assert (tmp_path / "tests" / "test_copper_lab_gate.py").is_file()
     assert alerts[-1][0][2] == "Self-upgrade needs Git recovery"
     assert alerts[-1][1]["can_resume"] is False
+
+
+def test_self_upgrade_still_requires_a_save_when_it_stops_an_active_run(tmp_path, monkeypatch):
+    import watchdog as w
+
+    running = iter([True, False, False])
+    alerts = []
+    monkeypatch.setattr(w, "_upgrade_worktree_error", lambda _root: None)
+    monkeypatch.setattr(w, "_running", lambda _run: next(running))
+    monkeypatch.setattr(w, "request_control", lambda _run, _cmd: {"ok": True})
+    monkeypatch.setattr(w, "saves", lambda _run: [])
+    monkeypatch.setattr(w, "log", lambda *_args: None)
+    monkeypatch.setattr(w, "update_alert", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(w, "new_alert", lambda *args, **details: alerts.append((args, details)))
+    monkeypatch.setattr(w, "run_copilot", lambda *_args, **_kwargs: pytest.fail("Copilot must not run"))
+
+    dog = w.Watchdog.__new__(w.Watchdog)
+    dog._fix({"id": "alert", "title": "Finding", "analysis": "Problem"}, tmp_path, "")
+
+    assert alerts[-1][0][2] == "Self-upgrade cancelled: no save"
+    assert alerts[-1][1]["can_resume"] is False
+
+
+@pytest.mark.parametrize("result", [
+    {"error": "request failed"},
+    {"needs_approval": "larger change", "summary": "Approval needed"},
+    {"fixed": False, "summary": "Not fixed"},
+])
+def test_fix_failure_without_save_offers_fresh_run(tmp_path, monkeypatch, result):
+    import watchdog as w
+
+    alerts = []
+    monkeypatch.setattr(w, "REVIEWS", tmp_path)
+    monkeypatch.setattr(w, "_upgrade_worktree_error", lambda _root: None)
+    monkeypatch.setattr(w, "_running", lambda _run: False)
+    monkeypatch.setattr(w, "saves", lambda _run: [])
+    monkeypatch.setattr(w, "packet", lambda *_args: {})
+    monkeypatch.setattr(w, "log", lambda *_args: None)
+    monkeypatch.setattr(w, "update_alert", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(w, "new_alert", lambda *args, **details: alerts.append((args, details)))
+    monkeypatch.setattr(w, "run_copilot", lambda *_args, **_kwargs: result)
+
+    dog = w.Watchdog.__new__(w.Watchdog)
+    dog.a = type("Args", (), {"interval": 20, "model": "test"})()
+    dog.prev = {}
+    dog._fix({"id": "alert", "title": "Finding", "analysis": "Problem"}, tmp_path, "")
+
+    assert alerts[-1][1]["can_resume"] is False
+    assert alerts[-1][1]["restart"] is True
+    assert "start a fresh run" in alerts[-1][0][4]
 
 
 def test_self_upgrade_commit_only_commits_its_scoped_files(tmp_path):

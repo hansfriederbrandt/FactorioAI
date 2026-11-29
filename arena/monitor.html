@@ -405,7 +405,7 @@ td.a { font-family: var(--f-mono); overflow-wrap: anywhere; }
     </section>
     <section>
       <h2>Self-upgrade approvals <small id="upgradeNote">watchdog reports for this run</small></h2>
-      <div class="muted" style="font-size:13px;margin-bottom:10px">Copilot reviews the run and proposes bot-side fixes. Approving a fix saves and stops the run before editing. Review the report before continuing or restarting.</div>
+      <div class="muted" style="font-size:13px;margin-bottom:10px">Copilot reviews the run and proposes bot-side fixes. Approving a fix saves and stops an active run before editing; an already stopped run can be fixed without a save. Review the report before continuing or restarting.</div>
       <div class="upgrade-list" id="upgradeList"><div class="empty">Loading watchdog reports…</div></div>
     </section>
   </div>
@@ -526,7 +526,7 @@ function renderUpgrades(alerts) {
   }
   $("upgradeList").innerHTML = relevant.map(a => {
     const waitingForResume = a.kind === "resume" || (["failed", "approval"].includes(a.kind) && !a.run_active);
-    const canResume = a.kind === "resume" || !!a.can_resume;
+    const canResume = a.kind === "resume" ? a.can_resume !== false : !!a.can_resume;
     const status = a.status === "answered" ? `awaiting watchdog · ${a.reply && a.reply.decision || ""}` : a.status;
     const replyId = `upgrade-text-${esc(a.id)}`;
     const draft = replyDrafts.get(replyId) || "";

@@ -56,14 +56,16 @@ Use the monitor page on the same PC (`http://127.0.0.1:8730`) to respond:
   configured model, and the last review's SDK-reported AI credits and model. The next review's cost is not known in advance.
 - **Let it run:** the alert closes and the bot carries on.
 - **Fix this problem (+ instructions):** each finding has its own description and button. Selecting one immediately
-  marks every other finding in that review "Not selected" and removes its button. The bot saves and stops. Copilot
+  marks every other finding in that review "Not selected" and removes its button. An active bot saves and stops
+  before the fix; an already stopped run can be fixed without a save, but must start fresh afterward. Copilot
   gets only the selected finding's plan, plus read/search tools and narrowly scoped edit and test tools (no shell,
   Git, secrets, game/server or run-folder access). It can edit only `bots/`, `tests/` and `docs/`, must pass a
   targeted test run, and the watchdog commits the change on the current branch. If the required
   change exceeds the approved plan, Copilot's uncommitted changes are discarded and the monitor asks for approval.
   Its `read_file` tool can read 1-based inclusive line ranges (up to 500 lines and 50,000 characters at a time),
   so it can inspect sections beyond the beginning of long files without expanding its access.
-- **Continue from save / Restart on a new map:** shown after a successful fix. This is the human's approval to
+- **Continue from save / Restart on a new map:** shown after a successful fix; continuing requires a complete save.
+  This is the human's approval to
   resume. Watchdog commits stay local; publish submodule commits before the parent commit when sharing them.
 
 ### Optional phone API

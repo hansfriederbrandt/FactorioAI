@@ -11,17 +11,17 @@ Loop
   2. Copilot reads it with read-only code tools and answers ok / unsure / problems / stuck.
      ok: nothing happens. unsure: it looks again after --unsure-interval minutes (20). problems and certain stuck
      reviews appear in the monitor's Upgrades tab, one finding per field.
-  3. "Fix it" on a finding selects only that finding; the others are marked not selected. The run is saved and stopped,
-     then Copilot may edit only bots/, tests/ and docs/ with scoped tools. It runs relevant tests and the watchdog
-     commits on the current branch. The report appears in the monitor; continue from the save or restart on a new map.
+  3. "Fix it" on a finding selects only that finding; the others are marked not selected. An active run is saved and
+     stopped, then Copilot may edit only bots/, tests/ and docs/ with scoped tools. An already stopped run can be fixed
+     without a save. Copilot runs relevant tests and the watchdog commits on the current branch. The report appears in
+     the monitor; continue from a complete save or restart on a new map.
 
 Optional phone API (enabled with --phone-api; bearer token from secrets/phone_token), on 0.0.0.0:--port (8740):
   GET /api/status · GET /api/alerts?status=open|all · GET /api/alerts/<id> · POST /api/alerts/<id>/reply
   {"decision": "fix"|"run", "text": "..."}
 
 The watchdog is independent of OBS and streaming. It reviews the current run continuously, pauses it safely for an
-approved self-upgrade, edits only bots/tests/docs, runs targeted tests, commits a passing fix, and resumes the run
-from its newest complete save.
+approved self-upgrade, edits only bots/tests/docs, runs targeted tests, and commits a passing fix.
 """
 from __future__ import annotations
 
@@ -1436,7 +1436,8 @@ class Watchdog:
                       "No files were changed. Commit or stash existing bot, test and docs changes, then approve another fix.",
                       run_active=_running(d), can_resume=bool([s for s in saves(d) if s["complete"]]))
             return
-        if _running(d):
+        was_running = _running(d)
+        if was_running:
             log(f"{al['id']}: stopping the run (it saves at its next safe point)")
             request = request_control(d, "stop")
             if not request.get("ok"):
@@ -1455,13 +1456,16 @@ class Watchdog:
                       run_active=True, can_resume=bool([save for save in saves(d) if save["complete"]]))
             return
         complete = [save for save in saves(d) if save["complete"]]
-        if not complete:
+        if was_running and not complete:
             message = "No complete save is available; Copilot was not allowed to edit the code."
             update_alert(al["id"], status="closed", result=message)
             new_alert(d.name, "failed", "Self-upgrade cancelled: no save", message, message,
                       run_active=False, can_resume=False)
             return
-        log(f"{al['id']}: Copilot is fixing (run stopped and saved)")
+        can_resume = bool(complete)
+        log(f"{al['id']}: Copilot is fixing (run stopped"
+            + (" and saved)" if can_resume else "; no complete save)"))
+        run_option = "resume the run unchanged" if can_resume else "start a fresh run"
         state = {"originals": {}, "changed": set(), "tests_run": False, "tests_passed": False}
         current_packet = packet(d, self.a.interval * 60, self.prev.get(d.name))
         out = run_copilot(FIX_PROMPT.format(run_id=d.name, packet=json.dumps(current_packet, indent=2, default=str),
@@ -1476,8 +1480,8 @@ class Watchdog:
             update_alert(al["id"], status="closed", result="Fix session failed: " + out["error"][:300])
             new_alert(d.name, "failed", "Fix session failed", out["error"][:200],
                       f"The fix session did not finish.\n\n```\n{out.get('raw') or out['error']}\n```\n\n"
-                      "Copilot's uncommitted edits were discarded. Fix it = retry with your text. Let it run = resume "
-                      "the unchanged code.", can_resume=True)
+                      f"Copilot's uncommitted edits were discarded. Fix it = retry with your text. "
+                      f"Let it run = {run_option}.", can_resume=can_resume, restart=not can_resume)
             return
         update_alert(al["id"], status="closed", result=out.get("summary", ""))
         if out.get("needs_approval"):
@@ -1487,14 +1491,14 @@ class Watchdog:
                       f"## Asks to change, beyond what you approved\n{out['needs_approval']}\n\n"
                       f"## What it found so far\n{out.get('report') or ''}\n\n---\n"
                       "Copilot's uncommitted edits were discarded. Fix it = approve this (add limits in the text). "
-                      "Let it run = no; resume the run as it is.", can_resume=True)
+                      f"Let it run = no; {run_option}.", can_resume=can_resume, restart=not can_resume)
             return
         if not out.get("fixed"):
             _restore_copilot_changes(ROOT, state)
             new_alert(d.name, "failed", "Could not fix it: needs you", out.get("summary", ""),
                       (out.get("report") or "Copilot did not complete the approved fix.")
-                      + "\n\nUncommitted edits were discarded. Fix it = another round with your text; "
-                      "Continue = resume the run unchanged.", can_resume=True)
+                      + f"\n\nUncommitted edits were discarded. Fix it = another round with your text; "
+                      f"Let it run = {run_option}.", can_resume=can_resume, restart=not can_resume)
             return
         number = stats()["upgrades"]
         commit, commit_error = _commit_copilot_fix(ROOT, state, number, out.get("summary", ""), out.get("report", ""))
@@ -1508,21 +1512,24 @@ class Watchdog:
                 _restore_copilot_changes(ROOT, state)
                 new_alert(d.name, "failed", "Self-upgrade not committed", commit_error,
                           f"{commit_error}\n\nCopilot's uncommitted edits were discarded. Fix it = retry after resolving "
-                          "the cause; Continue = resume unchanged.", can_resume=True)
+                          f"the cause; Let it run = {run_option}.", can_resume=can_resume, restart=not can_resume)
             return
         out["report"] = (out.get("report") or "") + f"\n\nCommitted on the current branch as `{commit}`."
         if state.get("submodule_commits"):
             out["report"] += "\n\nSubmodule commits are local and must be published before the parent commit."
         if finding_id:
             update_finding_status(al["id"], finding_id, "fixed")
-        restart = bool(out.get("restart"))
+        restart = not can_resume or bool(out.get("restart"))
         how = "start a fresh run (new run number)" if restart else "continue this run from its save"
         title = f"Fix ready: {'restart' if restart else 'continue'} the run?"
+        reason = "No complete save is available." if not can_resume else out.get("restart_reason") or ""
+        choices = ('Write "restart" or "continue" in the text to override. ' if can_resume else
+                   "The run cannot be continued without a complete save. ")
         new_alert(d.name, "resume", title, out.get("summary", ""),
                   (out.get("report") or "")
-                  + f"\n\n## Restart or continue\n**Recommendation: {how}.** {out.get('restart_reason') or ''}\n\n---\n"
-                  f"Let it run = {how}, then back to Live. Write \"restart\" or \"continue\" in the text to "
-                  "override. Fix it = another round with your text.")
+                  + f"\n\n## Restart or continue\n**Recommendation: {how}.** {reason}\n\n---\n"
+                  f"Let it run = {how}, then back to Live. {choices}Fix it = another round with your text.",
+                  can_resume=can_resume, restart=restart)
         update_alert(al["id"], restart=restart)
 
     def start_fresh(self, d: Path, quiet: bool = False) -> str:
