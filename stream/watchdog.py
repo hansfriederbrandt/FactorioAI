@@ -559,6 +559,7 @@ COPILOT_REVIEW_TOOL_CALLS = 12
 COPILOT_FIX_TURNS = 64
 COPILOT_REQUEST_TIMEOUT_SECONDS = 600
 COPILOT_REQUEST_RETRIES = 1
+COPILOT_WATCHDOG_MODEL = "fusion"
 
 
 def _agent_path(root: Path, raw: str, write: bool = False) -> Path:
@@ -745,8 +746,8 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
                 state: dict | None = None, max_turns: int = COPILOT_REVIEW_TURNS,
                 timeout_seconds: float = COPILOT_REQUEST_TIMEOUT_SECONDS) -> dict:
     """Run Copilot through the project's authenticated adapter and narrowly scoped custom tools."""
-    from bots.openai_bot import PROVIDERS, make_client, parse_args
-    model = model or PROVIDERS["copilot"]["model"]
+    from bots.openai_bot import make_client, parse_args
+    model = model or COPILOT_WATCHDOG_MODEL
 
     state = state if state is not None else {"originals": {}, "changed": set(),
                                              "tests_run": False, "tests_passed": False}
@@ -1577,7 +1578,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Periodic Copilot review of the run, including stopped runs, with monitor approvals.")
     p.add_argument("--interval", type=float, default=20, help="minutes between reviews (20)")
     p.add_argument("--unsure-interval", type=float, default=20, help="minutes to the next review after 'unsure'")
-    p.add_argument("--model", help="Copilot model (default: mai-code-2-flash)")
+    p.add_argument("--model", help="Copilot model (default: fusion)")
     p.add_argument("--port", type=int, default=8740)
     p.add_argument("--phone-api", action="store_true",
                    help="expose the optional token-authenticated phone API on all network interfaces")

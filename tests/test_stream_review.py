@@ -10,6 +10,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "stream"))
 
 
+def test_watchdog_copilot_default_is_fusion():
+    import watchdog as w
+
+    assert w.COPILOT_WATCHDOG_MODEL == "fusion"
+
+
 def test_copilot_request_retries_one_idle_timeout():
     import watchdog as w
 

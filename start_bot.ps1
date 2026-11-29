@@ -186,7 +186,7 @@ raise SystemExit(asyncio.run(main()))
     $watchdogArgs = @(
         "stream/watchdog.py",
         "--interval", "$WatchdogCheckMinutes",
-        "--model", "mai-code-2-flash"
+        "--model", "fusion"
     )
     $watchdogProcess = Start-Process -FilePath $pythonExe -ArgumentList $watchdogArgs `
         -WorkingDirectory $repoRoot -NoNewWindow -PassThru

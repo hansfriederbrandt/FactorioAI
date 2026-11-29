@@ -13,6 +13,9 @@ from pathlib import Path
 from .config import load_settings
 
 
+COPILOT_FUSION_MODEL = "fusion"
+
+
 def _settings(args):
     s = load_settings(args.config)
     if getattr(args, "backend", None):
@@ -180,7 +183,7 @@ def cmd_local_run(args) -> None:
                     assessor_model = args.assessor_model or (
                         copilot_model if args.provider == "copilot" else "gpt-6.1-terra")
                     overseer_model = args.overseer_model or (
-                        copilot_model if args.provider == "copilot" else "gpt-6.1-sol")
+                        COPILOT_FUSION_MODEL if args.provider == "copilot" else "gpt-6.1-sol")
                     strategist = LLMStrategist(openai_bot.make_client(args.provider, None, None), model,
                                                session.task.public(), max_cost_usd=max_cost,
                                                log=lambda *a: print(*a, flush=True))
@@ -535,7 +538,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--overseer-model",
                    help="brain bot: the overseer, a deep-thinking model that reads everything every few game "
                         "minutes, finds what is wrong or wasted and gives orders that run before anything else "
-                        "(on with --strategist openai)")
+                        "(on with --strategist openai; Copilot default: fusion)")
     # the overseer was half the bill (gpt-6.1-sol on high, $0.07-0.12 a call, 5-6 calls a game hour): medium
     # effort and a look every 15 game minutes (2026-11-27)
     p.add_argument("--overseer-effort", choices=["none", "minimal", "low", "medium", "high", "xhigh"],

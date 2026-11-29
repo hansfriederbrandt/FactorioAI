@@ -124,6 +124,12 @@ def test_the_real_overseer_prompt_formats():
     assert '{"match": {"do": "build"' in ov.system and '"assessment"' in ov.system and "{goals}" not in ov.system
 
 
+def test_copilot_overseer_default_is_fusion():
+    from arena.cli import COPILOT_FUSION_MODEL
+
+    assert COPILOT_FUSION_MODEL == "fusion"
+
+
 def test_a_goal_that_does_nothing_for_long_is_dropped_by_the_stall_guard():
     from brain.crew import STALL_MIN
     from brain.world import Preempted
