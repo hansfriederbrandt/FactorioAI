@@ -560,6 +560,8 @@ COPILOT_FIX_TURNS = 64
 COPILOT_REQUEST_TIMEOUT_SECONDS = 600
 COPILOT_REQUEST_RETRIES = 1
 COPILOT_WATCHDOG_MODEL = "fusion"
+COPILOT_READ_MAX_CHARS = 50000
+COPILOT_READ_MAX_LINES = 500
 
 
 def _agent_path(root: Path, raw: str, write: bool = False) -> Path:
@@ -589,8 +591,12 @@ def _copilot_tool_specs(edits: bool) -> list[dict]:
         }}
 
     tools = [
-        spec("read_file", "Read a repository file in bots/, tests/, docs/ or README.md.",
-             {"path": {"type": "string"}}, ["path"]),
+        spec("read_file", "Read a repository file in bots/, tests/, docs/ or README.md. For long files, "
+             "request 1-based inclusive line ranges; use next_start_line to continue a truncated range.",
+             {"path": {"type": "string"},
+              "start_line": {"type": "integer", "description": "First line (1-based, inclusive; default 1)."},
+              "end_line": {"type": "integer", "description": "Last line (inclusive; at most 500 lines per range)."}},
+             ["path"]),
         spec("search_code", "Search literal text in Python and Markdown files within bots/, tests/ or docs/.",
              {"query": {"type": "string"}, "path": {"type": "string"}}, ["query"]),
     ]
@@ -611,12 +617,38 @@ def _copilot_tool_handlers(root: Path, edits: bool, state: dict) -> dict:
     root = root.resolve()
 
     def read_file(args):
+        ranged = "start_line" in args or "end_line" in args
+        start = args.get("start_line", 1)
+        end = args.get("end_line", start + COPILOT_READ_MAX_LINES - 1 if type(start) is int else None)
+        if ranged and (type(start) is not int or type(end) is not int or start < 1 or end < start
+                       or end - start + 1 > COPILOT_READ_MAX_LINES):
+            return {"error": f"Line range must use positive integers, start <= end, and at most "
+                             f"{COPILOT_READ_MAX_LINES} lines."}
         try:
             path = _agent_path(root, args.get("path", ""))
             text = path.read_text(encoding="utf-8")
         except (OSError, ValueError) as exc:
             return {"error": str(exc)[:240]}
-        return {"path": path.relative_to(root).as_posix(), "content": text[:50000], "truncated": len(text) > 50000}
+        relative = path.relative_to(root).as_posix()
+        if not ranged:
+            return {"path": relative, "content": text[:COPILOT_READ_MAX_CHARS],
+                    "truncated": len(text) > COPILOT_READ_MAX_CHARS}
+        lines = text.splitlines(keepends=True)
+        if start > len(lines):
+            return {"error": f"Start line {start} is past the end of the file ({len(lines)} lines)."}
+        selected = []
+        size = 0
+        for line in lines[start - 1:end]:
+            if size + len(line) > COPILOT_READ_MAX_CHARS:
+                if not selected:
+                    return {"error": f"Line {start} exceeds the {COPILOT_READ_MAX_CHARS}-character read limit."}
+                break
+            selected.append(line)
+            size += len(line)
+        last = start + len(selected) - 1
+        truncated = last < min(end, len(lines)) or ("end_line" not in args and last < len(lines))
+        return {"path": relative, "content": "".join(selected), "start_line": start, "end_line": last,
+                "truncated": truncated, **({"next_start_line": last + 1} if truncated else {})}
 
     def search_code(args):
         query = str(args.get("query") or "").strip()
@@ -913,7 +945,8 @@ performs, not whether it is moving at all.
 Review packet (all evidence is included here): {packet}
 Its "findings" are facts the watchdog measured (repeated repairs, build loops, goals failing for materials, planned \
 steps starved behind fixes, idle labs, sites standing still, missing fluids, re-polluted belts, milestone droughts). \
-Use read_file and search_code to verify suspected root causes in bots/ and tests/. You have read-only tools only; \
+Use read_file and search_code to verify suspected root causes in bots/ and tests/. For long files, read targeted \
+line ranges using read_file's start_line and end_line. You have read-only tools only; \
 do not propose or make code changes in this review.
 Use tools only for targeted verification; after at most 12 tool calls, stop inspecting and return the required \
 JSON verdict. Do not spend turns repeating searches or rereading the same file.
@@ -1002,7 +1035,8 @@ The organizer read the watchdog's analysis and approved a fix.
 {text}
 
 ## What to do
-Use read_file/search_code to confirm root cause, replace_text/create_test to make the approved changes, and run_tests \
+Use read_file/search_code to confirm root cause; use read_file's start_line and end_line to read targeted ranges in \
+long files. Use replace_text/create_test to make the approved changes, and run_tests \
 for relevant tests. These tools enforce that edits are limited to bots/, tests/ and docs/, and tests are restricted \
 to tests/test_*.py. You have no shell, git, stream, arena, lua or secrets access. Never start a real Factorio game.
 Only make changes covered by the approved plan and organizer's instructions. If the real fix needs another subsystem, \

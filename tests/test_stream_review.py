@@ -409,6 +409,50 @@ def test_copilot_review_tools_are_read_only_and_fixer_edits_are_scoped(tmp_path)
     assert not (tmp_path / "tests" / "test_upgrade_added.py").exists()
 
 
+def test_watchdog_reads_bounded_line_ranges_in_large_files(tmp_path):
+    import watchdog as w
+
+    bot_file = tmp_path / "bots" / "large.py"
+    bot_file.parent.mkdir()
+    bot_file.write_text("x" * 200 + "\n" + "".join(f"line {i}\n" for i in range(2, 705)),
+                        encoding="utf-8")
+    for edits in (False, True):
+        read = w._copilot_tool_handlers(tmp_path, edits, {})["read_file"]
+        spec = next(t["function"] for t in w._copilot_tool_specs(edits) if t["function"]["name"] == "read_file")
+        assert {"start_line", "end_line"} <= spec["parameters"]["properties"].keys()
+        result = read({"path": "bots/large.py", "start_line": 650, "end_line": 652})
+        assert result["content"] == "line 650\nline 651\nline 652\n"
+        assert (result["start_line"], result["end_line"], result["truncated"]) == (650, 652, False)
+        default_end = read({"path": "bots/large.py", "start_line": 2})
+        assert default_end["end_line"] == 501 and default_end["next_start_line"] == 502
+        assert read({"path": "../secrets/phone_token", "start_line": 1})["error"]
+        for start, end in [(0, 1), (2, 1), (1, 501), (True, 2), ("1", 2), (900, 901)]:
+            assert read({"path": "bots/large.py", "start_line": start, "end_line": end})["error"]
+
+    real_read = w._copilot_tool_handlers(ROOT, False, {})["read_file"]
+    crew = real_read({"path": "bots/brain/crew.py", "start_line": 6430, "end_line": 6620})
+    assert "def hand_or_automate" in crew["content"] and "def ensure_packs" in crew["content"]
+    assert not crew["truncated"]
+    upkeep = real_read({"path": "bots/brain/upkeep.py", "start_line": 540, "end_line": 620})
+    assert "def next_goal" in upkeep["content"] and not upkeep["truncated"]
+
+
+def test_watchdog_range_pagination_never_splits_a_line(tmp_path):
+    import watchdog as w
+
+    bot_file = tmp_path / "bots" / "large.py"
+    bot_file.parent.mkdir()
+    bot_file.write_text("a" * 30000 + "\n" + "b" * 30000 + "\n" + "end\n", encoding="utf-8")
+    read = w._copilot_tool_handlers(tmp_path, True, {})["read_file"]
+    first = read({"path": "bots/large.py", "start_line": 1, "end_line": 3})
+    assert first["content"] == "a" * 30000 + "\n"
+    assert first["truncated"] and first["next_start_line"] == 2
+    second = read({"path": "bots/large.py", "start_line": first["next_start_line"], "end_line": 3})
+    assert second["content"] == "b" * 30000 + "\nend\n" and not second["truncated"]
+    bot_file.write_text("x" * 50001, encoding="utf-8")
+    assert "exceeds" in read({"path": "bots/large.py", "start_line": 1, "end_line": 1})["error"]
+
+
 def test_self_upgrade_pipeline_commits_edits_and_creates_resume_alert(tmp_path, monkeypatch):
     import subprocess
     import watchdog as w
