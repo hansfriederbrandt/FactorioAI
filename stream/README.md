@@ -81,7 +81,8 @@ the run. All fine: a line in the log. Anything missing: an alert in the monitor.
 Useful commands:
 
 ```
-.\start_watchdog_analyse.ps1                              # review the newest game from start to finish
+python .\start_watchdog.py --watchdog-check-minutes 20 # start the periodic watchdog separately
+python .\stop_watchdog.py                               # stop the watchdog without stopping the bot
 uv run --no-sync python stream/watchdog.py --token       # token for the optional phone API
 uv run --no-sync python stream/watchdog.py --phone-api   # expose it on the network (trusted network only)
 uv run --no-sync python stream/watchdog.py --packet      # what the next review sees

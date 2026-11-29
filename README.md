@@ -38,8 +38,18 @@ uv run arena monitor            # live page and the OBS overlay on http://127.0.
 To start the hosted bot run with a fixed game duration and watchdog interval:
 
 ```powershell
-.\start_bot.ps1 -GameMinutes 90 -WatchdogCheckMinutes 10
+python .\start_bot.py --game-minutes 90 --watchdog-check-minutes 10
 ```
+
+The watchdog can also be started separately:
+
+```powershell
+python .\start_watchdog.py --watchdog-check-minutes 10
+```
+
+Starting the bot automatically reuses this watchdog, or starts it if it is not already running.
+To stop only the watchdog, run `python .\stop_watchdog.py`. It waits for active watchdog work to finish;
+the bot remains running.
 
 For the Copilot provider, install its optional SDK and sign in once with Copilot CLI:
 
@@ -60,12 +70,14 @@ Watch it in the game: join as a spectator (Factorio 2.1.24, Multiplayer > Connec
 adding your Factorio username to `docker/config/server-whitelist.json`).
 
 On Windows, start Docker Desktop and sign in to Copilot CLI once (`copilot`), then double-click
-`start_bot.bat`. It checks Docker and the Factorio image, syncs the Copilot dependencies, starts the
-`freeplay-green` brain run with its LLM strategist and overseer, and opens the live monitor. Factorio
-spectators have 120 seconds to join after the server starts. Its Python environment is kept under
-`%LOCALAPPDATA%` to avoid Google Drive locking `.venv`.
-Run `.\stop_bot.ps1` to request a saved stop, or `.\stop_bot.ps1 -Force` to terminate the bot immediately
-without guaranteeing a save.
+`start_bot.bat`. It checks Docker, the Factorio image, system Python dependencies and Copilot authentication,
+then starts the `freeplay-open` brain run and opens the live monitor. Install missing dependencies with
+`python -m pip install --user -e ".[copilot]"`. Factorio spectators have 120 seconds to join after the server starts.
+To start the Atlas variant, run `python .\start_bot_atlas.py`.
+Run `python .\stop_bot.py` to request a saved stop, or add `--force` to terminate the bot immediately
+without guaranteeing a save. The watchdog remains running.
+Run `python .\stop_all.py` to stop both; it waits for the bot to finish saving and for watchdog work to finish.
+Use `python .\stop_all.py --force` to terminate the bot immediately instead.
 
 ## The server it plays on (freeplay fork)
 

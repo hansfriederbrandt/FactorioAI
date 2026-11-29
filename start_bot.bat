@@ -1,4 +1,4 @@
 @echo off
-PowerShell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_bot.ps1"
+python "%~dp0start_bot.py" %*
 echo.
 pause

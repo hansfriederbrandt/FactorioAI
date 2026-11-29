@@ -1,0 +1,253 @@
+"""Shared Windows launch helpers for the repository's top-level scripts."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parent
+FACTORIO_IMAGE = "factoriotools/factorio:2.1.24"
+WATCHDOG_URL = "http://127.0.0.1:8740"
+WATCHDOG_TOKEN = ROOT / "secrets" / "phone_token"
+WATCH_DIR = ROOT / "runs" / "watch"
+
+
+def fail(message: str) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def system_python_executable() -> str:
+    executable = shutil.which("python")
+    if not executable:
+        executable = shutil.which("python3")
+    if not executable:
+        fail("Python not found on PATH. Install Python and ensure 'python' is available.")
+    resolved = str(Path(executable).resolve())
+    if not Path(resolved).is_file():
+        fail("Could not find the system Python executable.")
+    result = subprocess.run(
+        [resolved, "-c", "import sys; print(sys.version_info >= (3, 11))"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode or result.stdout.strip() != "True":
+        fail("System Python 3.11 or newer is required.")
+    return resolved
+
+
+def reexec_with_system_python() -> str:
+    executable = system_python_executable()
+    current = os.path.normcase(os.path.realpath(sys.executable))
+    target = os.path.normcase(os.path.realpath(executable))
+    if current != target:
+        os.execv(executable, [executable, str(Path(sys.argv[0]).resolve()), *sys.argv[1:]])
+    return executable
+
+
+def require_python_dependencies(executable: str) -> None:
+    result = subprocess.run(
+        [executable, "-c", "import fastapi, yaml, httpx, copilot"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        fail('Python dependencies are missing. Install them with: python -m pip install --user -e ".[copilot]"')
+
+
+def _copilot_auth_check(executable: str) -> None:
+    code = """
+import asyncio
+from pathlib import Path
+from copilot import CopilotClient, RuntimeConnection
+
+async def main():
+    client = CopilotClient(
+        mode="coding-agent",
+        runtime=RuntimeConnection.for_default(base_directory=str(Path.home() / ".copilot")),
+        github={"use_logged_in_user": True},
+    )
+    try:
+        status = await client.get_auth_status()
+        if not status.is_authenticated:
+            print("FACTORIOAI_COPILOT_AUTH_FAILED:" + (status.status_message or "Not signed in"))
+            return 1
+        print("FACTORIOAI_COPILOT_AUTH_OK:" + (status.login or "signed in"))
+        return 0
+    finally:
+        await client.stop()
+
+raise SystemExit(asyncio.run(main()))
+"""
+    result = subprocess.run(
+        [executable, "-c", code],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    success = next(
+        (line.removeprefix("FACTORIOAI_COPILOT_AUTH_OK:") for line in result.stdout.splitlines()
+         if line.startswith("FACTORIOAI_COPILOT_AUTH_OK:")),
+        None,
+    )
+    if result.returncode or not success:
+        details = "\n".join(part for part in (result.stdout, result.stderr) if part).strip()
+        fail("Could not confirm Copilot authentication. Run 'copilot login' and retry.\n" + details)
+    print(f"Copilot authentication confirmed: {success}")
+
+
+def _run_docker(docker: str, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([docker, *args], cwd=ROOT, capture_output=True, text=True, check=False)
+
+
+def check_launch_requirements(atlas: bool = False) -> tuple[str, str]:
+    issues: list[str] = []
+    docker = shutil.which("docker")
+    copilot = shutil.which("copilot")
+    if not docker:
+        issues.append("Docker CLI not found. Start Docker Desktop and open a new terminal.")
+    if not copilot:
+        issues.append("GitHub Copilot CLI not found. Install it, sign in with 'copilot', and retry.")
+
+    whitelist_path = ROOT / "docker" / "config" / "server-whitelist.json"
+    if not whitelist_path.is_file():
+        fail(f"Whitelist file is missing: {whitelist_path}")
+    try:
+        whitelist = json.loads(whitelist_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        fail(f"Whitelist is not valid JSON: {whitelist_path} ({exc})")
+    if not isinstance(whitelist, (list, dict)) or not whitelist:
+        fail("The server whitelist is empty. Add your Factorio player name to docker/config/server-whitelist.json.")
+    entries = list(whitelist) if isinstance(whitelist, list) else list(whitelist.values())
+    print("Whitelist: " + ", ".join(str(entry) for entry in entries))
+
+    if docker:
+        print("Checking that the Docker Engine is running...")
+        result = _run_docker(docker, "info", "--format", "{{.ServerVersion}}")
+        if result.returncode:
+            details = (result.stdout + result.stderr).strip()
+            issues.append("Docker Engine is unavailable. Start Docker Desktop and wait for it to be ready.\n" + details)
+        else:
+            print(f"Docker Engine: {result.stdout.strip()}")
+
+    if atlas and not (ROOT / "bots" / "atlas" / "bot.py").is_file():
+        issues.append("The Atlas submodule is not initialized. Run 'git submodule update --init --recursive'.")
+
+    if issues:
+        fail("Please resolve these prerequisites first:\n - " + "\n - ".join(issues))
+
+    executable = system_python_executable()
+    print(f"System Python: {executable}")
+    print("Checking global Python dependencies...")
+    require_python_dependencies(executable)
+
+    print("Checking the Factorio image...")
+    inspected = _run_docker(docker, "image", "inspect", FACTORIO_IMAGE, "--format", "{{.Id}}")
+    if inspected.returncode:
+        print(f"Image is missing; downloading {FACTORIO_IMAGE}...")
+        pulled = _run_docker(docker, "pull", FACTORIO_IMAGE)
+        if pulled.returncode:
+            fail("Could not download the Factorio Docker image.\n" + (pulled.stdout + pulled.stderr).strip())
+
+    print("Checking GitHub Copilot authentication...")
+    _copilot_auth_check(executable)
+    return executable, docker
+
+
+def watchdog_status(timeout: float = 1.0) -> dict | None:
+    try:
+        with socket.create_connection(("127.0.0.1", 8740), timeout=timeout):
+            pass
+    except OSError:
+        return None
+
+    try:
+        token = WATCHDOG_TOKEN.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError(f"Port 8740 is occupied but the watchdog token is unavailable: {exc}") from exc
+    if not token:
+        raise RuntimeError("Port 8740 is occupied but the watchdog token is empty.")
+
+    request = Request(WATCHDOG_URL + "/api/status", headers={"Authorization": f"Bearer {token}"})
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            status = json.loads(response.read())
+    except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Port 8740 is occupied but the watchdog API did not respond: {exc}") from exc
+    if not isinstance(status, dict) or not {"busy", "playing", "model"}.issubset(status):
+        raise RuntimeError("Port 8740 is occupied by a service that is not the watchdog API.")
+    return status
+
+
+def start_watchdog(executable: str, interval_minutes: float) -> None:
+    try:
+        existing = watchdog_status()
+    except RuntimeError as exc:
+        fail(str(exc))
+    if existing is not None:
+        print(f"Watchdog is already running and will be reused: {WATCHDOG_URL}")
+        return
+
+    WATCH_DIR.mkdir(parents=True, exist_ok=True)
+    args = [executable, str(ROOT / "stream" / "watchdog.py"), "--interval", str(interval_minutes)]
+    creationflags = getattr(subprocess, "DETACHED_PROCESS", 0)
+    with (WATCH_DIR / "watchdog.out").open("a", encoding="utf-8") as stdout, \
+            (WATCH_DIR / "watchdog.err").open("a", encoding="utf-8") as stderr:
+        process = subprocess.Popen(
+            args,
+            cwd=ROOT,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=stderr,
+            creationflags=creationflags,
+        )
+
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            fail(f"Watchdog exited with code {process.returncode}. See {WATCH_DIR / 'watchdog.err'}.")
+        try:
+            if watchdog_status(timeout=0.5) is not None:
+                print(f"Watchdog started (reviews every {interval_minutes} minutes): {WATCHDOG_URL}")
+                return
+        except RuntimeError:
+            pass
+        time.sleep(0.25)
+
+    if process.poll() is None:
+        process.terminate()
+        process.wait(timeout=5)
+    fail(f"Watchdog did not start listening on port 8740. See {WATCH_DIR / 'watchdog.err'}.")
+
+
+def make_run_process(executable: str, arguments: list[str]) -> subprocess.Popen:
+    return subprocess.Popen([executable, *arguments], cwd=ROOT)
+
+
+def wait_for_monitor(process: subprocess.Popen, url: str) -> bool:
+    import webbrowser
+
+    deadline = time.monotonic() + 5 * 60
+    while process.poll() is None and time.monotonic() < deadline:
+        try:
+            with urlopen(url, timeout=2) as response:
+                if response.status == 200:
+                    webbrowser.open(url)
+                    print(f"Monitor opened in browser: {url}")
+                    return True
+                time.sleep(2)
+        except (HTTPError, URLError, TimeoutError, OSError):
+            time.sleep(2)
+    if process.poll() is None:
+        print(f"Monitor is not reachable yet. Open it in your browser when the run starts: {url}")
+    return False
