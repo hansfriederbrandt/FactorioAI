@@ -239,6 +239,47 @@ def test_stopping_watchdog_waits_for_active_work(monkeypatch):
     assert killed == [["taskkill.exe", "/PID", "4321", "/F"]]
 
 
+@pytest.mark.parametrize("port", [8740, 0])
+def test_force_stopping_watchdog_does_not_wait_for_status(monkeypatch, port):
+    killed = []
+    command = f'python "{stop_watchdog.ROOT / "stream" / "watchdog.py"}"'
+    monkeypatch.setattr(stop_watchdog, "_listeners",
+                        lambda: [{"pid": 4321, "port": port, "command": command}])
+    monkeypatch.setattr(stop_watchdog, "_process_command_line", lambda _pid: command)
+    monkeypatch.setattr(stop_watchdog, "watchdog_status",
+                        lambda **_kwargs: pytest.fail("force should not wait for watchdog status"))
+    monkeypatch.setattr(stop_watchdog.shutil, "which", lambda _name: "taskkill.exe")
+    monkeypatch.setattr(stop_watchdog.subprocess, "run",
+                        lambda args, **_kwargs: killed.append(args) or type("Result", (), {"returncode": 0})())
+
+    stop_watchdog.stop_watchdog(force=True)
+
+    assert killed == [["taskkill.exe", "/PID", "4321", "/F"]]
+
+
+def test_force_stopping_watchdog_refuses_changed_process(monkeypatch):
+    command = f'python "{stop_watchdog.ROOT / "stream" / "watchdog.py"}"'
+    monkeypatch.setattr(stop_watchdog, "_listeners",
+                        lambda: [{"pid": 4321, "port": 8740, "command": command}])
+    monkeypatch.setattr(stop_watchdog, "_process_command_line", lambda _pid: "python other_server.py")
+    monkeypatch.setattr(stop_watchdog.shutil, "which", lambda _name: "taskkill.exe")
+    monkeypatch.setattr(stop_watchdog.subprocess, "run",
+                        lambda *_args, **_kwargs: pytest.fail("changed process must not be stopped"))
+
+    with pytest.raises(RuntimeError, match="process changed"):
+        stop_watchdog.stop_watchdog(force=True)
+
+
+def test_force_stopping_relative_watchdog_requires_identity(monkeypatch):
+    monkeypatch.setattr(stop_watchdog, "_listeners",
+                        lambda: [{"pid": 4321, "port": 0, "command": "python stream\\watchdog.py"}])
+    monkeypatch.setattr(stop_watchdog.subprocess, "run",
+                        lambda *_args, **_kwargs: pytest.fail("unverified process must not be stopped"))
+
+    with pytest.raises(RuntimeError, match="Cannot verify"):
+        stop_watchdog.stop_watchdog(force=True)
+
+
 def test_stopping_watchdog_leaves_unrelated_listener_running(monkeypatch):
     monkeypatch.setattr(stop_watchdog, "_listeners",
                         lambda: [{"pid": 4321, "port": 8740, "command": "python other_server.py"}])
@@ -372,7 +413,7 @@ def test_stop_all_stops_both_and_waits_for_bot(monkeypatch, force):
     monkeypatch.setattr(stop_all.time, "sleep", lambda _seconds: None)
 
     assert stop_all.main(["--force"] if force else []) == 0
-    assert calls == [("bot", ["--force"] if force else []), ("watchdog", [])]
+    assert calls == [("bot", ["--force"] if force else []), ("watchdog", ["--force"] if force else [])]
 
 
 @pytest.mark.parametrize("bot_result,watchdog_result", [(1, 0), (0, 1)])

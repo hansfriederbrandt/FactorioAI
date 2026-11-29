@@ -96,7 +96,7 @@ def _process_command_line(pid: int) -> str:
     return result.stdout.strip()
 
 
-def stop_watchdog() -> None:
+def stop_watchdog(force: bool = False) -> None:
     listeners = _listeners()
     targets = {}
     for listener in listeners:
@@ -115,16 +115,24 @@ def stop_watchdog() -> None:
         else:
             status = None
         if _is_repository_watchdog(command, status, pid):
-            if not port:
+            if not port and not force:
                 raise RuntimeError(f"Watchdog PID {pid} has no listening API; leaving it running.")
-            targets[pid] = port
+            targets[pid] = (port, status)
     if not targets:
         print("No running watchdog found.")
         return
     taskkill = shutil.which("taskkill.exe") or shutil.which("taskkill")
     if not taskkill:
         raise RuntimeError("taskkill is unavailable; the watchdog was not stopped.")
-    for pid, port in targets.items():
+    for pid, (port, identity) in targets.items():
+        if force:
+            if not _is_repository_watchdog(_process_command_line(pid), identity, pid):
+                raise RuntimeError("The watchdog process changed while stopping; leaving it running.")
+            result = subprocess.run([taskkill, "/PID", str(pid), "/F"], capture_output=True, text=True, check=False)
+            if result.returncode:
+                raise RuntimeError(f"Could not stop watchdog PID {pid}: {(result.stderr or result.stdout).strip()}")
+            print(f"Watchdog forcibly stopped (PID {pid}); active work may be incomplete.")
+            continue
         while True:
             status = watchdog_status(timeout=5, port=port)
             if status is None:
@@ -151,10 +159,13 @@ def stop_watchdog() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    argparse.ArgumentParser(description=__doc__).parse_args(argv)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--force", action="store_true",
+                        help="stop immediately even if the watchdog is busy")
+    args = parser.parse_args(argv)
     reexec_with_system_python()
     try:
-        stop_watchdog()
+        stop_watchdog(force=args.force)
     except (OSError, RuntimeError) as exc:
         print(f"Could not stop the watchdog: {exc}", file=sys.stderr)
         return 1

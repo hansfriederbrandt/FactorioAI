@@ -22,7 +22,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, RuntimeError) as exc:
         print(f"Could not stop the bot: {exc}", file=sys.stderr)
         bot_result = 1
-    watchdog_result = stop_watchdog.main([])
+    watchdog_result = stop_watchdog.main(["--force"] if args.force else [])
 
     if bot_result == 0:
         deadline = time.monotonic() + BOT_STOP_TIMEOUT_SECONDS
