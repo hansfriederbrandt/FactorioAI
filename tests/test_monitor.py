@@ -115,6 +115,63 @@ def test_monitor_lists_upgrade_reports_and_records_organizer_replies(tmp_path):
         worker.join(timeout=2)
 
 
+def test_monitor_proxies_manual_review_and_live_status(tmp_path, monkeypatch):
+    from stream import watchdog as w
+    from http.server import ThreadingHTTPServer
+    from threading import Thread
+    from types import SimpleNamespace
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+    import arena.monitor as monitor
+
+    run = _run(tmp_path)
+    token_file = tmp_path / "token"
+    token_file.write_text("test-token", encoding="utf-8")
+    monkeypatch.setattr(monitor, "WATCHDOG_TOKEN", token_file)
+    monkeypatch.setattr(w, "WATCH", tmp_path / "watch")
+    monkeypatch.setattr(w, "STATUS", tmp_path / "watch" / "status.json")
+    monkeypatch.setattr(w, "STATS", tmp_path / "watch" / "stats.json")
+    monkeypatch.setattr(w, "load_alerts", lambda: [])
+    dog = w.Watchdog(SimpleNamespace(now=False, interval=20, unsure_interval=5, model="fusion"))
+    dog.runs = Runs(tmp_path)
+    watchdog_server = ThreadingHTTPServer(("127.0.0.1", 0), w.make_handler(dog.runs, "test-token", dog))
+    w.write_status(api_port=watchdog_server.server_port,
+                   last_review_usage={"credits": 0.4, "models": {"actual": 1}})
+    monitor_server = ThreadingHTTPServer(("127.0.0.1", 0), monitor._handler(Runs(tmp_path)))
+    workers = [Thread(target=s.serve_forever, daemon=True) for s in (watchdog_server, monitor_server)]
+    for worker in workers:
+        worker.start()
+    url = f"http://127.0.0.1:{monitor_server.server_port}"
+    try:
+        with urlopen(f"{url}/api/watchdog") as response:
+            status = json.loads(response.read())
+        assert status["run_id"] == run.name and status["next_check"]
+        assert status["model"] == "fusion" and status["last_review_usage"]["credits"] == 0.4
+        denied = Request(f"{url}/api/watchdog/review", data=b"{}", method="POST")
+        try:
+            urlopen(denied)
+            assert False, "monitor header is required"
+        except HTTPError as exc:
+            assert exc.code == 403
+        request = Request(f"{url}/api/watchdog/review", data=b"{}",
+                          headers={"X-Arena-Monitor": "1"}, method="POST")
+        with urlopen(request) as response:
+            assert response.status == 202
+        with urlopen(f"{url}/api/watchdog") as response:
+            assert json.loads(response.read())["reviewing"] is True
+        try:
+            urlopen(request)
+            assert False, "duplicate reviews must be rejected"
+        except HTTPError as exc:
+            assert exc.code == 409
+    finally:
+        for server in (monitor_server, watchdog_server):
+            server.shutdown()
+            server.server_close()
+        for worker in workers:
+            worker.join(timeout=2)
+
+
 def test_telemetry_writes_live_state_and_events(tmp_path):
     from brain.telemetry import Telemetry
     t = Telemetry(tmp_path)

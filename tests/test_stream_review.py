@@ -257,6 +257,90 @@ def test_watchdog_status_reports_active_tasks(tmp_path, monkeypatch):
     assert w.status_body(Runs(), dog)["busy"] is False
 
 
+def test_manual_review_updates_open_report_and_resets_schedule(tmp_path, monkeypatch):
+    import watchdog as w
+    from types import SimpleNamespace
+
+    run = tmp_path / "20261128-150000-abcdef"
+    run.mkdir()
+    monkeypatch.setattr(w, "WATCH", tmp_path)
+    monkeypatch.setattr(w, "STATUS", tmp_path / "status.json")
+    monkeypatch.setattr(w, "STATS", tmp_path / "stats.json")
+    monkeypatch.setattr(w, "REVIEWS", tmp_path / "reviews")
+    monkeypatch.setattr(w.time, "time", lambda: 1000)
+    alerts = [{"id": "existing", "run_id": run.name, "kind": "problems", "status": "open"}]
+    monkeypatch.setattr(w, "load_alerts", lambda: alerts)
+    monkeypatch.setattr(w, "packet", lambda *_a, **_kw: {"game_minute": 30, "flags": []})
+    monkeypatch.setattr(w, "factorio_running", lambda: False)
+    updates = []
+    monkeypatch.setattr(w, "update_alert", lambda aid, **changes: updates.append((aid, changes)))
+
+    def copilot(*_args, state, **_kwargs):
+        state["usage"] = {"credits": 0.125, "models": {"model-used": 2}, "api_calls": 2}
+        return {"verdict": "problems", "certain": True, "title": "Issue", "summary": "Still stuck",
+                "analysis": "Evidence", "improvements": []}
+
+    monkeypatch.setattr(w, "run_copilot", copilot)
+    dog = w.Watchdog(SimpleNamespace(now=False, interval=20, unsure_interval=5, model="fusion"))
+    dog.runs = SimpleNamespace(latest=lambda: run)
+    assert dog.review() == "waiting"
+    assert dog.request_review() is None
+    assert dog.request_review() == "The watchdog is busy."
+    assert w.status_body(dog.runs, dog)["reviewing"] is True
+    dog.review_due()
+    assert dog.next_check == 2200
+    assert updates[0][0] == "existing"
+    assert updates[0][1]["summary"] == "Still stuck"
+    status = w.status_body(dog.runs, dog)
+    assert status["model"] == "fusion"
+    assert status["last_review_usage"]["credits"] == 0.125
+    assert status["last_review_usage"]["models"] == {"model-used": 2}
+    assert status["next_check"] == "1970-01-01T00:36:40+00:00"
+    alerts[0]["status"] = "answered"
+    assert "approval is pending" in dog.request_review()
+
+
+def test_watchdog_review_records_sdk_usage_even_on_failure(tmp_path, monkeypatch):
+    import watchdog as w
+    from bots import openai_bot
+    from types import SimpleNamespace
+
+    class Client:
+        chat = SimpleNamespace(completions=SimpleNamespace(create=lambda **_kw: (_ for _ in ()).throw(
+            RuntimeError("request failed"))))
+
+        def usage_summary(self):
+            return {"credits": 0.25, "models": {"actual-model": 1}, "api_calls": 1}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(openai_bot, "make_client", lambda *_args: Client())
+    state = {}
+    out = w.run_copilot("review", "fusion", False, root=tmp_path, state=state)
+    assert "request failed" in out["error"]
+    assert state["usage"]["credits"] == 0.25
+    assert state["usage"]["models"] == {"actual-model": 1}
+
+
+def test_manual_unsure_review_uses_unsure_interval(tmp_path, monkeypatch):
+    import watchdog as w
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(w, "WATCH", tmp_path)
+    monkeypatch.setattr(w, "STATUS", tmp_path / "status.json")
+    monkeypatch.setattr(w, "STATS", tmp_path / "stats.json")
+    monkeypatch.setattr(w.time, "time", lambda: 1000)
+    dog = w.Watchdog(SimpleNamespace(now=False, interval=20, unsure_interval=5, model=None))
+    dog.pending_review = True
+    calls = []
+    monkeypatch.setattr(dog, "review", lambda **kwargs: calls.append(kwargs) or "unsure")
+    dog.review_due()
+    assert calls == [{"force": True}]
+    assert dog.next_check == 1300
+    assert json.loads((tmp_path / "status.json").read_text())["next_check"] == "1970-01-01T00:21:40+00:00"
+
+
 def test_watchdog_does_not_skip_new_run_for_alert_from_an_old_run(tmp_path, monkeypatch):
     import watchdog as w
 

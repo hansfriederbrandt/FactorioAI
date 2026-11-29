@@ -37,7 +37,7 @@ Check the relay before going live: `uv run --no-sync python stream/relay.py --ch
 
 ## Copilot review and monitor approvals
 
-Every hour Copilot reads a review packet of the run (`runs/watch/reviews/`) and answers ok, unsure, problems or stuck.
+Every 20 minutes by default, Copilot reads a review packet of the run (`runs/watch/reviews/`) and answers ok, unsure, problems or stuck.
 The watchdog uses Copilot Fusion by default (`--model fusion`). Use `--model` explicitly only to override it.
 The review schedule continues for the latest run even if the bot or stream is stopped. If no run exists, the watchdog
 waits for the next run instead of reviewing an empty run.
@@ -51,6 +51,9 @@ Start the watchdog independently of OBS or streaming:
 
 Use the monitor page on the same PC (`http://127.0.0.1:8730`) to respond:
 
+- **Review now:** runs the normal review immediately on the newest run, even if a review report is open. The next
+  interval starts when it finishes; an upgrade or approval in progress must finish first. The tab shows the countdown,
+  configured model, and the last review's SDK-reported AI credits and model. The next review's cost is not known in advance.
 - **Let it run:** the alert closes and the bot carries on.
 - **Fix it (+ instructions):** the bot saves and stops. Copilot gets read/search tools plus narrowly scoped edit and
   test tools (no shell, Git, secrets, game/server or run-folder access). It can edit only `bots/`, `tests/` and

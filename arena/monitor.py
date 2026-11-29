@@ -27,6 +27,7 @@ Those requests need the X-Arena-Monitor header and a localhost Host, so another 
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -43,6 +44,31 @@ OVERLAY = Path(__file__).with_name("overlay.html")      # the stream overlay (an
 SCREENS = Path(__file__).with_name("screens.html")      # full-screen stream cards: /screen?mode=upgrading|bugs|...
 RUN_ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 TAIL_BYTES = 400_000
+WATCHDOG_TOKEN = Path(__file__).resolve().parent.parent / "secrets" / "phone_token"
+
+
+def watchdog_request(runs: "Runs", method: str, path: str) -> tuple[int, dict]:
+    """Proxy local monitor requests to the authenticated watchdog API."""
+    status = _json(runs.root / "watch" / "status.json") or {}
+    port = status.get("api_port", 8740)
+    if not isinstance(port, int) or not 1 <= port <= 65535:
+        return 503, {"error": "Invalid watchdog API port."}
+    try:
+        token = WATCHDOG_TOKEN.read_text(encoding="utf-8").strip()
+        if not token:
+            return 503, {"error": "Watchdog token is empty."}
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        try:
+            conn.request(method, path, headers={"Authorization": f"Bearer {token}"})
+            response = conn.getresponse()
+            body = json.loads(response.read())
+            if not isinstance(body, dict):
+                raise ValueError("Invalid watchdog response")
+            return response.status, body
+        finally:
+            conn.close()
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        return 503, {"error": f"Watchdog unavailable: {str(exc)[:150]}"}
 
 
 def _json(path: Path) -> dict | None:
@@ -594,6 +620,9 @@ def _handler(runs: Runs):
                     return self._send(200, json.dumps(runs.listing()).encode(), "application/json")
                 if path == "/api/upgrades":
                     return self._send(200, json.dumps({"alerts": runs.upgrades()}).encode(), "application/json")
+                if path == "/api/watchdog":
+                    code, body = watchdog_request(runs, "GET", "/api/status")
+                    return self._send(code, json.dumps(body).encode(), "application/json")
                 python_trace = re.fullmatch(r"/api/runs/([^/]+)/python", path)
                 if python_trace:
                     d = runs.find(python_trace.group(1))
@@ -616,6 +645,9 @@ def _handler(runs: Runs):
             host = (self.headers.get("Host") or "").split(":")[0]
             if self.headers.get("X-Arena-Monitor") != "1" or host not in ("127.0.0.1", "localhost"):
                 return self._send(403, b'{"error":"forbidden"}', "application/json")
+            if self.path.split("?")[0] == "/api/watchdog/review":
+                code, body = watchdog_request(runs, "POST", "/api/review")
+                return self._send(code, json.dumps(body).encode(), "application/json")
             m = re.match(r"^/api/runs/([^/]+)/(control|resume)$", self.path.split("?")[0])
             upgrade_reply = re.fullmatch(r"/api/upgrades/([A-Za-z0-9_-]{1,64})/reply",
                                          self.path.split("?")[0])

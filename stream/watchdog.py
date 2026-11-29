@@ -844,6 +844,9 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
         return {"error": f"Copilot request failed: {str(exc)[:500]}"}
     finally:
         if client is not None:
+            usage_summary = getattr(client, "usage_summary", None)
+            if callable(usage_summary):
+                state["usage"] = usage_summary()
             client.close()
 
 
@@ -1030,6 +1033,46 @@ class Watchdog:
         self.runs = Runs(RUNS)
         self.prev: dict[str, dict] = {}          # run id -> the packet of its previous review
         self.active_tasks = 0
+        self.pending_review = False
+        self.reviewing = False
+        self.wake = threading.Event()
+        self.next_check = time.time() + (0 if a.now else a.interval * 60)
+
+    def request_review(self) -> str | None:
+        d = self.playing_run()
+        if d is None:
+            return "No run is available to review."
+        alerts = [a for a in load_alerts() if a.get("run_id") == d.name
+                  and a.get("status") in ("open", "answered", "fixing")]
+        if any(a["status"] != "open" or a.get("kind") not in ("problems", "stuck") for a in alerts):
+            return "An upgrade or approval is pending; resolve it before reviewing."
+        if stats().get("upgrading"):
+            return "An upgrade is in progress."
+        with LOCK:
+            if self.pending_review or self.reviewing or self.active_tasks:
+                return "The watchdog is busy."
+            self.pending_review = True
+        self.wake.set()
+        return None
+
+    def review_due(self) -> None:
+        with LOCK:
+            manual = self.pending_review
+            due = manual or time.time() >= self.next_check
+            if not due:
+                return
+            self.pending_review = False
+            self.reviewing = True
+        minutes = self.a.unsure_interval
+        try:
+            verdict = self.review(force=manual)
+            minutes = self.a.unsure_interval if verdict == "unsure" else self.a.interval
+        finally:
+            with LOCK:
+                self.reviewing = False
+                self.next_check = time.time() + minutes * 60
+                next_check = self.next_check
+            write_status(next_check=datetime.fromtimestamp(next_check, timezone.utc).isoformat(timespec="seconds"))
 
     def begin_task(self) -> None:
         with LOCK:
@@ -1057,14 +1100,14 @@ class Watchdog:
             return rows[0] if rows else None
         return self.runs.latest()
 
-    def review(self, alert: bool = True) -> str:
+    def review(self, alert: bool = True, force: bool = False) -> str:
         self.begin_task()
         try:
-            return self._review(alert)
+            return self._review(alert, force)
         finally:
             self.end_task()
 
-    def _review(self, alert: bool = True) -> str:
+    def _review(self, alert: bool = True, force: bool = False) -> str:
         d = self.playing_run()
         if d is None:
             write_status(last_check=now_iso(), last_verdict="ok", note="no run is playing")
@@ -1072,7 +1115,8 @@ class Watchdog:
             return "idle"
         open_ = [x for x in load_alerts()
                  if x["status"] in ("open", "answered", "fixing") and x.get("run_id") == d.name]
-        if open_ and alert:
+        if open_ and alert and (not force or any(
+                x["status"] != "open" or x.get("kind") not in ("problems", "stuck") for x in open_)):
             log(f"review skipped: alert {open_[-1]['id']} is still waiting for you")
             return "waiting"
         full_run = getattr(self.a, "full_run", False)
@@ -1084,10 +1128,12 @@ class Watchdog:
         pp.write_text(json.dumps(p, indent=2, default=str), encoding="utf-8")
         log(f"review: {d.name} at game minute {p['game_minute']}, flags: {p['flags'] or 'none'}")
         scope = "the entire game" if full_run else f"the last {round(self.a.interval)} minutes"
+        state = {"originals": {}, "changed": set(), "tests_run": False, "tests_passed": False}
         out = run_copilot(REVIEW_PROMPT.format(packet=json.dumps(p, indent=2, default=str), scope=scope,
                                                unsure=self.a.unsure_interval),
-                          self.a.model, edits=False, max_turns=COPILOT_REVIEW_TURNS,
+                          self.a.model, edits=False, state=state, max_turns=COPILOT_REVIEW_TURNS,
                           timeout_seconds=COPILOT_REQUEST_TIMEOUT_SECONDS)
+        write_status(last_review_usage=state.get("usage"), last_review_model=self.a.model or COPILOT_WATCHDOG_MODEL)
         (REVIEWS / f"{stamp}-{d.name}-verdict.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
         self.prev[d.name] = p
         if "error" in out:
@@ -1102,10 +1148,10 @@ class Watchdog:
         if alert and (verdict == "problems" or (verdict == "stuck" and out.get("certain"))):
             kind = "stuck" if verdict == "stuck" else "problems"
             title = out.get("title") or ("Bot is stuck" if kind == "stuck" else "Problems in the run")
-            open_ = [a for a in load_alerts() if a.get("run_id") == d.name and a.get("kind") == "problems"
+            open_ = [a for a in load_alerts() if a.get("run_id") == d.name and a.get("kind") in ("problems", "stuck")
                      and a.get("status") == "open"]
-            if kind == "problems" and open_:          # still unanswered: bring it up to date, no second alert
-                update_alert(open_[-1]["id"], title=title[:80], summary=(out.get("summary") or "")[:300],
+            if open_:
+                update_alert(open_[-1]["id"], kind=kind, title=title[:80], summary=(out.get("summary") or "")[:300],
                              analysis=out.get("analysis") or "", updated=now_iso())
             else:
                 new_alert(d.name, kind, title, out.get("summary") or "", out.get("analysis") or "")
@@ -1395,7 +1441,6 @@ class Watchdog:
         return "the bot saves and stops at its next safe point"
 
     def loop(self) -> None:
-        self.next_check = time.time() + (0 if self.a.now else self.a.interval * 60)
         log(f"watchdog: reviews every {self.a.interval} min")
         stats()
         self.ensure_monitor()
@@ -1408,16 +1453,14 @@ class Watchdog:
                     self.end_task()
                 run_exists = self.playing_run() is not None
                 if not run_exists and not self.a.always:
-                    self.next_check = max(self.next_check, time.time() + self.a.interval * 60)  # first one an hour in
-                elif time.time() >= self.next_check:
-                    v = self.review()
-                    mins = self.a.unsure_interval if v == "unsure" else self.a.interval
-                    self.next_check = time.time() + mins * 60
-                    write_status(next_check=datetime.fromtimestamp(self.next_check, timezone.utc)
-                                 .isoformat(timespec="seconds"))
+                    with LOCK:
+                        self.next_check = max(self.next_check, time.time() + self.a.interval * 60)
+                else:
+                    self.review_due()
             except Exception as exc:  # noqa: BLE001 - one bad pass must not end the watch
                 log("watchdog error:", repr(exc)[:300])
-            time.sleep(5)
+            self.wake.wait(5)
+            self.wake.clear()
 
 
 # ------------------------------------------------------------------ phone API
@@ -1431,17 +1474,25 @@ def token() -> str:
 
 def status_body(runs: Runs, wd: "Watchdog | None" = None) -> dict:
     s = _json(STATUS) or {}
-    d = runs.latest()
+    d = wd.playing_run() if wd and hasattr(wd, "runs") else runs.latest()
     live = (_json(d / "bot_live.json") or {}) if d else {}
     meta = (_json(d / "meta.json") or {}) if d else {}
     total = len(((meta.get("task_config") or {}).get("score") or {}).get("milestones", [])) or 1
     gm = live.get("game_minute") or 0
+    with LOCK:
+        reviewing = bool(wd and (getattr(wd, "reviewing", False) or getattr(wd, "pending_review", False)))
+        next_check = getattr(wd, "next_check", None) if wd else None
     return {"run_id": d.name if d else None,
             "busy": bool(wd and wd.is_busy()),
+            "reviewing": reviewing,
+            "model": (wd.a.model or COPILOT_WATCHDOG_MODEL) if wd and hasattr(wd, "a") else None,
+            "last_review_usage": s.get("last_review_usage"), "last_review_model": s.get("last_review_model"),
             "game_time": f"{int(gm // 60)}:{int(gm % 60):02d}:{int(gm * 60 % 60):02d}",
             "rocket_pct": round(100 * len(live.get("milestones") or {}) / total, 1),
             "playing": bool(d and _running(d)), "last_check": s.get("last_check"),
-            "last_verdict": s.get("last_verdict", "ok"), "next_check": s.get("next_check"), "note": s.get("note", "")}
+            "last_verdict": s.get("last_verdict", "ok"),
+            "next_check": datetime.fromtimestamp(next_check, timezone.utc).isoformat(timespec="seconds")
+            if d and next_check and not reviewing else None, "note": s.get("note", "")}
 
 
 def make_handler(runs: Runs, tok: str, wd: "Watchdog | None" = None):
@@ -1487,6 +1538,11 @@ def make_handler(runs: Runs, tok: str, wd: "Watchdog | None" = None):
             if not self._authed():
                 return
             path = self.path.partition("?")[0]
+            if path == "/api/review":
+                if wd is None:
+                    return self._send(503, {"error": "Watchdog scheduler is unavailable."})
+                error = wd.request_review()
+                return self._send(409 if error else 202, {"error": error} if error else {"ok": True})
             try:
                 n = min(int(self.headers.get("Content-Length") or 0), 8192)
                 body = json.loads(self.rfile.read(n) or b"{}")
@@ -1513,6 +1569,7 @@ def make_handler(runs: Runs, tok: str, wd: "Watchdog | None" = None):
 
 def serve_api(port: int, wd: "Watchdog | None" = None, host: str = "127.0.0.1") -> None:
     srv = ThreadingHTTPServer((host, port), make_handler(Runs(RUNS), token(), wd))
+    write_status(api_port=srv.server_port)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     log(f"watchdog API on {host}:{port} (token in {TOKEN_FILE})")
 

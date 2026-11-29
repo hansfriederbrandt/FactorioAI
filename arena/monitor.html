@@ -391,6 +391,16 @@ td.a { font-family: var(--f-mono); overflow-wrap: anywhere; }
   </div>
   <div class="pane" id="tab-upgrades">
     <section>
+      <h2>Watchdog review</h2>
+      <div class="upgrade-actions">
+        <button class="btn primary" id="reviewNow" disabled>Review now</button>
+        <span class="savemsg" id="reviewMessage" role="status"></span>
+      </div>
+      <div class="muted" id="reviewSchedule" style="font-size:13px;margin-top:8px">Connecting to watchdog…</div>
+      <div class="muted" style="font-size:12px;margin-top:4px">Reviews always use the latest run, not the selected run.</div>
+      <div class="muted" id="reviewUsage" style="font-size:13px;margin-top:4px"></div>
+    </section>
+    <section>
       <h2>Self-upgrade approvals <small id="upgradeNote">watchdog reports for this run</small></h2>
       <div class="muted" style="font-size:13px;margin-bottom:10px">Copilot reviews the run and proposes bot-side fixes. Approving a fix saves and stops the run before editing. Review the report before continuing or restarting.</div>
       <div class="upgrade-list" id="upgradeList"><div class="empty">Loading watchdog reports…</div></div>
@@ -409,6 +419,7 @@ const PACK = { "automation-science-pack": ["red", "#c0392b"], "logistic-science-
 let current = location.hash.slice(1), runs = [], last = null;
 let pythonTraceState = { run: "", latestSeq: -1, calls: [], loading: false };
 let upgradesSignature = "";
+let watchdogStatus = null, reviewRequestPending = false;
 $("pythonAutoScroll").checked = store.get("monitor.pythonAutoScroll") !== "false";
 $("pythonAutoScroll").addEventListener("change", () => {
   store.set("monitor.pythonAutoScroll", $("pythonAutoScroll").checked);
@@ -437,6 +448,47 @@ async function postJSON(u, body) {
   const data = await r.json().catch(() => ({ error: String(r.status) }));
   if (!r.ok) throw new Error(data.error || String(r.status));
   return data;
+}
+
+function renderWatchdog() {
+  const s = watchdogStatus;
+  const button = $("reviewNow");
+  button.disabled = !s || s.busy || s.reviewing || !s.run_id || reviewRequestPending;
+  if (!s) {
+    $("reviewSchedule").textContent = "Watchdog unavailable. Start the watchdog to schedule reviews.";
+    $("reviewUsage").textContent = "";
+    return;
+  }
+  const due = s.next_check && Date.parse(s.next_check);
+  const seconds = due ? Math.max(0, Math.ceil((due - Date.now()) / 1000)) : null;
+  const countdown = seconds == null ? "not scheduled" : `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+  $("reviewSchedule").textContent = `${s.reviewing ? "Review in progress" : "Next review: " + countdown} · latest run: ${s.run_id || "none"} · model: ${s.model || "not reported"}`;
+  const u = s.last_review_usage;
+  const credits = u && u.credits != null ? `${Number(u.credits).toFixed(6)} AI credits` : "not reported";
+  const models = u && Object.keys(u.models || {}).join(", ");
+  $("reviewUsage").textContent = `Last review cost: ${credits} · model: ${models || s.last_review_model || "not reported"}. Next review cost varies and is not known in advance.`;
+}
+
+$("reviewNow").addEventListener("click", async () => {
+  reviewRequestPending = true;
+  renderWatchdog();
+  $("reviewMessage").textContent = "Starting review…";
+  try {
+    await postJSON("/api/watchdog/review", {});
+    $("reviewMessage").textContent = "Review requested; the next interval starts when it finishes.";
+    await loadWatchdog();
+  } catch (error) {
+    $("reviewMessage").textContent = `Could not start review: ${error.message}`;
+  } finally {
+    reviewRequestPending = false;
+    renderWatchdog();
+  }
+});
+
+async function loadWatchdog() {
+  try { watchdogStatus = await getJSON("/api/watchdog"); }
+  catch { watchdogStatus = null; }
+  renderWatchdog();
 }
 
 function renderUpgrades(alerts) {
@@ -952,7 +1004,9 @@ function drawMap(d, live) {
 }
 
 async function tick() {
-  if (document.hidden || !current) return;
+  if (document.hidden) return;
+  await loadWatchdog();
+  if (!current) return;
   try {
     const [run, upgrades] = await Promise.all([
       getJSON("/api/runs/" + current), getJSON("/api/upgrades"),
@@ -966,6 +1020,7 @@ window.addEventListener("hashchange", () => { current = location.hash.slice(1); 
 document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 loadRuns().then(tick);
 setInterval(tick, 1500);
+setInterval(renderWatchdog, 1000);
 setInterval(loadRuns, 6000);
 </script>
 </body>
