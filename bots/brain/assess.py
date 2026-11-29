@@ -183,6 +183,10 @@ def coal_belts_ready(kn) -> bool:
     return ready(kn)
 
 
+def opening_without_power(crew) -> bool:
+    return not crew.base.of("steam_power") and "power-on" not in (getattr(crew.w, "milestones", None) or {})
+
+
 def labs_idle_fix(crew) -> dict | None:
     """A rule-floor fix for idle or missing labs: build the opening lab pair first, queue technology once
     a lab exists, or use the opening blocker as the fallback. This closes the impossible research state before
@@ -1054,9 +1058,10 @@ def detect(crew) -> list[dict]:
                     "what": "labs wait for science packs that are on hand or in chests: taken to them now",
                     "fix": {"do": "feed", "site": lab.id if lab else None, "item": "automation-science-pack"}})
     if not base.of("labs"):
-        out.append({"level": "urgent", "key": "labs-missing",
-                    "what": "research cannot start because the base has no labs",
-                    "fix": labs_idle_fix(crew)})
+        if not opening_without_power(crew):
+            out.append({"level": "urgent", "key": "labs-missing",
+                        "what": "research cannot start because the base has no labs",
+                        "fix": labs_idle_fix(crew)})
     elif not (w.research or {}).get("current"):
         fix = labs_idle_fix(crew)
         out.append({"level": "urgent", "key": "labs-idle",
@@ -1249,6 +1254,7 @@ Work with the run, not against it. current_goal, urgent_queue, plan_queue and cl
 - the close-out (closeout_queue, at each finished tier) builds the gear, cable and plate factories that make
   the tier run on its own: do not build those early for a few a minute of the crew's own hand-crafting.
 - research order is the plan's: add research only when the labs are idle and the plan has none coming.
+- in the opening, leave labs to the plan until the first steam power station is built.
 - feeding by hand is the rule floor's and the foreman's job: ask for a feed only when no fuel alert covers it.
 - interrupt only for an urgent alert; anything else runs after the goal in hand.
 - read "plates" and "unfed_ports", not the made/used totals: a plate can be made in surplus and still never reach
@@ -1412,6 +1418,10 @@ class Supervisor:
             if not isinstance(g, dict) or g.get("do") not in GOAL_DOS:
                 continue                                 # whoever decided, only goals the crew knows
             g = {k: v for k, v in g.items() if k != "reflex"}
+            if (who == "assessor" and g.get("do") == "build" and g.get("module") == "labs"
+                    and not crew.base.of("labs") and opening_without_power(crew)):
+                changed.append("labs left to the opening plan until power is established")
+                continue
             key = bare(g)
             if key in queued or key == cur:
                 continue

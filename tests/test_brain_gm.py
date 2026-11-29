@@ -442,6 +442,38 @@ def test_opening_book_answers_alerts_first():
     assert ScriptedStrategist().plan(rep)["goals"] == [fix]
 
 
+def test_missing_labs_alert_waits_for_opening_power_but_recovers_later():
+    from brain.assess import detect
+
+    crew = _crew()
+    crew.w.milestones = {}
+    assert not any(a["key"] == "labs-missing" for a in detect(crew))
+
+    power = crew.base.add(Site("steam_power", {"engines": 1}, (0, 0)))
+    alert = next(a for a in detect(crew) if a["key"] == "labs-missing")
+    assert alert["level"] == "urgent"
+    assert alert["fix"]["module"] == "labs"
+
+    crew.base.sites.remove(power)
+    crew.w.milestones = {"power-on": 0}
+    assert any(a["key"] == "labs-missing" for a in detect(crew))
+
+
+def test_assessor_cannot_queue_labs_before_opening_power():
+    from brain.assess import Supervisor
+
+    crew = _crew()
+    crew.w.milestones = {}
+    sup = Supervisor(None, log=lambda *a: None)
+    decision = {"note": "Build labs first", "urgent_goals": [{"do": "build", "module": "labs", "count": 2}]}
+    sup.apply(crew, decision, who="assessor")
+    assert not crew.urgent
+
+    crew.base.add(Site("steam_power", {"engines": 1}, (0, 0)))
+    sup.apply(crew, decision, who="assessor")
+    assert len(crew.urgent) == 1 and crew.urgent[0]["module"] == "labs"
+
+
 def test_a_failed_storage_chest_never_fails_the_goal():
     crew = _crew()
 
