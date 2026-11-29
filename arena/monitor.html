@@ -210,6 +210,9 @@ td.a { font-family: var(--f-mono); overflow-wrap: anywhere; }
 .savemsg { font: 12px var(--f-mono); color: var(--muted); }
 .savemsg.bad { color: var(--bad); }
 .upgrade-list { display: grid; gap: 12px; }
+.upgrade-findings { display: grid; gap: 10px; margin-top: 10px; }
+.upgrade-finding { border: 1px solid var(--line); border-radius: 6px; padding: 10px; }
+.upgrade-finding-head { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; margin-bottom: 8px; }
 .upgrade-analysis { max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
   font: 12.5px/1.5 var(--f-body); background: var(--soft); border-radius: 6px; padding: 10px; }
 .upgrade-reply { width: 100%; min-height: 72px; resize: vertical; font: 13px var(--f-body); color: var(--ink);
@@ -527,7 +530,36 @@ function renderUpgrades(alerts) {
     const status = a.status === "answered" ? `awaiting watchdog · ${a.reply && a.reply.decision || ""}` : a.status;
     const replyId = `upgrade-text-${esc(a.id)}`;
     const draft = replyDrafts.get(replyId) || "";
-    const actions = a.status !== "open" ? `<div class="upgrade-status">${esc(status)}</div>` : `
+    const hasFindings = ["problems", "stuck"].includes(a.kind) && Array.isArray(a.findings) && a.findings.length > 0;
+    const findingFields = hasFindings ? `<div class="upgrade-findings">${a.findings.map((finding, index) => {
+      const findingId = String(finding.id || `finding-${index + 1}`);
+      const findingReplyId = `upgrade-text-${esc(a.id)}-${esc(findingId)}`;
+      const findingMsgId = `upgrade-msg-${esc(a.id)}-${esc(findingId)}`;
+      const findingStatus = finding.status || "open";
+      const statusText = a.status !== "open" && findingStatus === "open" ? "Review closed" : ({
+        open: "Needs decision", selected: "Selected for fix", fixing: "Fixing",
+        not_selected: "Not selected", fixed: "Fixed", failed: "Fix failed",
+      }[findingStatus] || findingStatus);
+      const canFix = a.status === "open" && findingStatus === "open";
+      const findingDraft = replyDrafts.get(findingReplyId) || "";
+      return `<section class="upgrade-finding">
+        <div class="upgrade-finding-head"><strong>${esc(finding.title || `Finding ${index + 1}`)}</strong>
+          <span class="upgrade-status">${esc(statusText)}</span></div>
+        <div class="upgrade-analysis">${esc(finding.description || "No detailed description.")}</div>
+        ${canFix ? `<textarea class="upgrade-reply" id="${findingReplyId}" maxlength="4000"
+          placeholder="Optional instructions for fixing only this problem…">${esc(findingDraft)}</textarea>
+          <div class="upgrade-actions">
+            <button class="btn primary" data-upgrade="${esc(a.id)}" data-finding="${esc(findingId)}"
+              data-decision="fix">Fix this problem</button>
+            <span class="savemsg" id="${findingMsgId}" role="status"></span>
+          </div>` : ""}
+      </section>`;
+    }).join("")}</div>` : "";
+    const actions = a.status !== "open" ? `<div class="upgrade-status">${esc(status)}</div>` : hasFindings ? `
+      <div class="upgrade-actions">
+        <button class="btn" data-upgrade="${esc(a.id)}" data-decision="run">Let it run</button>
+        <span class="savemsg" id="upgrade-msg-${esc(a.id)}" role="status"></span>
+      </div>` : `
       <textarea class="upgrade-reply" id="${replyId}" maxlength="4000"
         placeholder="${waitingForResume ? "Optional note for Copilot if requesting another fix…" : "Optional instructions for the approved fix…"}">${esc(draft)}</textarea>
       <div class="upgrade-actions">
@@ -542,10 +574,10 @@ function renderUpgrades(alerts) {
       <div class="h"><span>${esc(a.title || "Watchdog report")} · ${esc(a.kind || "")}</span>
         <span class="upgrade-status">${esc(status)} · ${esc(a.created || "")}</span></div>
       <div>${esc(a.summary || "")}</div>
-      <details data-upgrade-detail="${esc(a.id)}" style="margin-top:8px"><summary class="muted" style="cursor:pointer">Analysis and proposed changes</summary>
+      ${hasFindings ? findingFields : `<details data-upgrade-detail="${esc(a.id)}" style="margin-top:8px"><summary class="muted" style="cursor:pointer">Analysis and proposed changes</summary>
         <div class="upgrade-analysis" data-upgrade-analysis="${esc(a.id)}">${esc(a.analysis || "No detailed analysis.")}</div>
         ${a.result ? `<div class="upgrade-analysis" data-upgrade-analysis="${esc(a.id)}-result">${esc(a.result)}</div>` : ""}
-      </details>
+      </details>`}
       ${actions}
     </article>`;
   }).join("");
@@ -580,16 +612,22 @@ function renderUpgrades(alerts) {
 
 async function replyUpgrade(button) {
   const id = button.dataset.upgrade, decision = button.dataset.decision, choice = button.dataset.choice || "";
-  const msg = $("upgrade-msg-" + id);
-  const note = $("upgrade-text-" + id);
+  const findingId = button.dataset.finding || "";
+  const msgId = findingId ? `upgrade-msg-${id}-${findingId}` : `upgrade-msg-${id}`;
+  const replyId = findingId ? `upgrade-text-${id}-${findingId}` : `upgrade-text-${id}`;
+  const msg = $(msgId);
+  const note = $(replyId);
   const text = choice || (note ? note.value.trim() : "");
   const action = choice === "restart" ? "start over on a new map" : choice === "continue" ? "continue from the save"
-    : decision === "fix" ? "stop, save and approve a code fix" : "leave the run unchanged";
+    : decision === "fix" ? (findingId ? "stop, save and fix only this problem" : "stop, save and approve a code fix")
+      : "leave the run unchanged";
   if (!confirm(`Confirm: ${action}?`)) return;
   button.disabled = true;
   msg.textContent = "Sending approval…";
   try {
-    await postJSON(`/api/upgrades/${encodeURIComponent(id)}/reply`, { decision, text });
+    const reply = { decision, text };
+    if (findingId) reply.finding_id = findingId;
+    await postJSON(`/api/upgrades/${encodeURIComponent(id)}/reply`, reply);
     msg.textContent = "Approval sent.";
     await loadUpgrades();
   } catch (error) {

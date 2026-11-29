@@ -9,11 +9,11 @@ Loop
   1. Every --interval minutes (20 by default), while a run is active, it builds a review packet
      (runs/watch/reviews/). The review schedule pauses when no run is active.
   2. Copilot reads it with read-only code tools and answers ok / unsure / problems / stuck.
-     ok: nothing happens. unsure: it looks again after --unsure-interval minutes (20). stuck and certain: an alert
-     with the problem analysis appears in the monitor's Upgrades tab.
-  3. "Let it run" closes the alert. "Fix it" (+ your text): the run is saved and stopped, then Copilot may edit only
-     bots/, tests/ and docs/ with scoped tools. It runs relevant tests and the watchdog commits on the current branch.
-     The report appears in the monitor; continue from the save or restart on a new map.
+     ok: nothing happens. unsure: it looks again after --unsure-interval minutes (20). problems and certain stuck
+     reviews appear in the monitor's Upgrades tab, one finding per field.
+  3. "Fix it" on a finding selects only that finding; the others are marked not selected. The run is saved and stopped,
+     then Copilot may edit only bots/, tests/ and docs/ with scoped tools. It runs relevant tests and the watchdog
+     commits on the current branch. The report appears in the monitor; continue from the save or restart on a new map.
 
 Optional phone API (enabled with --phone-api; bearer token from secrets/phone_token), on 0.0.0.0:--port (8740):
   GET /api/status · GET /api/alerts?status=open|all · GET /api/alerts/<id> · POST /api/alerts/<id>/reply
@@ -273,6 +273,36 @@ def update_alert(aid: str, **changes) -> dict | None:
             return None
         a.update(changes)
         return save_alert(a)
+
+
+def update_finding_status(aid: str, finding_id: str, status: str) -> dict | None:
+    with LOCK:
+        a = _json(alert_path(aid))
+        if not a:
+            return None
+        finding = next((f for f in a.get("findings") or [] if f.get("id") == finding_id), None)
+        if finding is None:
+            return None
+        finding["status"] = status
+        return save_alert(a)
+
+
+def _review_findings(out: dict) -> list[dict]:
+    findings = []
+    for index, item in enumerate(out.get("findings") or [], 1):
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or f"Finding {index}").strip()[:120]
+        description = str(item.get("description") or item.get("analysis") or "").strip()
+        if title and description:
+            findings.append({"id": f"finding-{len(findings) + 1}", "title": title,
+                             "description": description, "status": "open"})
+    if not findings:
+        description = str(out.get("analysis") or out.get("summary") or "").strip()
+        if description:
+            findings.append({"id": "finding-1", "title": str(out.get("title") or "Watchdog finding")[:120],
+                             "description": description, "status": "open"})
+    return findings
 
 
 STATS = WATCH / "stats.json"        # the show's counters, read by arena/monitor.py for the overlay and screens
@@ -1033,17 +1063,18 @@ monitor's Upgrades tab for organizer approval.
 only if you would bet on it.
 - "unsure": you could not tell from the data; you are asked again in {unsure} minutes.
 
-For "problems" and "stuck", "analysis" (markdown) holds, per problem: 1. Symptom. 2. Evidence (packet fields, \
-events, log lines, numbers). 3. Root cause in the code (file, function; verify it with read_file/search_code). 4. Why it is systemic: where else this class \
-of failure bites, and why a narrow patch would not be a real fix. 5. Plan: the exact bot-side changes (files, \
-functions, what changes); the organizer approves this plan and nothing outside it changes without asking again. \
-6. Risk. Order problems by how much they cost the run. Fixes belong in the bot (bots/): the point is to beat the \
-stock game, so never propose changing the game, the server's rules or the scenario (arena/, lua/, config/) to make \
-it easier. Do not change any files.
+For "problems" and "stuck", "findings" is an ordered array with one object per problem. Each object has a short \
+"title" and a markdown "description" containing: 1. Symptom. 2. Evidence (packet fields, events, log lines, numbers). \
+3. Root cause in the code (file, function; verify it with read_file/search_code). 4. Why it is systemic: where else \
+this class of failure bites, and why a narrow patch would not be a real fix. 5. Plan: the exact bot-side changes \
+(files, functions, what changes). 6. Risk. "analysis" remains a concise overall review; "improvements" remains the \
+ranked summary. Fixes belong in the bot (bots/): the point is to beat the stock game, so never propose changing the \
+game, the server's rules or the scenario (arena/, lua/, config/) to make it easier. Do not change any files.
 
 Answer with ONLY one JSON object, nothing around it:
 {{"verdict": "ok"|"problems"|"stuck"|"unsure", "certain": true|false, "title": "<= 60 chars", \
-"summary": "<= 200 chars, shown in the monitor", "analysis": "markdown", \
+"summary": "<= 200 chars, shown in the monitor", "analysis": "brief overall markdown", \
+"findings": [{{"title": "short problem name", "description": "markdown: symptom, evidence, root cause, systemic impact, exact fix plan, risk"}}], \
 "improvements": ["the 1-3 changes that would save the most game time, best first, one line each: even with ok"]}}"""
 
 POSTMORTEM_PROMPT = """Produce a postmortem of the complete run below. This is a stopped or completed run:
@@ -1071,15 +1102,16 @@ facts from hypotheses. Include failed approaches and misleading symptoms where r
 code-worthy systemic problem was found."""
 
 FIX_PROMPT = """The watchdog paused the bot's run {run_id} for a self-upgrade. The run is saved and stopped. \
-The organizer read the watchdog's analysis and approved a fix.
+The organizer selected and approved exactly one watchdog finding. Do not fix, edit, or broaden the work to any \
+other finding from the same review.
 
 ## Current run packet
 {packet}
 
-## Watchdog analysis
-{title}
+## The one selected problem
+### {finding_title}
 
-{analysis}
+{finding_description}
 
 ## Organizer's instructions
 {text}
@@ -1299,6 +1331,8 @@ class Watchdog:
                           self.a.model, edits=False, state=state, max_turns=COPILOT_REVIEW_TURNS,
                           timeout_seconds=COPILOT_REQUEST_TIMEOUT_SECONDS)
         write_status(last_review_usage=state.get("usage"), last_review_model=self.a.model or COPILOT_WATCHDOG_MODEL)
+        if "error" not in out and out.get("verdict") in ("problems", "stuck"):
+            out["findings"] = _review_findings(out)
         (REVIEWS / f"{stamp}-{d.name}-verdict.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
         self.prev[d.name] = p
         if "error" in out:
@@ -1317,9 +1351,11 @@ class Watchdog:
                      and a.get("status") == "open"]
             if open_:
                 update_alert(open_[-1]["id"], kind=kind, title=title[:80], summary=(out.get("summary") or "")[:300],
-                             analysis=out.get("analysis") or "", updated=now_iso())
+                             analysis=out.get("analysis") or "", findings=out.get("findings") or [],
+                             updated=now_iso())
             else:
-                new_alert(d.name, kind, title, out.get("summary") or "", out.get("analysis") or "")
+                new_alert(d.name, kind, title, out.get("summary") or "", out.get("analysis") or "",
+                          findings=out.get("findings") or [])
         if verdict == "problems":
             return "ok"                               # the organizer decides; the next review comes on schedule
         return verdict if verdict != "stuck" or out.get("certain") else "unsure"
@@ -1354,13 +1390,27 @@ class Watchdog:
 
     def fix(self, al: dict, d: Path, text: str) -> None:
         self.begin_task()
+        finding_id = (al.get("reply") or {}).get("finding_id")
         try:
             update_alert(al["id"], status="fixing")
+            if finding_id:
+                update_finding_status(al["id"], finding_id, "fixing")
             self.pause_review_schedule()
             st = stats()
             stats(upgrades=st["upgrades"] + 1, upgrading=True)   # the screen shows "Self-upgrade #n" while it works
             try:
                 self._fix(al, d, text)
+            except Exception:
+                if finding_id:
+                    update_finding_status(al["id"], finding_id, "failed")
+                raise
+            else:
+                if finding_id:
+                    current = _json(alert_path(al["id"])) or {}
+                    selected = next((f for f in current.get("findings") or []
+                                     if f.get("id") == finding_id), None)
+                    if current.get("status") == "closed" and selected and selected.get("status") == "fixing":
+                        update_finding_status(al["id"], finding_id, "failed")
             finally:
                 stats(upgrading=False)
         finally:
@@ -1368,6 +1418,17 @@ class Watchdog:
             self.resume_review_schedule()
 
     def _fix(self, al: dict, d: Path, text: str) -> None:
+        finding_id = (al.get("reply") or {}).get("finding_id")
+        finding = next((f for f in al.get("findings") or []
+                        if isinstance(f, dict) and f.get("id") == finding_id), None) if finding_id else None
+        if finding_id and finding is None:
+            message = "The selected watchdog finding is missing; no code changes were made."
+            update_alert(al["id"], status="closed", result=message)
+            new_alert(d.name, "failed", "Self-upgrade cancelled: finding missing", message, message,
+                      run_active=_running(d), can_resume=bool([s for s in saves(d) if s["complete"]]))
+            return
+        finding_title = finding.get("title", "") if finding else al["title"]
+        finding_description = finding.get("description", "") if finding else al["analysis"]
         dirty = _upgrade_worktree_error(ROOT)
         if dirty:
             update_alert(al["id"], status="closed", result=dirty)
@@ -1404,7 +1465,7 @@ class Watchdog:
         state = {"originals": {}, "changed": set(), "tests_run": False, "tests_passed": False}
         current_packet = packet(d, self.a.interval * 60, self.prev.get(d.name))
         out = run_copilot(FIX_PROMPT.format(run_id=d.name, packet=json.dumps(current_packet, indent=2, default=str),
-                                            title=al["title"], analysis=al["analysis"],
+                                            finding_title=finding_title, finding_description=finding_description,
                                             text=text or "(no extra instructions)"),
                           self.a.model, edits=True, state=state, max_turns=COPILOT_FIX_TURNS,
                           timeout_seconds=COPILOT_REQUEST_TIMEOUT_SECONDS)
@@ -1452,6 +1513,8 @@ class Watchdog:
         out["report"] = (out.get("report") or "") + f"\n\nCommitted on the current branch as `{commit}`."
         if state.get("submodule_commits"):
             out["report"] += "\n\nSubmodule commits are local and must be published before the parent commit."
+        if finding_id:
+            update_finding_status(al["id"], finding_id, "fixed")
         restart = bool(out.get("restart"))
         how = "start a fresh run (new run number)" if restart else "continue this run from its save"
         title = f"Fix ready: {'restart' if restart else 'continue'} the run?"

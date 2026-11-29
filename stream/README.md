@@ -55,9 +55,11 @@ Use the monitor page on the same PC (`http://127.0.0.1:8730`) to respond:
   interval starts when it finishes; an upgrade or approval in progress must finish first. The tab shows the countdown,
   configured model, and the last review's SDK-reported AI credits and model. The next review's cost is not known in advance.
 - **Let it run:** the alert closes and the bot carries on.
-- **Fix it (+ instructions):** the bot saves and stops. Copilot gets read/search tools plus narrowly scoped edit and
-  test tools (no shell, Git, secrets, game/server or run-folder access). It can edit only `bots/`, `tests/` and
-  `docs/`, must pass a targeted test run, and the watchdog commits the change on the current branch. If the required
+- **Fix this problem (+ instructions):** each finding has its own description and button. Selecting one immediately
+  marks every other finding in that review "Not selected" and removes its button. The bot saves and stops. Copilot
+  gets only the selected finding's plan, plus read/search tools and narrowly scoped edit and test tools (no shell,
+  Git, secrets, game/server or run-folder access). It can edit only `bots/`, `tests/` and `docs/`, must pass a
+  targeted test run, and the watchdog commits the change on the current branch. If the required
   change exceeds the approved plan, Copilot's uncommitted changes are discarded and the monitor asks for approval.
   Its `read_file` tool can read 1-based inclusive line ranges (up to 500 lines and 50,000 characters at a time),
   so it can inspect sections beyond the beginning of long files without expanding its access.

@@ -44,6 +44,9 @@ def test_monitor_upgrade_render_preserves_details_and_drafts():
     assert 'openDetails.has(detail.dataset.upgradeDetail)' in html
     assert 'textarea.upgrade-reply' in html
     assert 'replyDrafts.get(replyId)' in html
+    assert 'data-finding="${esc(findingId)}"' in html
+    assert 'not_selected: "Not selected"' in html
+    assert 'findingStatus === "open"' in html
     assert 'signature === upgradesSignature' in html
     assert 'window.scrollTo({ top: pageScroll' in html
     assert 'replacement.focus({ preventScroll: true })' in html
@@ -108,6 +111,65 @@ def test_monitor_lists_upgrade_reports_and_records_organizer_replies(tmp_path):
         try:
             urlopen(duplicate)
             assert False, "a report must only be answered once"
+        except HTTPError as exc:
+            assert exc.code == 409
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
+
+
+def test_fixing_one_finding_marks_others_not_selected(tmp_path):
+    from http.server import ThreadingHTTPServer
+    from threading import Thread
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    from arena.monitor import Runs, _handler
+
+    alerts = tmp_path / "watch" / "alerts"
+    alerts.mkdir(parents=True)
+    alert = {
+        "id": "20261129-120000-ab12",
+        "created": "2026-11-29T12:00:00+00:00",
+        "run_id": "20261118-120000-abcdef",
+        "kind": "problems",
+        "title": "Several problems",
+        "summary": "The run has two issues.",
+        "analysis": "",
+        "findings": [
+            {"id": "finding-1", "title": "Power shortage", "description": "Power evidence.", "status": "open"},
+            {"id": "finding-2", "title": "Idle labs", "description": "Research evidence.", "status": "open"},
+        ],
+        "status": "open",
+        "reply": None,
+    }
+    (alerts / f"{alert['id']}.json").write_text(json.dumps(alert), encoding="utf-8")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(Runs(tmp_path)))
+    worker = Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    url = f"http://127.0.0.1:{server.server_port}/api/upgrades/{alert['id']}/reply"
+    headers = {"Content-Type": "application/json", "X-Arena-Monitor": "1"}
+    try:
+        missing = Request(url, data=b'{"decision":"fix"}', headers=headers, method="POST")
+        try:
+            urlopen(missing)
+            assert False, "a finding must be selected for a fix"
+        except HTTPError as exc:
+            assert exc.code == 400
+
+        request = Request(url, data=b'{"decision":"fix","finding_id":"finding-1","text":"Fix power only."}',
+                          headers=headers, method="POST")
+        with urlopen(request) as response:
+            replied = json.loads(response.read())
+        assert replied["reply"]["finding_id"] == "finding-1"
+        assert [f["status"] for f in replied["findings"]] == ["selected", "not_selected"]
+
+        duplicate = Request(url, data=b'{"decision":"fix","finding_id":"finding-2"}',
+                            headers=headers, method="POST")
+        try:
+            urlopen(duplicate)
+            assert False, "a review can select only one finding"
         except HTTPError as exc:
             assert exc.code == 409
     finally:

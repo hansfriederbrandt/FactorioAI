@@ -45,6 +45,7 @@ SCREENS = Path(__file__).with_name("screens.html")      # full-screen stream car
 RUN_ID = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 TAIL_BYTES = 400_000
 WATCHDOG_TOKEN = Path(__file__).resolve().parent.parent / "secrets" / "phone_token"
+UPGRADE_REPLY_LOCK = threading.Lock()
 
 
 def watchdog_request(runs: "Runs", method: str, path: str) -> tuple[int, dict]:
@@ -657,27 +658,53 @@ def _handler(runs: Runs):
                     body = json.loads(self.rfile.read(n) or b"{}")
                 except (ValueError, json.JSONDecodeError):
                     return self._send(400, b'{"error":"body must be JSON"}', "application/json")
+                if not isinstance(body, dict):
+                    return self._send(400, b'{"error":"body must be a JSON object"}', "application/json")
                 decision = body.get("decision")
                 if decision not in ("fix", "run"):
                     return self._send(400, b'{"error":"decision is fix or run"}', "application/json")
+                finding_id = body.get("finding_id")
+                if finding_id is not None and (decision != "fix" or not isinstance(finding_id, str)
+                                               or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", finding_id)):
+                    return self._send(400, b'{"error":"invalid finding_id"}', "application/json")
                 folder = runs.root / "watch" / "alerts"
                 alert_path = folder / f"{upgrade_reply.group(1)}.json"
-                alert = _json(alert_path)
-                if not alert:
-                    return self._send(404, b'{"error":"no such upgrade"}', "application/json")
-                if alert.get("status") != "open":
-                    return self._send(409, json.dumps({"error": f"already {alert.get('status')}"}).encode(),
-                                      "application/json")
-                alert.update(status="answered", reply={
-                    "decision": decision, "text": str(body.get("text") or "")[:4000],
-                    "at": datetime.now().astimezone().isoformat(timespec="seconds"),
-                })
-                temp_path = alert_path.with_suffix(".tmp")
-                try:
-                    temp_path.write_text(json.dumps(alert, indent=2), encoding="utf-8")
-                    temp_path.replace(alert_path)
-                except OSError as exc:
-                    return self._send(500, json.dumps({"error": str(exc)[:200]}).encode(), "application/json")
+                with UPGRADE_REPLY_LOCK:
+                    alert = _json(alert_path)
+                    if not alert:
+                        return self._send(404, b'{"error":"no such upgrade"}', "application/json")
+                    if alert.get("status") != "open":
+                        return self._send(409, json.dumps({"error": f"already {alert.get('status')}"}).encode(),
+                                          "application/json")
+                    findings = alert.get("findings")
+                    if decision == "fix" and findings:
+                        if finding_id is None:
+                            return self._send(400, b'{"error":"finding_id is required"}', "application/json")
+                        selected = next((f for f in findings
+                                         if isinstance(f, dict) and f.get("id") == finding_id), None)
+                        if selected is None:
+                            return self._send(404, b'{"error":"no such finding"}', "application/json")
+                        if selected.get("status", "open") != "open":
+                            return self._send(409, b'{"error":"finding is no longer available"}',
+                                              "application/json")
+                        for finding in findings:
+                            if isinstance(finding, dict):
+                                finding["status"] = "selected" if finding is selected else "not_selected"
+                    elif finding_id is not None:
+                        return self._send(404, b'{"error":"no such finding"}', "application/json")
+                    reply = {
+                        "decision": decision, "text": str(body.get("text") or "")[:4000],
+                        "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                    }
+                    if finding_id is not None:
+                        reply["finding_id"] = finding_id
+                    alert.update(status="answered", reply=reply)
+                    temp_path = alert_path.with_suffix(".tmp")
+                    try:
+                        temp_path.write_text(json.dumps(alert, indent=2), encoding="utf-8")
+                        temp_path.replace(alert_path)
+                    except OSError as exc:
+                        return self._send(500, json.dumps({"error": str(exc)[:200]}).encode(), "application/json")
                 return self._send(200, json.dumps(alert).encode(), "application/json")
             d = runs.find(m.group(1)) if m else None
             if d is None:

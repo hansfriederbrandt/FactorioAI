@@ -4,9 +4,10 @@ An AI that plays Factorio on its own, from an empty inventory toward a rocket la
 **"AI Attempts to Beat Factorio"**. No human touches the game. The AI never sees the screen: it reads the map as
 text, plans, builds through a game API and repairs its own factory.
 
-When it gets truly stuck, the watchdog reviews the run with Copilot and posts its analysis in the local monitor.
-The organizer approves any code fix there; Copilot uses restricted tools, runs tests, and the watchdog commits the
-change on the current branch. The run then continues from its save or restarts, whichever makes for steadier progress.
+The watchdog reviews the run with Copilot and shows each problem separately in the local monitor. The organizer can
+approve one problem for a self-upgrade; other findings from that review are marked "Not selected." Copilot uses
+restricted tools, runs tests, and the watchdog commits the change on the current branch. The run then continues
+from its save or restarts, whichever makes for steadier progress.
 
 ## How it plays
 

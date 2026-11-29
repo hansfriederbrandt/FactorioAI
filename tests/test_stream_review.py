@@ -599,7 +599,10 @@ def test_manual_review_updates_open_report_and_resets_schedule(tmp_path, monkeyp
     def copilot(*_args, state, **_kwargs):
         state["usage"] = {"credits": 0.125, "models": {"model-used": 2}, "api_calls": 2}
         return {"verdict": "problems", "certain": True, "title": "Issue", "summary": "Still stuck",
-                "analysis": "Evidence", "improvements": []}
+                "analysis": "Overall review", "findings": [
+                    {"title": "Power shortage", "description": "Power evidence and fix plan."},
+                    {"title": "Idle labs", "description": "Research evidence and fix plan."},
+                ], "improvements": []}
 
     monkeypatch.setattr(w, "run_copilot", copilot)
     dog = w.Watchdog(SimpleNamespace(now=False, interval=20, unsure_interval=5, model="fusion"))
@@ -612,6 +615,10 @@ def test_manual_review_updates_open_report_and_resets_schedule(tmp_path, monkeyp
     assert dog.next_check == 2200
     assert updates[0][0] == "existing"
     assert updates[0][1]["summary"] == "Still stuck"
+    assert [(f["id"], f["title"], f["status"]) for f in updates[0][1]["findings"]] == [
+        ("finding-1", "Power shortage", "open"),
+        ("finding-2", "Idle labs", "open"),
+    ]
     status = w.status_body(dog.runs, dog)
     assert status["model"] == "fusion"
     assert status["last_review_usage"]["credits"] == 0.125
@@ -816,8 +823,10 @@ def test_self_upgrade_pipeline_commits_edits_and_creates_resume_alert(tmp_path, 
     monkeypatch.setattr(w, "log", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(w, "update_alert", lambda aid, **changes: alert_updates.append((aid, changes)))
     monkeypatch.setattr(w, "new_alert", lambda *_args, **details: alerts.append((_args, details)))
+    prompts = []
 
-    def fake_run_copilot(_prompt, _model, edits=None, state=None, **_kwargs):
+    def fake_run_copilot(prompt, _model, edits=None, state=None, **_kwargs):
+        prompts.append(prompt)
         handlers = w._copilot_tool_handlers(tmp_path, True, state)
         handlers["replace_text"]({
             "path": "bots/brain/crew.py",
@@ -853,10 +862,19 @@ def test_self_upgrade_pipeline_commits_edits_and_creates_resume_alert(tmp_path, 
         "id": "upgrade-alert",
         "run_id": run_dir.name,
         "title": "Copper lab gate",
-        "analysis": "The gate is missing.",
+        "analysis": "Whole review: includes multiple unrelated problems.",
+        "findings": [
+            {"id": "finding-1", "title": "Copper lab gate", "description": "The gate is missing."},
+            {"id": "finding-2", "title": "Power shortage", "description": "Power margin is low."},
+        ],
+        "reply": {"finding_id": "finding-1"},
     }
     dog._fix(alert, run_dir, "")
 
+    assert "Copper lab gate" in prompts[0]
+    assert "The gate is missing." in prompts[0]
+    assert "Power shortage" not in prompts[0]
+    assert "Whole review" not in prompts[0]
     assert set(git("show", "--format=", "--name-only", "HEAD").stdout.splitlines()) == {
         "bots/brain/crew.py",
         "tests/test_copper_lab_gate.py",
