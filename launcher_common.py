@@ -240,14 +240,20 @@ def wait_for_monitor(process: subprocess.Popen, url: str) -> bool:
     deadline = time.monotonic() + 5 * 60
     while process.poll() is None and time.monotonic() < deadline:
         try:
-            with urlopen(url, timeout=2) as response:
+            with urlopen(f"{url.rstrip('/')}/api/overlay/latest", timeout=2) as response:
                 if response.status == 200:
-                    webbrowser.open(url)
-                    print(f"Monitor opened in browser: {url}")
-                    return True
-                time.sleep(2)
+                    run = json.loads(response.read())
+                    live = run.get("live") or {}
+                    run_id = run.get("id")
+                    if (run_id and live.get("status") == "playing"
+                            and not run.get("stale") and not run.get("finished")):
+                        monitor_url = f"{url.rstrip('/')}#{run_id}"
+                        webbrowser.open(monitor_url)
+                        print(f"Monitor opened in browser: {monitor_url}")
+                        return True
         except (HTTPError, URLError, TimeoutError, OSError):
-            time.sleep(2)
+            pass
+        time.sleep(2)
     if process.poll() is None:
-        print(f"Monitor is not reachable yet. Open it in your browser when the run starts: {url}")
+        print(f"No active game was detected yet. Open the monitor when the run starts: {url}")
     return False

@@ -50,6 +50,42 @@ def test_launcher_resolves_the_system_python():
     assert executable
 
 
+def test_monitor_waits_for_a_playing_game_and_opens_that_run(monkeypatch, capsys):
+    import json
+
+    import launcher_common
+
+    responses = iter([
+        {"id": "20261128-120000-abcdef", "live": {"status": "starting"}, "stale": False, "finished": False},
+        {"id": "20261129-120000-abcdef", "live": {"status": "playing"}, "stale": False, "finished": False},
+    ])
+    opened = []
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def read(self):
+            return json.dumps(next(responses)).encode()
+
+    urls = []
+    monkeypatch.setattr(launcher_common, "urlopen", lambda url, **_kwargs: urls.append(url) or Response())
+    monkeypatch.setattr(launcher_common.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(launcher_common.time, "monotonic", lambda: 0)
+    monkeypatch.setattr("webbrowser.open", lambda url: opened.append(url) or True)
+    process = type("Process", (), {"poll": lambda _self: None})()
+
+    assert launcher_common.wait_for_monitor(process, "http://127.0.0.1:8730/")
+    assert urls == ["http://127.0.0.1:8730/api/overlay/latest"] * 2
+    assert opened == ["http://127.0.0.1:8730#20261129-120000-abcdef"]
+    assert "Monitor opened in browser" in capsys.readouterr().out
+
+
 def test_standalone_watchdog_accepts_interval():
     args = start_watchdog_script.build_parser().parse_args([
         "--watchdog-check-minutes", "10",
