@@ -320,11 +320,26 @@ def next_step(crew, science: dict, power: dict, path: list[str]) -> dict | None:
     """The rocket book: the one goal that moves the earliest unfinished part of the road (None: let it run)."""
     kn, base = crew.kn, crew.base
     researched = kn.researched
-    if not base.of("steam_power") or not base.of("labs"):
-        return None                                   # the opening book's job
+    if not base.of("steam_power"):
+        return {"do": "build", "module": "steam_power", "engines": 1}
     # power before anything else: every machine stalls on a short network, so it is fixed ahead of building
     if power["headroom_kw"] < POWER_RESERVE_KW:
         return {"do": "build", "module": "steam_power", "engines": 2}
+    if not base.of("labs"):
+        return {"do": "build", "module": "labs", "count": 2}
+    # A research goal is not executable while iron or copper is at zero stock with measured use above made.
+    # Repair the plate chain before advancing a technology or workshop plan.
+    items = (getattr(crew.w, "stats", None) or {}).get("items") or {}
+    inventory = getattr(crew.w, "inventory", None) or {}
+    for item, ore in (("iron-plate", "iron-ore"), ("copper-plate", "copper-ore")):
+        row = items.get(item) or {}
+        made = float(row.get("made_per_min") or 0)
+        used = float(row.get("used_per_min") or 0)
+        if used > made and float(inventory.get(item, 0) or 0) <= 0:
+            from .supply import supply_goal
+            goal = supply_goal(crew, item, used - made, headroom=1.3)
+            if goal is not None:
+                return goal
     # electric furnaces right after blue science (docs/hybrid-plan.md, section 5): the coal-fed smelters are then
     # swapped one by one (assess.electric_swap_alerts) and the coal hauling ends
     amp = electric_smelting_step(crew, science)

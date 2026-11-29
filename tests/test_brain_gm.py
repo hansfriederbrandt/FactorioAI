@@ -365,7 +365,8 @@ def test_coal_deficit_is_an_alert_and_the_supervisor_answers_it_once():
     crew.w.stats = {"items": {"coal": {"made_per_min": 40.0, "used_per_min": 20.0}}}
     coal.health = {"working": 2}
     sup.tick(crew, force=True)
-    assert sup.alerts == [] and not sup.answered                # gone: forgotten, so it is answered again later
+    assert not any(a["key"] == "coal-deficit" for a in sup.alerts)
+    assert not sup.answered                                      # gone: forgotten, so it is answered again later
 
 
 def test_a_goal_pauses_only_at_a_safe_point():
@@ -390,6 +391,8 @@ def test_ai_assessor_amends_the_plan_in_the_background():
     from brain.assess import Supervisor
     crew = _crew()
     crew.w.steps, crew.w.activity = [], "crafting"
+    crew.w.research = {"current": "automation", "queue": {}}
+    crew.base.add(Site("labs", {"count": 2}, (5, 5)))
     mine = _mine(crew, "iron-ore", "iron-plate")
 
     class Assessor:

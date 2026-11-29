@@ -119,6 +119,34 @@ def test_research_without_labs_builds_the_labs_first():
     assert built == [{"do": "build", "module": "labs", "count": 2}]
 
 
+def test_missing_labs_get_a_lab_build_before_any_research():
+    from brain.assess import labs_idle_fix
+
+    crew, w, minute = _crew()
+    w.research = {"current": None, "queue": {}}
+    assert labs_idle_fix(crew) == {"do": "build", "module": "labs", "count": 2,
+                                   "reflex": "rules:labs-missing"}
+
+
+def test_plate_gate_supplies_a_plate_before_a_lab_or_research_goal():
+    from brain import supply
+    from brain.roadmap import next_step
+
+    crew, w, minute = _crew()
+    crew.base.add(Site("steam_power", {"engines": 1}, (9, 9)))
+    crew.base.add(Site("labs", {"count": 2}, (0, 0)))
+    w.inventory = {"iron-plate": 0}
+    w.stats = {"items": {"iron-plate": {"made_per_min": 3.1, "used_per_min": 14.1}}}
+    supply_goal = supply.supply_goal
+    supply.supply_goal = lambda crew, item, short, headroom=1.3: {
+        "do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 2}
+    try:
+        goal = next_step(crew, {}, {"headroom_kw": 6000}, ["automation"])
+    finally:
+        supply.supply_goal = supply_goal
+    assert goal["module"] == "burner_mine" and goal["resource"] == "iron-ore"
+
+
 def test_labs_first_builds_their_power_first_when_there_is_none():
     crew, w, minute = _crew()
     built = []

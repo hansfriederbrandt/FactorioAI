@@ -184,10 +184,13 @@ def coal_belts_ready(kn) -> bool:
 
 
 def labs_idle_fix(crew) -> dict | None:
-    """A rule-floor fix for idle labs: queue the next useful technology, or the opening blocker if it is
-    research. This closes the gap before the assessor has to wait for the foreman's patrol."""
+    """A rule-floor fix for idle or missing labs: build the opening lab pair first, queue technology once
+    a lab exists, or use the opening blocker as the fallback. This closes the impossible research state before
+    the assessor has to wait for the foreman's patrol."""
     base, w = crew.base, crew.w
-    if not base.of("labs") or (w.research or {}).get("current"):
+    if not base.of("labs"):
+        return {"do": "build", "module": "labs", "count": 2, "reflex": "rules:labs-missing"}
+    if (w.research or {}).get("current"):
         return None
     tech = crew.next_research()
     if tech:
@@ -1050,7 +1053,11 @@ def detect(crew) -> list[dict]:
         out.append({"level": "urgent", "key": f"labs-feed-{lab.id if lab else 0}",
                     "what": "labs wait for science packs that are on hand or in chests: taken to them now",
                     "fix": {"do": "feed", "site": lab.id if lab else None, "item": "automation-science-pack"}})
-    if base.of("labs") and not (w.research or {}).get("current"):
+    if not base.of("labs"):
+        out.append({"level": "urgent", "key": "labs-missing",
+                    "what": "research cannot start because the base has no labs",
+                    "fix": labs_idle_fix(crew)})
+    elif not (w.research or {}).get("current"):
         fix = labs_idle_fix(crew)
         out.append({"level": "urgent", "key": "labs-idle",
                     "what": "the labs have nothing to research",
