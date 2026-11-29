@@ -82,7 +82,8 @@ locally, including a separate Atlas commit and the parent repository's updated s
 does not push automatically. Check out a branch in `bots/atlas` before an Atlas self-upgrade. To share such fixes,
 publish the Atlas commit to the fork before publishing the parent commit.
 Run `python .\stop_bot.py` to request a saved stop, or add `--force` to terminate the bot immediately
-without guaranteeing a save. The watchdog remains running.
+without guaranteeing a save. A saved stop cancels in-flight Copilot requests before closing their clients.
+The watchdog remains running.
 Run `python .\stop_all.py` to stop both; it waits for the bot to finish saving and for watchdog work to finish.
 Use `python .\stop_all.py --force` to stop both immediately without waiting for a save or active watchdog work.
 An interrupted self-upgrade may leave incomplete edits or Git state that requires inspection before retrying.

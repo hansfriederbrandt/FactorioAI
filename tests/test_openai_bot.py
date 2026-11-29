@@ -390,6 +390,75 @@ def test_copilot_adapter_uses_default_home_and_signed_in_user(monkeypatch):
         adapter.close()
 
 
+@pytest.mark.parametrize("abort_fails", [False, True])
+def test_copilot_close_aborts_active_request_before_stopping_client(monkeypatch, caplog, abort_fails):
+    from concurrent.futures import ThreadPoolExecutor, CancelledError
+    import threading
+
+    started = threading.Event()
+    events = []
+
+    class FakeSession:
+        session_id = "session"
+
+        def on(self, handler):
+            return lambda: events.append("unsubscribe")
+
+        async def send_and_wait(self, prompt, timeout):
+            started.set()
+            await asyncio.Event().wait()
+
+        async def abort(self):
+            events.append("abort")
+            if abort_fails:
+                raise RuntimeError("abort failed")
+
+        async def disconnect(self):
+            events.append("disconnect")
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def start(self):
+            pass
+
+        async def create_session(self, **kwargs):
+            return FakeSession()
+
+        async def delete_session(self, session_id):
+            events.append("delete")
+
+        async def stop(self):
+            events.append("stop")
+
+    copilot = ModuleType("copilot")
+    copilot.__path__ = []
+    copilot.CopilotClient = FakeClient
+    copilot.RuntimeConnection = type("RuntimeConnection", (), {"for_default": staticmethod(lambda **kwargs: None)})
+    copilot.ToolSet = type("ToolSet", (), {"add_custom": lambda self, name: self})
+    tools = ModuleType("copilot.tools")
+    tools.Tool = type("Tool", (), {})
+    tools.ToolResult = type("ToolResult", (), {})
+    monkeypatch.setitem(sys.modules, "copilot", copilot)
+    monkeypatch.setitem(sys.modules, "copilot.tools", tools)
+
+    adapter = openai_bot.CopilotAdapter()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(adapter.create, model="test", messages=[{"role": "user", "content": "test"}])
+        assert started.wait(timeout=5)
+        adapter.close()
+        with pytest.raises(RuntimeError if abort_fails else CancelledError):
+            future.result(timeout=5)
+    assert events == ["abort", "unsubscribe", "disconnect", "delete", "stop"]
+    if abort_fails:
+        assert "Copilot request cleanup failed: abort failed" in caplog.text
+    assert not adapter._thread.is_alive()
+    adapter.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        adapter.create(model="test", messages=[])
+
+
 def test_all_capability_task_has_usable_tool_schemas():
     task = {
         "title": "Freeplay",

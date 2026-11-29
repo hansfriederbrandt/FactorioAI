@@ -47,6 +47,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import re
 import sys
@@ -282,6 +283,8 @@ class CopilotAdapter:
         self._thread = threading.Thread(target=self._serve_loop, name="copilot-sdk", daemon=True)
         self._thread.start()
         self._closed = False
+        self._submit_lock = threading.Lock()
+        self._requests: set[asyncio.Task] = set()
         try:
             self._submit(self._client.start())
         except Exception:
@@ -296,10 +299,21 @@ class CopilotAdapter:
         self._loop.close()
 
     def _submit(self, awaitable):
-        if self._closed:
-            raise RuntimeError("Copilot client is closed")
-        future = asyncio.run_coroutine_threadsafe(awaitable, self._loop)
+        with self._submit_lock:
+            if self._closed:
+                awaitable.close()
+                raise RuntimeError("Copilot client is closed")
+            future = asyncio.run_coroutine_threadsafe(awaitable, self._loop)
         return future.result()
+
+    async def _tracked_create(self, *args):
+        task = asyncio.current_task()
+        assert task is not None
+        self._requests.add(task)
+        try:
+            return await self._create(*args)
+        finally:
+            self._requests.remove(task)
 
     def _record_usage(self, event, requested_model: str) -> None:
         event_type = getattr(event, "type", None)
@@ -352,20 +366,31 @@ class CopilotAdapter:
         with self._usage_lock:
             self._requested_model = model
         unsubscribe = session.on(lambda event: self._record_usage(event, model))
+        cancelled = False
         try:
             send_kwargs = {"timeout": timeout_seconds}
             response = await session.send_and_wait(prompt, **send_kwargs)
             content = getattr(getattr(response, "data", None), "content", None) or ""
+        except asyncio.CancelledError:
+            cancelled = True
+            await asyncio.wait_for(session.abort(), timeout=5)
+            raise
         finally:
             unsubscribe()
             try:
-                await session.disconnect()
-            except RuntimeError:
-                pass
+                if cancelled:
+                    await asyncio.wait_for(session.disconnect(), timeout=5)
+                else:
+                    await session.disconnect()
+            except (RuntimeError, TimeoutError):
+                logging.getLogger(__name__).exception("Could not disconnect the Copilot session")
             try:
-                await self._client.delete_session(session.session_id)
-            except RuntimeError:
-                pass
+                if cancelled:
+                    await asyncio.wait_for(self._client.delete_session(session.session_id), timeout=5)
+                else:
+                    await self._client.delete_session(session.session_id)
+            except (RuntimeError, TimeoutError):
+                logging.getLogger(__name__).exception("Could not delete the Copilot session")
         tool_calls = [
             SimpleNamespace(
                 id=call.id,
@@ -402,21 +427,32 @@ class CopilotAdapter:
         if response_format is not None:
             if not isinstance(response_format, dict) or response_format.get("type") != "json_object":
                 raise ValueError("Copilot response_format must be {'type': 'json_object'}")
-        return self._submit(self._create(
+        return self._submit(self._tracked_create(
             model, messages, list(tools), bool(extra.get("parallel_tool_calls", True)),
             float(timeout_seconds), response_format))
 
+    async def _shutdown(self) -> None:
+        requests = list(self._requests)
+        for task in requests:
+            task.cancel()
+        if requests:
+            results = await asyncio.gather(*requests, return_exceptions=True)
+            for result in results:
+                if isinstance(result, Exception):
+                    logging.getLogger(__name__).error("Copilot request cleanup failed: %s", result)
+        await self._client.stop()
+
     def close(self) -> None:
-        if self._closed:
-            return
-        try:
-            self._submit(self._client.stop())
-        except (RuntimeError, TimeoutError):
-            pass
-        finally:
+        with self._submit_lock:
+            if self._closed:
+                return
             self._closed = True
+            future = asyncio.run_coroutine_threadsafe(self._shutdown(), self._loop)
+        try:
+            future.result()
+        finally:
             self._loop.call_soon_threadsafe(self._loop.stop)
-            self._thread.join(timeout=15)
+            self._thread.join()
 
 
 @dataclass

@@ -44,7 +44,8 @@ from .world import BuildError, FreeWorld, Preempted  # noqa: E402
 def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, replan_minutes: float = 8.0,
          stop_minutes_left: float = 0.3, telemetry_dir=None, designer=None, placer: str = "fallback",
          assessor=None, fixer=None, chiplets=None, saver=None, resume_from: str | None = None,
-         autosave_minutes: float = 20.0, overseer=None, daily_cap: float | None = None) -> dict:
+         autosave_minutes: float = 20.0, overseer=None, daily_cap: float | None = None,
+         shutdown_models=None) -> dict:
     """telemetry_dir: where to write bot_live.json and bot_events.jsonl for the monitor page (usually the
     run's own log folder); None writes nothing. Every factory design's terrain is saved in its chiplets/
     folder, as cases for the chiplet bench.
@@ -61,6 +62,7 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
     arena (local-run --resume).
     overseer: an overseer.Overseer: every few game minutes a deep-thinking model reads everything and gives
     orders that run before anything else (None: no overseer).
+    shutdown_models: optional cleanup for model clients owned by the caller, invoked after the main loop stops.
     daily_cap: dollars a day for every model part of every bot process on this machine (spend.py; None: the
     default, $FACTORIOAI_DAILY_CAP or spend.DAILY_CAP; 0: no daily cap). Past 75% the expensive parts slow
     down, past 100% every part plays on its rules; the run itself goes on."""
@@ -601,6 +603,16 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
         sup.close()
+        if shutdown_models is not None:
+            try:
+                shutdown_models()
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
+                sup.close(wait=True)
+                if designer is not None:
+                    factory.close()
+                if chiplets is not None:
+                    chiplets.close()
         world.enter("end")
         tel.set(status="ending", current_goal=None)
         world.doing("run ending: waiting for the score")

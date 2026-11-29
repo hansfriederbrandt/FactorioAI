@@ -12,6 +12,72 @@ def free_everywhere(t):
     return True
 
 
+def test_brain_cleans_up_model_clients_when_loop_fails(monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    import brain.bot as bot
+
+    events = []
+
+    class FakeWorld:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def now_tick(self):
+            return 0
+
+        def observe(self, radius):
+            raise RuntimeError("observation failed")
+
+        def enter(self, phase):
+            events.append(phase)
+
+        def doing(self, text):
+            pass
+
+    class FakeTelemetry:
+        def __init__(self, *_args):
+            pass
+
+        def bind(self, *args, **kwargs):
+            pass
+
+        def set(self, **kwargs):
+            pass
+
+        def event(self, *args, **kwargs):
+            pass
+
+    class FakeSupervisor:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def close(self, wait=False):
+            events.append(("workers", wait))
+
+    class FakeRealtimeRun:
+        @staticmethod
+        def wrap(run, speed):
+            return run
+
+    monkeypatch.setattr(bot, "RealtimeRun", FakeRealtimeRun)
+    monkeypatch.setattr(bot, "Knowledge", lambda catalog: object())
+    monkeypatch.setattr(bot, "FreeWorld", FakeWorld)
+    monkeypatch.setattr(bot, "Crew", lambda world, log: SimpleNamespace(overseer_plan_tick=0))
+    monkeypatch.setattr(bot, "Telemetry", FakeTelemetry)
+    monkeypatch.setattr(bot, "Supervisor", FakeSupervisor)
+    monkeypatch.setattr(bot, "MODULES", {
+        "factory": SimpleNamespace(),
+        "workshop": SimpleNamespace(),
+        "steam_power": SimpleNamespace(),
+    })
+
+    with pytest.raises(RuntimeError, match="observation failed"):
+        bot.play(object(), SimpleNamespace(catalog=lambda: {}), {}, log=lambda *args: None,
+                 shutdown_models=lambda: events.append("models"))
+    assert events == [("workers", False), "models", ("workers", True), "end"]
+
+
 def test_route_reuses_existing_poles():
     start, net = [(0, 0)], [(30, 0)]
     fresh = route_poles(start, net, set(), free_everywhere)

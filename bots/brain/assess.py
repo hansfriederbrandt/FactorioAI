@@ -1548,8 +1548,8 @@ class Supervisor:
         r, self.replan_reason = self.replan_reason, None
         return r
 
-    def close(self) -> None:
+    def close(self, wait: bool = False) -> None:
         if self.pool:
-            self.pool.shutdown(wait=False, cancel_futures=True)
+            self.pool.shutdown(wait=wait, cancel_futures=True)
         if self.overseer_pool:
-            self.overseer_pool.shutdown(wait=False, cancel_futures=True)
+            self.overseer_pool.shutdown(wait=wait, cancel_futures=True)

@@ -8,6 +8,7 @@ import logging
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from .config import load_settings
@@ -126,6 +127,14 @@ def cmd_local_run(args) -> None:
             url = start_monitor(s.runs_dir, args.monitor)
             if url:
                 print(f"monitor: {url}#{session.id}", flush=True)
+        copilot_clients = ExitStack()
+
+        def own_copilot(client):
+            if args.provider == "copilot":
+                client = getattr(client, "client", client)
+                copilot_clients.callback(client.close)
+            return client
+
         try:
             if args.watch:
                 port = (session.backend.info() if session.backend else {}).get("spectator_port_udp")
@@ -184,7 +193,7 @@ def cmd_local_run(args) -> None:
                         copilot_model if args.provider == "copilot" else "gpt-6.1-terra")
                     overseer_model = args.overseer_model or (
                         COPILOT_FUSION_MODEL if args.provider == "copilot" else "gpt-6.1-sol")
-                    strategist = LLMStrategist(openai_bot.make_client(args.provider, None, None), model,
+                    strategist = LLMStrategist(own_copilot(openai_bot.make_client(args.provider, None, None)), model,
                                                session.task.public(), max_cost_usd=max_cost,
                                                log=lambda *a: print(*a, flush=True))
                     if args.provider == "copilot":
@@ -197,6 +206,7 @@ def cmd_local_run(args) -> None:
                     designer = make_designer(args.designer_model or designer_model,
                                              None if args.designer_effort == "none" else args.designer_effort,
                                              args.designer_max_cost or max_cost, args.provider)
+                    own_copilot(designer.client)
                     print(f"factory chiplets: placer {args.placer}, designer {designer.model} "
                           f"(reasoning {designer.effort}), cost cap ${designer.max_cost}", flush=True)
                 assessor = None
@@ -205,7 +215,7 @@ def cmd_local_run(args) -> None:
                     from brain.assess import LLMAssessor  # type: ignore
                     from dotenv_lite import load_env  # type: ignore
                     load_env()
-                    assessor = LLMAssessor(openai_bot.make_client(args.provider, None, None), assessor_model,
+                    assessor = LLMAssessor(own_copilot(openai_bot.make_client(args.provider, None, None)), assessor_model,
                                            max_cost_usd=args.assessor_max_cost, log=lambda *a: print(*a, flush=True))
                     cap_text = "Copilot credits; USD cap unavailable" if args.provider == "copilot" else \
                         f"cost cap ${args.assessor_max_cost}"
@@ -216,7 +226,7 @@ def cmd_local_run(args) -> None:
                     from brain.fixer import LLMFixer  # type: ignore
                     from dotenv_lite import load_env  # type: ignore
                     load_env()
-                    fixer = LLMFixer(openai_bot.make_client(args.provider, None, None),
+                    fixer = LLMFixer(own_copilot(openai_bot.make_client(args.provider, None, None)),
                                      args.fixer_model or assessor_model, max_cost_usd=args.fixer_max_cost,
                                      log=lambda *a: print(*a, flush=True))
                     cap_text = "Copilot credits; USD cap unavailable" if args.provider == "copilot" else \
@@ -228,7 +238,7 @@ def cmd_local_run(args) -> None:
                     from brain.overseer import Overseer  # type: ignore
                     from dotenv_lite import load_env  # type: ignore
                     load_env()
-                    overseer = Overseer(openai_bot.make_client(args.provider, None, None), overseer_model,
+                    overseer = Overseer(own_copilot(openai_bot.make_client(args.provider, None, None)), overseer_model,
                                         effort=None if args.provider == "copilot" or args.overseer_effort == "none"
                                         else args.overseer_effort,
                                         period_min=args.overseer_minutes, max_cost_usd=args.overseer_max_cost,
@@ -247,6 +257,7 @@ def cmd_local_run(args) -> None:
                         designer = make_designer(args.designer_model or designer_model,
                                                  None if args.designer_effort == "none" else args.designer_effort,
                                                  args.designer_max_cost or max_cost, args.provider)
+                        own_copilot(designer.client)
                     chiplets = ChipletDesigner(designer, mode=args.designs, log=lambda *a: print(*a, flush=True))
                     placer = "llm"                        # factory floors: the designer first too
                     print(f"designs: {args.designs} (steam stations and factory floors drawn by {designer.model} "
@@ -258,7 +269,8 @@ def cmd_local_run(args) -> None:
                                     placer=placer, saver=saver,
                                     resume_from=(resume_save or "") if resume_id else None,
                                     autosave_minutes=args.autosave, overseer=overseer,
-                                    daily_cap=args.daily_max_cost)
+                                    daily_cap=args.daily_max_cost,
+                                    shutdown_models=copilot_clients.close if args.provider == "copilot" else None)
             elif args.bot == "atlas":
                 import os
                 from atlas.bot import play as atlas_play  # type: ignore
@@ -332,8 +344,11 @@ def cmd_local_run(args) -> None:
             else:
                 print("\nstopped (Ctrl+C)", flush=True)
         finally:
-            session.void("stopped_by_organizer")    # no-op once the run has finished
-            manager.stop()
+            try:
+                copilot_clients.close()
+            finally:
+                session.void("stopped_by_organizer")    # no-op once the run has finished
+                manager.stop()
 
 
 def _save_state(folder: Path, name: str | None) -> dict | None:

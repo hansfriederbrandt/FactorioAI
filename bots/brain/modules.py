@@ -1008,6 +1008,13 @@ class Factory(Module):
         self.placer = "fallback"             # with a designer: search | fallback | llm (see _design_at)
         self.case_dir = None                 # a Path: every design's terrain is saved there for the bench
 
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=True, cancel_futures=True)
+            self._pool = None
+            self._worker = None
+            self._worker_key = None
+
     # Bigger chains are split into factories that feed each other. Over 131 design attempts (runs of
     # 2026-11-25..27) layouts of 7 machines or fewer mostly routed, the failed ones had 14 (median), and single-
     # recipe factories routed 18 of 18: small blocks, belted together, instead of one big tangle.

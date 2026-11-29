@@ -294,6 +294,9 @@ class ChipletDesigner:
             if key not in self._jobs and key not in self._done:
                 self._jobs[key] = self._pool.submit(self._design_station, kn, e, library)
 
+    def close(self) -> None:
+        self._pool.shutdown(wait=True, cancel_futures=True)
+
     def station(self, kn, engines: int, library) -> dict:
         key = f"steam_power:{engines}"
         tpl = self._done.get(key)
