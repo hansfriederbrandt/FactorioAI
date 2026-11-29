@@ -80,6 +80,36 @@ def test_opening_book_measures_iron_and_caps_failed_burner_mines():
     assert s.plan(rep)["goals"][0] == {"do": "build", "module": "labs", "count": 2}
 
 
+def test_opening_book_sizes_iron_and_copper_plate_mines_from_the_live_gap():
+    from brain.brain import ScriptedStrategist
+
+    s = ScriptedStrategist()
+    rep = {
+        "base": [
+            {"kind": "burner_mine", "resource": "iron-ore", "count": 2},
+            {"kind": "burner_mine", "resource": "copper-ore", "count": 2},
+            {"kind": "burner_mine", "resource": "coal", "count": 2},
+            {"kind": "burner_mine", "resource": "stone", "count": 1},
+            {"kind": "steam_power", "count": 1},
+            {"kind": "labs", "count": 2},
+        ],
+        "researched": ["steam-power"],
+        "recent_results": [],
+        "research": {},
+        "production_per_min": {
+            "iron-plate": {"made": 3.2, "used": 14.1},
+            "copper-plate": {"made": 1.2, "used": 9.0},
+        },
+    }
+
+    assert s._measured_burner_plate_goal(rep, "iron-plate") == {
+        "do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 8,
+    }
+    assert s._measured_burner_plate_goal(rep, "copper-plate") == {
+        "do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 8,
+    }
+
+
 def test_llm_strategist_times_its_call_and_falls_back():
     from brain.brain import LLMStrategist
 

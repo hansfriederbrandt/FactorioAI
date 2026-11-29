@@ -285,11 +285,12 @@ class ScriptedStrategist:
         return sum(float(s.get("per_minute", 0)) for s in rep["base"] if s["kind"] == "factory" and s.get("item") == item)
 
     @staticmethod
-    def _measured_burner_iron_goal(rep: dict) -> dict:
-        """Size an opening iron mine from the live plate gap, not by repeated fixed row sizes."""
-        existing = ScriptedStrategist._count(rep, "burner_mine", resource="iron-ore")
+    def _measured_burner_plate_goal(rep: dict, plate: str) -> dict:
+        """Size an opening plate mine from the live gap, symmetrically for iron and copper."""
+        ore = {"iron-plate": "iron-ore", "copper-plate": "copper-ore"}[plate]
+        existing = ScriptedStrategist._count(rep, "burner_mine", resource=ore)
         made = used = 0.0
-        rate = (rep.get("production_per_min") or {}).get("iron-plate")
+        rate = (rep.get("production_per_min") or {}).get(plate)
         if isinstance(rate, dict):
             made = float(rate.get("made") or rate.get("made_per_min") or 0)
             used = float(rate.get("used") or rate.get("used_per_min") or 0)
@@ -297,14 +298,14 @@ class ScriptedStrategist:
             made = float(rate)
         items = ((rep.get("base_status") or {}).get("items") if isinstance(rep.get("base_status"), dict) else None)
         if isinstance(items, dict):
-            iron = items.get("iron-plate") or {}
-            if isinstance(iron, dict):
-                made = float(iron.get("made_per_min") or made)
-                used = float(iron.get("used_per_min") or used)
+            plate_status = items.get(plate) or {}
+            if isinstance(plate_status, dict):
+                made = float(plate_status.get("made_per_min") or made)
+                used = float(plate_status.get("used_per_min") or used)
         gap = max(0.0, used - made)
         desired = min(10, max(2, existing + math.ceil(gap * 1.30)))
         count = min(8, max(2, desired - existing))
-        return {"do": "build", "module": "burner_mine", "resource": "iron-ore", "count": count}
+        return {"do": "build", "module": "burner_mine", "resource": ore, "count": count}
 
     @staticmethod
     def _coal_constrained(rep: dict) -> bool:
@@ -370,21 +371,21 @@ class ScriptedStrategist:
             (self._count(rep, "burner_mine", resource="coal") >= 2,         # fuel from chests from the start
              {"do": "build", "module": "burner_mine", "resource": "coal", "count": 2}),
             (self._count(rep, "burner_mine", resource="iron-ore") >= 2,
-             self._measured_burner_iron_goal(rep)),
+             self._measured_burner_plate_goal(rep, "iron-plate")),
             (self._count(rep, "burner_mine", resource="stone") >= 1,
              {"do": "build", "module": "burner_mine", "resource": "stone", "count": 1}),
             (coal_constrained or self._count(rep, "burner_mine", resource="copper-ore") >= 2,
-             {"do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 2}),
+             self._measured_burner_plate_goal(rep, "copper-plate")),
             (self._count(rep, "burner_mine", resource="iron-ore") >= 5,
-             self._measured_burner_iron_goal(rep)),
+             self._measured_burner_plate_goal(rep, "iron-plate")),
             (self._count(rep, "steam_power") >= 1, {"do": "build", "module": "steam_power", "engines": 2}),
             (self._count(rep, "labs") >= 1, {"do": "build", "module": "labs", "count": 2}),
             ("automation" in done, {"do": "research", "tech": "automation"}),
             ("electric-mining-drill" in done, {"do": "research", "tech": "electric-mining-drill"}),
             (self._count(rep, "burner_mine", resource="copper-ore") >= 4,
-             {"do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 2}),
+             self._measured_burner_plate_goal(rep, "copper-plate")),
             (self._count(rep, "burner_mine", resource="iron-ore") >= 9,
-             {"do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 4}),
+             self._measured_burner_plate_goal(rep, "iron-plate")),
             ("logistics" in done, {"do": "research", "tech": "logistics"}),
             (self._rate(rep, "automation-science-pack") >= 6,
              {"do": "build", "module": "factory", "item": "automation-science-pack",
