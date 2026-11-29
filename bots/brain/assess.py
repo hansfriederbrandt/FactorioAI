@@ -32,7 +32,7 @@ from typing import Any
 from .belts import LINK_REACH
 
 FUELS = ("coal", "wood")
-CRITICAL = ("coal", "boiler", "power", "fuel", "pipe", "belt-foreign", "gap-", "labs-feed", "labs-topup",
+CRITICAL = ("coal", "boiler", "power", "fuel", "fuel-starved-", "pipe", "belt-foreign", "gap-", "labs-feed", "labs-topup",
             "labs-idle")   # keys the rule floor fixes itself
 SOON = ("rebuild-", "swap-", "ore-soon-", "trunk-", "modules-", "retire-", "headroom-", "scout-")  # keys it queues by itself without pausing the goal in hand (planned)
 FAR_LINK = "a link reaches"     # in a link failure: only the distance stopped it (Crew._link_port), a trunk fixes it
@@ -477,6 +477,15 @@ def fuel_alerts(crew) -> list[dict]:
     return out
 
 
+def starved_mine_fix(crew, b: dict, starved: list) -> dict | None:
+    """Feed a bounded coal load to one starving burner mine before adding more coal infrastructure."""
+    enough = b["net_per_min"] > 0 or b["stock"] >= 40 * len(starved)
+    if enough:
+        return {"do": "feed", "site": starved[0].id, "item": "coal", "count": 20}
+    return coal_fix(crew, max(-b["net_per_min"],
+                               2.25 * sum(int(s.params.get("count", 1)) for s in starved)))
+
+
 def rebuild_alerts(crew) -> list[dict]:
     """Hand-fed furnace rows whose coal strip is taken for good: the same row again where its coal belt fits
     (built with the belt from the start), then the old one comes down and its plate links follow. Feeding them by
@@ -836,7 +845,7 @@ def detect(crew) -> list[dict]:
         if dry:
             out.append({"level": "urgent", "key": f"coal-mine-{s.id}",
                         "what": f"coal mine site {s.id}: {dry} drill(s) out of fuel; coal production is stopping",
-                        "fix": {"do": "feed", "site": s.id, "item": "coal", "count": 10 * dry}})
+                        "fix": {"do": "feed", "site": s.id, "item": "coal", "count": 20}})
     for (x, y), n in list(crew.foreman.boiler_coal.items()):
         if n < 10:
             site = next((s for s in base.of("steam_power") if any(
@@ -913,13 +922,13 @@ def detect(crew) -> list[dict]:
                                              "count": n, "into": s.params.get("into", "chest")},
                                     "force": True}})
         else:
-            out.append({"level": "warn", "key": "fuel-starved-mines",
+            fix = starved_mine_fix(crew, b, starved)
+            out.append({"level": "urgent" if fix and fix["do"] == "feed" else "warn",
+                        "key": "fuel-starved-mines",
                         "what": f"{len(starved)} burner mine(s) out of fuel (sites {', '.join(str(s.id) for s in starved[:6])})"
-                                + (": hand-fed burners outgrew the foreman; replace them with electric_mine rows (coal "
-                                   "by belt)" if enough else ": more burners than the coal supply feeds"),
-                        "fix": ({"do": "feed", "site": starved[0].id, "item": "coal", "count": 20 * int(
-                            starved[0].params.get("count", 2))} if enough else coal_fix(crew, max(
-                            -b["net_per_min"], 2.25 * sum(int(s.params.get("count", 1)) for s in starved))))})
+                                + (": bounded hand feed first, then replace or grow supply" if fix and fix["do"] == "feed"
+                                   else ": more burners than the coal supply feeds"),
+                        "fix": fix})
 
     # belt links that keep failing: say why once, so nobody keeps asking for the same link
     for q in (crew.stuck_links() if hasattr(crew, "stuck_links") else []):

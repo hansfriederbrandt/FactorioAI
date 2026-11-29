@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from brain import belts
-from brain.assess import fuel_alerts
+from brain.assess import fuel_alerts, starved_mine_fix
 from brain.crew import Crew
 from brain.modules import ElectricMine, Site
 from brain.world import BuildError
@@ -104,6 +104,14 @@ def test_smelters_out_of_fuel_raise_the_alert_that_fixes_the_cause():
     assert dry["module"] == "outpost" and dry["resource"] == "coal" and dry["near_base"]
     assert alerts["fuel-site-22"]["fix"]["do"] == "feed"
     assert all(a["level"] == "urgent" and "not a belt one" in a["what"] for a in alerts.values())
+
+
+def test_a_starved_burner_mine_gets_one_bounded_coal_feed_before_supply_growth():
+    mine = SimpleNamespace(id=7, params={"resource": "iron-ore", "count": 2})
+    enough = {"net_per_min": 1.0, "stock": 30}
+    assert starved_mine_fix(None, enough, [mine]) == {
+        "do": "feed", "site": 7, "item": "coal", "count": 20,
+    }
 
 
 def test_a_coal_belt_linked_moments_ago_is_given_time_to_fill():
