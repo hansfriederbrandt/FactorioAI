@@ -230,8 +230,8 @@ class Agenda:
 
     def relink_capped(self, goal: dict) -> str | None:
         """Why a relink of this port is not queued: it already went to the second-trunk path (unknown_relink)."""
-        if not isinstance(goal, dict) or goal.get("do") != "relink":
-            return None
+        if not isinstance(goal, dict) or goal.get("do") != "relink" or goal.get("merge"):
+            return None                           # a merge is no repair: it is not counted against the port
         port = self._port(goal)
         if self._book("unknown").get(port, 0) <= UNKNOWN_RELINKS:
             return None

@@ -4947,7 +4947,8 @@ class Crew:
         out = [(x, y, s) for x, y, s in self.outputs(item) if s is not consumer and used.get((x, y), 0) < cap(s)
                and not (item == "coal" and s.kind == "burner_mine")]   # burner coal mines burn their own coal
         budget = self._budget(item)
-        out = [(x, y, s) for x, y, s in out if self._fits(budget, (x, y), need, item)]
+        promised = getattr(self, "_promised", None) or set()    # kept for the belts they are to be fed into
+        out = [(x, y, s) for x, y, s in out if self._fits(budget, (x, y), need, item) and (x, y) not in promised]
         if need > 0.5 and consumer is not None:
             # a source that covers the port in full, within a link's reach, before any short one: links go to the
             # nearest source, and an unused one takes a port of any size (run 20261125-214645: green science's 91
@@ -4960,6 +4961,35 @@ class Crew:
             if full:
                 return full
         return out
+
+    def _promise_feed(self, rec: dict) -> str:
+        """A tap that left its belt network short promises the spare sources _feed_reserve found for it: the
+        link step's boost_links feeds them in from the side, and no other port starts a belt from them first.
+        Returns a note for the link's line ("" when nothing was promised)."""
+        if rec.get("tap_of") is None and rec.get("tap_site") is None:
+            return ""
+        item, root = rec.get("item"), self._coal_root(rec)
+        keys = (getattr(self, "_reserves", None) or {}).get((item, tuple(root) if root else None))
+        if not keys:
+            return ""
+        load, supply = self._budget(item).get(tuple(root)) or [0.0, 0.0]
+        if load <= supply + 0.5:
+            return ""
+        promised = self.__dict__.setdefault("_promised", {})
+        if not isinstance(promised, dict):            # {spare source: (item, the belt network's root)}
+            promised = self._promised = dict.fromkeys(promised, (item, tuple(root)))
+        for k in keys:
+            promised[tuple(k)] = (item, tuple(root))
+        return f"; {len(keys)} spare source(s) to be fed into that belt from the side"
+
+    def _promised_to(self, item: str, root: tuple) -> float:
+        """What the spare sources promised to root's belts this link step get a minute (not fed in yet)."""
+        promised = getattr(self, "_promised", None)
+        if not isinstance(promised, dict):
+            return 0.0
+        fed = {tuple(ln["source"]) for ln in self.links}    # fed in already: _budget counts it
+        return sum(self._source_rate(k, item) for k, r in promised.items()
+                   if r == (item, tuple(root)) and tuple(k) not in fed)
 
     def _left(self, budget: dict, root: tuple, item: str) -> float:
         """What a source has left a minute after the ports it already feeds."""
@@ -5117,6 +5147,154 @@ class Crew:
         """The coal belts that run short (see short_chains)."""
         return [c for c in self.short_chains() if c["item"] == "coal"]
 
+    # ------------------------------------------------------------- main belts and merges
+    # Run 20261130-103306, minute ~430: coal ran on 16 separate belts (541 pieces) from one mining area into
+    # boilers, furnace rows and smelter columns; nobody could see that, so nobody asked for fewer. The deciders get
+    # per item how many belts of their own there are and which could be one branch of a belt passing nearby.
+    MERGE_MIN_SAVES = 10           # a merge must save at least this many belt tiles to be worth a relink
+    MERGE_LIST = 8
+
+    def _merge_candidates(self, item: str | None = None) -> list[dict]:
+        """Links with a belt of their own (from a source chest, nobody taps or feeds into it) whose port another
+        belt of the item passes near enough that a tap from it would be MERGE_MIN_SAVES tiles shorter, and whose
+        source has the flow for that port (or spare sources near it to feed in: _tap_fits). Best saving first.
+        Each: {link, item, site, belts, near, saves, into}."""
+        out = []
+        budget_of: dict = {}
+        memo_of: dict = {}
+        for ln in self.links:
+            it = ln.get("item")
+            if (item is not None and it != item) or ln.get("kind") != "item" or ln.get("boost_into") is not None \
+                    or ln.get("tap_of") is not None or ln.get("tap_site") is not None or ln.get("long") \
+                    or not isinstance(ln.get("port"), dict) or not ln["port"].get("end"):
+                continue
+            if int(ln.get("belts") or 0) < self.MERGE_MIN_SAVES + 2:
+                continue
+            if any(h.get("tap_of") is ln or h.get("boost_into") is ln for h in self.links):
+                continue                              # a shared belt stays put (relink keeps it): it is a main
+            end, own = tuple(ln["port"]["end"]), self._coal_root(ln)
+            need = self._need(ln["port"])
+            budget = budget_of.setdefault(it, self._budget(it))
+            memo = memo_of.setdefault((it, need), {})
+            best = None
+            for q in self.links:
+                if q is ln or q.get("item") != it or q.get("boost_into") is not None \
+                        or q.get("kind") in ("trunk", "science") or q.get("to_site") == ln.get("to_site"):
+                    continue
+                root = self._coal_root(q)
+                if root is None or tuple(root) == tuple(own or ()) or self._link_tap_count(q) >= self.LINK_TAPS:
+                    continue
+                tiles = [st[1] for st in (q.get("steps") or [])[:-1] if st[0] == "belt"]
+                if not tiles:
+                    continue
+                d = min(self._manhattan(t, end) for t in tiles)
+                saves = int(ln["belts"]) - d
+                if saves < self.MERGE_MIN_SAVES or (best is not None and saves <= best["saves"]):
+                    continue
+                if not self._tap_fits(budget, root, need, it, memo):
+                    continue
+                best = {"link": ln, "item": it, "site": ln.get("to_site"), "belts": int(ln["belts"]), "near": d,
+                        "saves": saves, "into": f"the {it} belt into site {q.get('to_site')}", "onto": q}
+            for site, line in self.lines(it):
+                if site.id == ln.get("to_site") or tuple(line["source"]) == tuple(own or ()):
+                    continue
+                tiles = self.line_taps(site, line) if line.get("tiles") else []
+                if not tiles or not self._fits(budget, tuple(line["source"]), need, it):
+                    continue
+                d = min(self._manhattan(t, end) for t in tiles)
+                saves = int(ln["belts"]) - d
+                if saves >= self.MERGE_MIN_SAVES and (best is None or saves > best["saves"]):
+                    best = {"link": ln, "item": it, "site": ln.get("to_site"), "belts": int(ln["belts"]),
+                            "near": d, "saves": saves, "into": f"site {site.id}'s {it} line", "onto": line}
+            if best is not None:
+                out.append(best)
+        kept: list[dict] = []
+        for c in sorted(out, key=lambda c: -c["saves"]):   # two belts that pass each other: one merges, not both
+            if not any(k["link"] is c["onto"] and k["onto"] is c["link"] for k in kept):
+                kept.append(c)
+        return kept
+
+    def belt_mains(self) -> list[dict]:
+        """Per item, for the deciders: how many separate belts carry it (links from a source of their own), how
+        many links branch off them (taps) or feed into them (boosts), the belt pieces in all, and the links that
+        could merge into a belt passing near them, each with the order that does it. Most pieces first."""
+        per: dict[str, dict] = {}
+        for ln in self.links:
+            it = ln.get("item")
+            if it is None or ln.get("kind") == "science":
+                continue
+            row = per.setdefault(it, {"item": it, "separate_belts": 0, "taps": 0, "boosts": 0, "trunks": 0,
+                                      "belt_pieces": 0})
+            row["belt_pieces"] += int(ln.get("belts") or 0)
+            if ln.get("kind") == "trunk":
+                row["trunks"] += 1
+            elif ln.get("boost_into") is not None:
+                row["boosts"] += 1
+            elif ln.get("tap_of") is not None or ln.get("tap_site") is not None:
+                row["taps"] += 1
+            else:
+                row["separate_belts"] += 1
+        try:
+            merges = self._merge_candidates()
+        except Exception as exc:  # noqa: BLE001 - a report line is never worth a crash
+            merges = []
+            getattr(self, "log", lambda *a: None)(f"[crew] merge candidates failed: {str(exc)[:100]}")
+        for c in merges:
+            row = per.get(c["item"])
+            if row is None or len(row.setdefault("could_merge", [])) >= self.MERGE_LIST:
+                continue
+            row["could_merge"].append({
+                "site": c["site"], "belts": c["belts"], "saves_belts": c["saves"],
+                "how": f"its {c['belts']}-belt {c['item']} link could branch off {c['into']} {c['near']} tiles "
+                       "from its port",
+                "fix": {"do": "relink", "site": c["site"], "item": c["item"], "merge": True}})
+        return sorted(per.values(), key=lambda r: -r["belt_pieces"])
+
+    def merge_relink(self, site_id, item: str | None = None) -> str:
+        """{"do": "relink", "site": id, "item": item, "merge": true}: the site's own belt of the item is replaced
+        by a branch off a belt passing near (a splitter where unlocked, an inserter tap otherwise), planned before
+        anything is taken up; when the new branch cannot be laid the old belt goes back as it was. A short belt
+        network the branch leaves gets spare sources fed in from the side (boost_links)."""
+        from . import belts
+        site = self.base.get(site_id)
+        if site is None:
+            raise BuildError(f"there is no site {site_id}")
+        cands = [c for c in self._merge_candidates(item) if c["site"] == site.id]
+        if not cands:
+            return (f"site {site.id}: no {item or 'input'} belt of its own that a belt passing near could replace "
+                    f"now (see belt_mains)")
+        notes = []
+        for c in cands:
+            ln, it = c["link"], c["item"]
+            port = ln["port"]
+            self._promised, self._reserves, self._feed_len = {}, {}, {}
+            taps = [t for t in self._belt_taps(it, site, self._need(port))
+                    if not (isinstance(t[1], dict) and self._coal_root(t[1]) == self._coal_root(ln))]
+            given = {t for name, x, y, d in ln.get("entities", []) for t in self.w.footprint(name, x, y, d)}
+            plan = self._plan_link(port, [], taps, 70, False, unblock=given) if taps else None
+            if plan is None or plan.get("tap") is None:
+                notes.append(f"{it}: no route from a belt passing near; its own belt stays")
+                continue
+            new_len = belts.route_len(plan["steps"])
+            if new_len > c["belts"] - self.MERGE_MIN_SAVES:
+                notes.append(f"{it}: a branch would take {new_len} belts against its own {c['belts']}; it stays")
+                continue
+            self._unlink(ln)
+            try:
+                with self.w.step("build"):
+                    rec = self._build_link(plan, port, site, "item", None)
+            except BuildError as exc:
+                self._restore(ln)
+                notes.append(f"{it}: the branch was refused ({str(exc)[:100]}); its own belt was put back")
+                continue
+            fed = self._promise_feed(rec)
+            if fed:
+                more, short = self.boost_links()
+                fed += ": " + "; ".join(more or short)[:160] if (more or short) else ""
+            notes.append(f"{it}: its {c['belts']}-belt link is now a {rec['belts']}-belt branch off {c['into']} "
+                         f"({rec['from']}{fed})")
+        return f"site {site.id} merged: " + "; ".join(notes)
+
     def patch_full(self, resource: str) -> bool:
         """Did a mine of this resource find no room on its patches (and nothing changed since)?"""
         f = self._patch_full.get(resource)
@@ -5223,6 +5401,7 @@ class Crew:
             lanes -= mine - keep
 
     BOOST_TRIES = 6
+    BOOST_ROUNDS = 3               # extra boost rounds in one link step while sources promised to a main wait
 
     def _no_join_before(self, key: tuple) -> bool:
         """Did this boost last fail because its belts had no place to join from the side?"""
@@ -5276,7 +5455,7 @@ class Crew:
                 [(t, 70) for t in sorted(targets, key=near)[:3]]
             for (port, ln), margin in order:
                 srcs = sorted(spare, key=lambda q: math.dist(q[:2], port["end"]))[:3]
-                plan = self._plan_link(port, srcs, taps, margin, False)
+                plan = self._plan_link(port, srcs, taps, margin, False, fresh=0.0)
                 if plan is None:
                     continue
                 try:
@@ -5323,6 +5502,9 @@ class Crew:
         links nothing while links are stuck fails with why and what would unblock them, so a planner that asks
         again learns it will not work until something changes."""
         parts, science_done = [], False
+        # spare sources promised to a belt a port just tapped (_feed_reserve): boost_links below feeds them in,
+        # and no other port takes them for a belt of its own meanwhile. Each link step starts afresh.
+        self._promised, self._reserves, self._feed_len = {}, {}, {}
         expired = self.expire_gone()                  # kept belts no new source could be fed into: linked afresh
         if expired:
             parts.append("; ".join(expired))
@@ -5369,8 +5551,14 @@ class Crew:
                     failed.append(f"{pt['item']} into site {site.id}: {str(exc)[:220]}")
                     continue
                 self._link_fails.pop(tuple(pt["end"]), None)
-                done.append(f"{pt['item']} from {rec['from']} into site {site.id} ({rec['belts']} belts{how})")
+                fed = self._promise_feed(rec)
+                done.append(f"{pt['item']} from {rec['from']} into site {site.id} ({rec['belts']} belts{how}{fed})")
             more, short = self.boost_links()            # belts whose ports take more than their source gets
+            for _ in range(self.BOOST_ROUNDS):        # one feed per belt a round: a main that took several
+                if not more or not self._promised or not self._overloaded():   # branches gets each promised one
+                    break
+                done += more
+                more, short = self.boost_links()
             done += more
             failed += short
         for c in self.coal_chains():
@@ -5415,6 +5603,8 @@ class Crew:
         that fits is queued first in its place and the relink is not done."""
         from . import triage
         from .overseer import same_target
+        if goal.get("merge"):                         # a belt of its own into a branch of a main (belt_mains)
+            return self.merge_relink(goal.get("site"), goal.get("item"))
         st = self.base.get(goal.get("site"))
         if st is not None and st.kind == "labs" and st.params.get("station")                 and str(goal.get("item") or "").endswith("science-pack"):
             return self.relink(st.id, goal.get("item"))      # a station's packs: no triage of plate inputs
@@ -6000,8 +6190,19 @@ class Crew:
     #      they are laid again around it; if one of them fits nowhere, everything is put back as it was
     # A belt the game refuses half-way is taken up again (no half-built links narrowing the next try) and its
     # tile is avoided from then on.
-    LINK_TAP_COST = 6.0            # a tap shares another link's flow: a chest of its own is preferred
-    LINK_SPLIT_COST = 2.0          # a splitter shares half of it: well ahead of an inserter tap, still not a chest
+    #
+    # Start costs (added to the route's tile count, so each is worth that many tiles of belt): a new belt from a
+    # source chest pays LINK_SOURCE_COST, a tap on a belt that already carries the item far less. Run
+    # 20261130-103306 (minute ~430): 37 link belts, coal alone 16 separate links (541 belt pieces) into smelter
+    # columns, steam power and mine rows, only 2 of them taps, iron plate 10 links (320 belts) - "a million belts
+    # at the veins". A fresh chest belt cost nothing then and a tap 6, and the first escalation step offered no
+    # taps at all, so every port got a belt of its own. Now a fresh belt wins only when it is LINK_SOURCE_COST -
+    # LINK_TAP_COST (14) tiles shorter than an inserter tap, or 18 shorter than a splitter: one main belt per
+    # material with branches, not a belt per consumer. The budget checks (_belt_taps, _fits) still keep a tap off
+    # a belt that has nothing to spare.
+    LINK_SOURCE_COST = 20.0        # a new belt from a source chest: the tiles it adds beyond tapping a belt
+    LINK_TAP_COST = 6.0            # an inserter tap: 45 a minute off a belt that carries the item
+    LINK_SPLIT_COST = 2.0          # a splitter shares half the belt and keeps it straight: ahead of an inserter tap
     LINK_RIP_COST = 15.0           # per tile of another link a route crosses by moving that link
 
     def _lay_link(self, src: tuple[float, float], port: dict, site: Site) -> int:
@@ -6028,7 +6229,9 @@ class Crew:
                              f"reaches {belts.LINK_REACH} tiles at most. A far source needs {fix}")
         self._too_long = None
         near = sorted(srcs, key=lambda q: math.dist(q[:2], port["end"]))
-        levels = [("", near[:3], [], 30, False),
+        # taps from the first step on: a belt that already carries the item is the first choice, not the fallback
+        # (run 20261130-103306: the first step had no taps, so it laid a new belt whenever a chest was in reach)
+        levels = [("", near[:3], taps, 30, False),
                   (", a wide detour", near[:8], taps, 70, False),
                   (", moving other links out of the way", near[:8], taps, 70, True)]
         err: BuildError | None = None
@@ -6166,18 +6369,118 @@ class Crew:
         if list(t) in owner.get("splitters", []):
             owner["splitters"].remove(list(t))
 
+    # A link's belt lends to at most LINK_TAPS taps. It was two, counted together with the spare sources fed into
+    # it from the side, so a main belt that had been boosted twice could never be tapped again (run
+    # 20261130-103306: 16 coal belts, 2 taps). Boosts add supply, they do not draw on it: only taps count now, and
+    # the budget (_tap_fits) says whether the belt has the flow for one more.
+    LINK_TAPS = 4
+    MAIN_FEED_REACH = 30           # a spare source this near a belt's side-join may be fed into it (a boost)
+
+    def _link_tap_count(self, ln: dict) -> int:
+        return sum(1 for h in self.links if h.get("tap_of") is ln)
+
+    def _chain_of(self, item: str, root: tuple) -> list[dict]:
+        """The links that draw on one source (directly or through taps): one belt network of the item."""
+        return [ln for ln in self.links if ln.get("item") == item and ln.get("boost_into") is None
+                and ln.get("kind") not in ("trunk", "science") and self._coal_root(ln) == tuple(root)]
+
+    def _feed_reserve(self, item: str, root: tuple, short: float) -> list[tuple]:
+        """Spare sources of the item (nobody draws on them yet, none promised to another belt this link step) near
+        enough to the side of root's belts to be fed into them, nearest first, that together get `short` a
+        minute; [] when they do not. This is how a main belt grows: a consumer taps it although it has nothing
+        left, and the link step's boost_links feeds a spare source in from the side (run 20261130-103306: each
+        coal chest had a belt of its own to one consumer, because a 30/min chest belt that fed one boiler counted
+        as full and every next port started a belt of its own from the next chest)."""
+        chain = self._chain_of(item, root)
+        if not chain:
+            return []
+        try:
+            targets = self._sideload_ports(chain, item)
+        except Exception:  # noqa: BLE001 - a stub world without free_belt
+            return []
+        if not targets:
+            return []
+        promised = getattr(self, "_promised", None) or set()
+        near = []
+        for x, y, _s in self._spare(item):
+            if (x, y) in promised or (x, y) == tuple(root):
+                continue
+            d = min(self._manhattan((x, y), t[0]["end"]) for t in targets)
+            if d <= self.MAIN_FEED_REACH:
+                near.append((d, (x, y)))
+        out, got, length = [], 0.0, 0
+        for d, key in sorted(near):
+            out.append(key)
+            got += self._source_rate(key, item)
+            length += d
+            if got >= short - 0.5:
+                # the feeder belts this tap brings with it: added to its start cost (_tap_extra), so a branch
+                # that needs a long feeder does not beat a source's own belt on looks alone
+                self.__dict__.setdefault("_feed_len", {})[(item, tuple(root))] = length
+                return out
+        return []
+
+    def _tap_extra(self, owner, item: str) -> float:
+        """The tiles of feeder belt a tap on owner's belt needs (_feed_reserve), 0 when its source has the flow."""
+        lens = getattr(self, "_feed_len", None)
+        if not lens or owner is None:
+            return 0.0
+        if isinstance(owner, dict):
+            root = self._coal_root(owner)
+        else:                                         # an electric mine's fuel belt: whatever feeds that
+            feed = next((q for q in self.links if q.get("to_site") == getattr(owner, "id", None)
+                         and q.get("item") == item and (q.get("port") or {}).get("fuel")
+                         and q.get("boost_into") is None), None)
+            root = self._coal_root(feed)
+        return float(lens.get((item, tuple(root))) or 0) if root is not None else 0.0
+
+    def _tap_fits(self, budget: dict, root: tuple | None, need: float, item: str, memo: dict) -> bool:
+        """May one more port tap the belt network of root? When its source has the flow left (_fits), or when
+        spare sources near its belts can be fed in for the rest (_feed_reserve; noted in self._reserves so the
+        link step promises them once the tap stands). Never more than one yellow belt carries (with room)."""
+        from . import belts
+        if root is None:
+            return True
+        root = tuple(root)
+        if root in memo:
+            return memo[root]
+        load, supply = budget.get(root) or [0.0, self._source_rate(root, item)]
+        cap = belts.TIERS[0]["per_minute"] * belts.TIER_ROOM
+        for book in ("_reserves", "_feed_len"):       # what an earlier call found for this belt is decided anew
+            (getattr(self, book, None) or {}).pop((item, root), None)
+        if load + need > cap + 0.5:
+            memo[root] = False                        # the belt is full whatever is fed into it
+        elif self._fits(budget, root, need, item):
+            memo[root] = True
+        elif root in (getattr(self, "_avoid_roots", None) or ()):
+            memo[root] = False
+        else:
+            coming = self._promised_to(item, root)    # promised to it by an earlier tap this step
+            short = load + need - supply - coming
+            if short <= 0.5:
+                memo[root] = True
+                return True
+            keys = self._feed_reserve(item, root, short) if need > 0.5 else []
+            if keys:
+                self.__dict__.setdefault("_reserves", {})[(item, root)] = keys
+            memo[root] = bool(keys)
+        return memo[root]
+
     def _belt_taps(self, item: str, consumer: Site | None,
                    need: float = 0.0) -> list[tuple[tuple[int, int], dict | Site]]:
         """Belt tiles that already carry `item` and may lend some of it to another port: other links of the
-        item, and (for coal) electric-mine fuel belts whose coal is linked. At most two taps per belt; a coal
-        belt only while its chest gets the coal for one more port (`need` a minute)."""
+        item, and (for coal) electric-mine fuel belts whose coal is linked. At most LINK_TAPS taps per belt; a
+        belt only while its source gets the item for one more port (`need` a minute), or spare sources near it
+        can be fed in for the rest (_tap_fits)."""
         out = []
         budget = self._budget(item)
+        memo: dict = {}
         for ln in self.links:
-            if (ln["item"] != item or ln.get("to_site") == getattr(consumer, "id", None) or ln.get("taps", 0) >= 2
-                    or ln.get("boost_into") is not None or ln.get("kind") == "trunk"):
+            if (ln["item"] != item or ln.get("to_site") == getattr(consumer, "id", None)
+                    or ln.get("boost_into") is not None or ln.get("kind") == "trunk"
+                    or self._link_tap_count(ln) >= self.LINK_TAPS):
                 continue
-            if not self._fits(budget, self._coal_root(ln), need, item):
+            if not self._tap_fits(budget, self._coal_root(ln), need, item, memo):
                 continue
             out += [(s[1], ln) for s in ln.get("steps", [])[:-1] if s[0] == "belt"]
         for site, ln in self.lines(item):             # a line lends an inserter's worth to each tap
@@ -6193,7 +6496,7 @@ class Crew:
                     continue
                 feed = next((q for q in self.links if q.get("to_site") == s.id and q["item"] == "coal"
                              and q["port"].get("fuel") and q.get("boost_into") is None), None)
-                if feed is not None and not self._fits(budget, self._coal_root(feed), need, item):
+                if feed is not None and not self._tap_fits(budget, self._coal_root(feed), need, item, memo):
                     continue
                 out += [((math.floor(x), math.floor(y)), s) for name, x, y, _ in s.entities if name == "transport-belt"]
         return [(t, owner) for t, owner in out if self._may_tap(t, item)]
@@ -6263,11 +6566,13 @@ class Crew:
         return not carries or item in carries
 
     def _plan_link(self, port: dict, srcs: list, taps: list, margin: int, rip: bool,
-                   block: set = frozenset(), unblock: set = frozenset(), reach: bool = True) -> dict | None:
+                   block: set = frozenset(), unblock: set = frozenset(), reach: bool = True,
+                   fresh: float | None = None) -> dict | None:
         """The cheapest route into the port from any of the sources or taps (None: there is none). block and
         unblock plan against a base that does not stand yet: tiles a planned belt will take, tiles a link that
         is to be moved will give up. With reach (a new link): only sources within belts.LINK_REACH, only routes
-        up to LINK_ROUTE_MAX (longer belts are trunk goals)."""
+        up to LINK_ROUTE_MAX (longer belts are trunk goals). fresh: what a start at a source chest costs
+        (LINK_SOURCE_COST; a boost passes 0: new supply fed into a short belt beats shifting another belt's)."""
         from . import belts
         end, appr = tuple(port["end"]), tuple(port["approach"])
         if reach:
@@ -6275,10 +6580,15 @@ class Crew:
             taps = [q for q in taps if self._manhattan(q[0], end) <= belts.LINK_REACH]
         others = {tuple(t) for s, pt in self.all_ports() if pt is not port for t in (pt["end"], pt["approach"])}
         mine = {end, appr}
+        fresh = self.LINK_SOURCE_COST if fresh is None else fresh
         cands = [((math.floor(x), math.floor(y)), (x, y), f"site {s.id}" if s is not None else f"({x:.0f}, {y:.0f})",
-                  0.0, None) for x, y, s in srcs]
+                  fresh, None) for x, y, s in srcs]
         taps = sorted(taps, key=lambda q: math.dist(q[0], appr))[:40]
-        cands += [(t, t, "a tap on a belt of it", self.LINK_TAP_COST, owner) for t, owner in taps]
+        feeder: dict = {}                             # per tapped belt: the feeder belts it needs (_tap_extra)
+        for _t, owner in taps:
+            if id(owner) not in feeder:
+                feeder[id(owner)] = self._tap_extra(owner, port.get("item"))
+        cands += [(t, t, "a tap on a belt of it", self.LINK_TAP_COST + feeder[id(owner)], owner) for t, owner in taps]
         if not cands:
             return None
         xs, ys = [c[0][0] for c in cands] + [appr[0]], [c[0][1] for c in cands] + [appr[1]]
@@ -6315,12 +6625,12 @@ class Crew:
                     st = sp["start"]
                     if {st, sp["side"], sp["side_behind"]} & (others | mine | bad | set(block)) or st in resting:
                         continue
-                    if st not in starts or self.LINK_SPLIT_COST < starts[st][0]:
-                        starts[st] = (self.LINK_SPLIT_COST, None, None, key, "a splitter on a belt of it", owner)
+                    sc = self.LINK_SPLIT_COST + feeder.get(id(owner), 0.0)
+                    if st not in starts or sc < starts[st][0]:
+                        starts[st] = (sc, None, None, key, "a splitter on a belt of it", owner)
                         splits[st] = sp
         if not starts:
             return None
-        split_side = {sp["side"] for sp in splits.values()}
         soft, owner_of = {}, {}
         if rip:                                       # another link may be crossed by moving it (see _movable)
             for ln in self.links:
@@ -6330,8 +6640,10 @@ class Crew:
                     for t in self.w.footprint(name, x, y, d):
                         if t not in others and t not in mine:
                             soft[t], owner_of[t] = self.LINK_RIP_COST, ln
-        free = lambda t: (t in mine or t in unblock or self._belt_free(t)) and t not in bad and t not in block \
-            and t not in split_side
+        # every candidate splitter's second tile used to be kept off all routes; on a straight belt that tile is the
+        # branch start of the splitter one tile back, so only a belt's last spot was ever usable and splitters
+        # were rarely planned. Only the chosen splitter's own tiles matter: checked below, once the route is known.
+        free = lambda t: (t in mine or t in unblock or self._belt_free(t)) and t not in bad and t not in block
         ug = "underground-belt" in self.kn.unlocked
         skip: set = set()
         for _ in range(4):
@@ -6361,13 +6673,13 @@ class Crew:
                     moved.append(ln)
             if len(moved) > 1:                        # moving one link is a repair; moving several is churn
                 return None
-            split = splits.get(steps[0][1]) if cost == self.LINK_SPLIT_COST else None
-            if split is not None and len(steps) > 1 and steps[1][1] in (split["side"], split["behind"]):
+            split = splits.get(steps[0][1])
+            if split is not None and ((len(steps) > 1 and steps[1][1] == split["behind"])
+                                      or {split["side"], split["side_behind"]} & tiles):
                 skip.add(steps[0][1])                 # it would run back into the splitter: another start
                 continue
             plan = {"ins": ins, "facing": facing, "steps": steps, "source": key, "from": label,
-                    "tap": owner if cost in (self.LINK_TAP_COST, self.LINK_TAP_COST + ins_extra,
-                                             self.LINK_SPLIT_COST) else None, "rip": moved,
+                    "tap": owner, "rip": moved,       # a chest or a line's tail has no owner: not a tap
                     "relay": None, "split": split}
             if moved:                                 # where the moved link goes, decided before anything is touched
                 ln = moved[0]
