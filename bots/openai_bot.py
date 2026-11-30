@@ -59,6 +59,8 @@ PROVIDERS: dict[str, dict[str, Any]] = {
     "openai": {"base_url": None, "key_env": "OPENAI_API_KEY", "model": "gpt-6.1-terra"},
     "ollama": {"base_url": "http://localhost:11434/v1", "key_env": None, "model": "qwen3:8b"},
     "ollama-cloud": {"base_url": "https://ollama.com/v1", "key_env": "OLLAMA_API_KEY", "model": "gpt-oss:120b"},
+    # Claude through the official Anthropic SDK (claude_adapter.ClaudeAdapter: the same call shape)
+    "anthropic": {"base_url": None, "key_env": "ANTHROPIC_API_KEY", "model": "claude-opus-5-5"},
 }
 
 # USD per 1M tokens: (input, cached input, output). Reasoning tokens are billed as output.
@@ -69,6 +71,10 @@ PRICES: dict[str, tuple[float, float, float]] = {
     "gpt-6.1-sol": (2.00, 0.10, 10.00),
     "gpt-5.5": (5.00, 0.50, 30.00),
     "gpt-6-astra": (10.00, 1.00, 50.00),
+    "claude-opus-5-5": (4.00, 0.20, 20.00),
+    "claude-sonnet-5-5": (2.00, 0.10, 10.00),
+    "claude-haiku-5-5": (0.10, 0.01, 0.50),
+    "claude-fable-5-2": (8.00, 0.20, 40.00),
 }
 
 
@@ -177,6 +183,9 @@ class ResponsesAdapter:
 
 
 def make_client(provider: str, base_url: str | None, api_key: str | None):
+    if provider == "anthropic":               # Claude: the Anthropic SDK behind the same call shape
+        from claude_adapter import make_claude_client
+        return make_claude_client(api_key or None)   # ANTHROPIC_API_KEY, or an `ant auth login` profile
     import openai  # imported here so the tests can run without the package
 
     cfg = PROVIDERS.get(provider, {})

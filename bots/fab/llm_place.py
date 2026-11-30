@@ -363,7 +363,11 @@ class LLMDesigner:
     def __init__(self, client, model: str, max_cost_usd: float = 1.0, reasoning_effort: str | None = None):
         import openai_bot
         self.model, self.max_cost, self.effort = model, max_cost_usd, reasoning_effort
-        self.client = openai_bot.ResponsesAdapter(client, reasoning_effort) if reasoning_effort else client
+        if getattr(client, "is_claude", False):       # Claude: its adapter takes the effort itself
+            client.default_effort = reasoning_effort
+            self.client = client
+        else:
+            self.client = openai_bot.ResponsesAdapter(client, reasoning_effort) if reasoning_effort else client
         self._prices = openai_bot
         self.cost_usd = 0.0
         self.calls = 0

@@ -553,6 +553,8 @@ def main(argv: list[str] | None = None) -> None:
     args = ap.parse_args(argv)
     if args.cmd == "local-run" and args.resume:
         args = _with_launch_args(ap, args, argv if argv is not None else sys.argv[1:])
+    if args.cmd == "local-run":
+        _claude_defaults(args)
     args.fn(args)
     if args.cmd == "local-run" and not os.environ.get("ARENA_SOFT_EXIT"):
         # the run is over, saved and cleaned up (cmd_local_run's finally): leave now. A background worker (a
@@ -562,6 +564,30 @@ def main(argv: list[str] | None = None) -> None:
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(0)
+
+
+CLAUDE_MODEL = "claude-opus-5-5"
+
+
+def _claude_defaults(args) -> None:
+    """The model provider for every decider: --provider, else FACTORIOAI_PROVIDER from the project's .env (so the
+    watchdog's fresh runs and resumes, which copy an earlier run's flags, switch too). On anthropic, a model left at
+    an OpenAI name (the defaults: gpt-6.1-sol, gpt-6.1-terra) becomes Claude."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bots"))
+        from dotenv_lite import load_env  # type: ignore
+        load_env()
+    except Exception:  # noqa: BLE001 - no .env: the flags as given
+        pass
+    env = os.environ.get("FACTORIOAI_PROVIDER", "").strip()
+    if env and "--provider" not in sys.argv:
+        args.provider = env
+    if getattr(args, "provider", None) != "anthropic":
+        return
+    for name in ("model", "assessor_model", "overseer_model", "designer_model", "fixer_model"):
+        cur = getattr(args, name, None)
+        if cur is None or str(cur).startswith("gpt-"):     # the later defaults (`or "gpt-6.1-sol"`) never apply
+            setattr(args, name, CLAUDE_MODEL)
 
 
 def _with_launch_args(ap, args, argv: list[str]):
