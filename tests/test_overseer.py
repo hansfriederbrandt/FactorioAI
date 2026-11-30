@@ -307,9 +307,9 @@ def test_it_never_forbids_the_close_out_and_forbidden_goals_leave_the_queues():
         {"match": {"do": "build", "module": "factory", "item": "iron-gear-wheel"}},
         {"match": {"do": "build", "module": "factory", "item": "copper-cable"}, "minutes": 999}]}, log=lambda *a: None)
     assert [f["match"].get("item") for f in crew.overseer_forbid] == ["copper-cable"]
-    assert crew.overseer_forbid[0]["until"] == 30 * 3600                   # capped
+    assert crew.overseer_forbid[0]["until"] == 60 * 3600                   # capped
     assert any("close-out needs" in c for c in changed) and crew.plan_queue == [{"do": "link"}]
-    assert FORBID_MAX == 3
+    assert FORBID_MAX == 5
 
 
 def test_a_forced_remove_still_meets_the_crews_guard():
@@ -324,15 +324,16 @@ def test_a_forced_remove_still_meets_the_crews_guard():
     assert crew.urgent[0]["force"] is True
 
 
-def test_it_does_not_order_what_runs_or_waits_and_at_most_three():
+def test_it_does_not_order_what_runs_or_waits_and_at_most_order_max():
     """Minute 1: it ordered the coal mine the strategist was already building, a duplicate site."""
     crew = _crew()
     coal = {"do": "build", "module": "burner_mine", "resource": "coal", "count": 2}
     crew.current = {"goal": dict(coal), "tick": 0}
     crew.plan_queue = [{"do": "build", "module": "labs", "count": 2}, {"do": "link"}]
     apply_orders(crew, {"orders": [coal, {"do": "build", "module": "labs", "count": 2}, {"do": "feed", "site": 1},
-                                   {"do": "feed", "site": 2}, {"do": "feed", "site": 3}]}, log=lambda *a: None)
-    assert [g.get("module") or g.get("site") for g in crew.urgent] == ["labs", 1, 2]
+                                   {"do": "feed", "site": 2}, {"do": "feed", "site": 3}, {"do": "feed", "site": 4},
+                                   {"do": "feed", "site": 5}]}, log=lambda *a: None)
+    assert [g.get("module") or g.get("site") for g in crew.urgent] == ["labs", 1, 2, 3, 4]   # ORDER_MAX 5
     assert crew.plan_queue == [{"do": "link"}]                             # moved up, not done twice
 
 

@@ -1201,9 +1201,62 @@ def report_of(crew) -> dict | None:
         out["bus_sites"] = [s.id for s in crew.base.sites if s.kind == "bus"]
         out["slot_factories"] = {s.id: f"{s.params.get('item')} in {s.params['slot']}" for s in crew.base.sites
                                  if (s.params or {}).get("slot")}
-        return out
     except Exception:  # noqa: BLE001 - a report never fails on the floorplan
         return None
+    try:
+        out["segments"] = bus_state(crew, z)
+    except Exception as exc:  # noqa: BLE001
+        out["segments"] = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+    return out
+
+
+def bus_state(crew, z) -> dict:
+    """Each open segment as the deciders need to see it to fix it themselves: every block (built, planned, a copy)
+    with its slot and rate, and every item on the bus with what fills it (head trunks, built blocks) and what takes
+    from it, so a line with takers and nothing filling it shows as "empty". Run 20261130-103306: the overseer saw
+    the green science factory in its slot "fed" and spent an hour on relinks; it never saw that the gear block
+    filling the bus's gear line was only planned, and an order for it would have gone straight into its slot."""
+    sites = {(s.params or {}).get("segment_block"): s for s in crew.base.sites if (s.params or {}).get("segment_block")}
+    out = {}
+    for n in z.live():
+        seg = z.segment(n)
+        blocks, makes, takes = [], {}, {}
+        for b in seg.blocks:
+            if not b.ok:
+                continue
+            built = z.is_built(b)
+            site = sites.get(b.key)
+            blocks.append({"block": b.key, "item": b.product, "slot": b.slot.id,
+                           "state": "built" if built else ("copy, planned" if b.growth else "planned"),
+                           "per_minute": round(float(b.spec.per_s) * 60, 1),
+                           **({"site": site.id} if site is not None else {})})
+            if not built:
+                continue
+            for p in b.ports or []:
+                book = makes if p.get("io") == "out" else takes
+                book.setdefault(p["item"], []).append(b.key)
+        heads = {}
+        bus = bus_site(crew, n)
+        for pt in ((bus.params.get("ports") or []) if bus is not None else []):
+            if pt.get("bus_head"):
+                heads[pt["item"]] = {"fed": bool(pt.get("fed")), "wants_per_min": round(head_want(pt), 1),
+                                     "gets_per_min": round(head_got(crew, pt), 1)}
+        lines = {}
+        for item in sorted(set(makes) | set(takes) | set(heads)):
+            src = makes.get(item, [])
+            head = heads.get(item)
+            filled = bool(src) or bool(head and head["fed"])
+            lines[item] = {"filled_by": src + (["head trunk"] if head and head["fed"] else []),
+                           "taken_by": takes.get(item, []),
+                           **({"head": head} if head else {}),
+                           **({"empty": True} if takes.get(item) and not filled else {})}
+        empty = [i for i, ln in lines.items() if ln.get("empty")]
+        out[str(n)] = {"blocks": blocks, "bus_lines": lines, "laid": sorted(laid_items(crew, n)),
+                       **({"empty_lines": empty,
+                           "fix": "an empty line's maker block is built by ordering {\"do\": \"build\", \"module\": "
+                                  "\"factory\", \"item\": <item>} (it goes into the block's slot); a head item "
+                                  "by a trunk into the bus site"} if empty else {})}
+    return out
 
 
 def _claim(kind: str, cid: str, role: str):
@@ -1645,6 +1698,8 @@ def _propose(crew, goal: dict) -> bool:
 
 
 FEEDER_ASK_MIN = 20.0     # a feeder block's factory goal is proposed again at most this often
+FEEDER_GRACE_MIN = 30.0   # the deciders see an empty bus line (report_of: empty_lines) and act first; the rule
+                          # floor only steps in after this long (it is the backstop, not the fix)
 
 
 def feeder_check(crew, z, now: float) -> str:
@@ -1653,8 +1708,10 @@ def feeder_check(crew, z, now: float) -> str:
     blocks and the labs had their goals (science_check), the intermediates waited for a factory goal for their item,
     and none came while free-form factories in the start yard made that item. Run 20261130-103306: green science
     stood in make-3 from minute 122 with its gear and circuit ports "fed" by bus lines nothing filled (make-0 and
-    make-1 only planned), and made nothing."""
+    make-1 only planned), and made nothing. The deciders see the empty line in their reports (bus_state) and are
+    expected to order the block; this proposes it only after FEEDER_GRACE_MIN without one."""
     asked = z.__dict__.setdefault("feeder_asked", {})
+    seen = z.__dict__.setdefault("feeder_seen", {})       # block key -> minute it was first wanted unbuilt
     unlocked = getattr(getattr(crew, "kn", None), "unlocked", None)
     notes = []
     for n in z.live():
@@ -1666,12 +1723,14 @@ def feeder_check(crew, z, now: float) -> str:
                 continue
             if unlocked is not None and b.product not in unlocked:
                 continue
+            if now - seen.setdefault(b.key, now) < FEEDER_GRACE_MIN:
+                continue                                   # the deciders' turn first
             if now - asked.get(b.key, -1e9) < FEEDER_ASK_MIN:
                 continue
             goal = {"do": "build", "module": "factory", "item": b.product,
                     "per_minute": round(float(b.spec.per_s) * 60, 1),
-                    "reflex": f"zones: built slot blocks take {b.product} by bus and nothing fills its line: its "
-                              f"block {b.key} goes into {b.slot.id}"}
+                    "reflex": f"zones: built slot blocks take {b.product} by bus and nothing has filled its line "
+                              f"for {now - seen[b.key]:.0f} min: its block {b.key} goes into {b.slot.id}"}
             if _propose(crew, goal):
                 asked[b.key] = now
                 notes.append(f"zones: {b.product} feeder queued for {b.slot.id}")

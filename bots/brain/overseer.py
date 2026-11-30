@@ -43,17 +43,18 @@ from typing import Any
 from .assess import GOAL_DOS, _short, flows
 from .upkeep import PLAN_STARVE_MIN, plan_waited_min
 
-ORDER_MAX = 3                  # orders per look: 8 at once locked everyone else out for 25+ minutes while the
+ORDER_MAX = 5                  # orders per look: 8 at once locked everyone else out for 25+ minutes while the
                                # rule floor's coal feeds waited behind them (run 20261120-084046)
-FORBID_MAX = 3                 # active forbids at most: the oldest go first (20 at once boxed the bot in; 8 still
+FORBID_MAX = 5                 # active forbids at most: the oldest go first (20 at once boxed the bot in; 8 still
                                # banned red science's own gear and cable factories and looped the planners)
 MIN_GAP_MIN = 4.0              # game minutes after its last answer before an early look (watchdog): its orders
                                # need time to run; two looks 0.1-1 min apart only said "not run yet" (run 20261120-023103)
 FIRST_LOOK_MIN = 10.0          # its first look: at minute 0 there is nothing to oversee; it only re-ordered the
                                # strategist's first goal (a duplicate coal mine) and replaced its plan (run 20261120-084046)
-GAP_RANGE = (10.0, 30.0)       # what it may ask for as its next look (every look costs $0.05-0.12)
+GAP_RANGE = (5.0, 30.0)        # what it may ask for as its next look (every look costs $0.05-0.12; the run's
+                               # cost cap still bounds the total): sooner while a fix of its own is under way
 PLAN_MAX = 10
-FORBID_MAX_MIN = 30.0
+FORBID_MAX_MIN = 60.0
 FORBID_DEFAULT_MIN = 10.0
 DROP_TO_PAUSE_MIN = 3.0        # a build or replace this many game minutes in is paused, not dropped: its work stays
                                # (run 20261120-023103: 8 drops threw away 42 game minutes, two of them by mistake)
@@ -68,8 +69,18 @@ game minutes, and you think it through properly before you act.
 
 The floorplan (when the report has "zones"): the base grows along a main bus. A bus site carries plates from its
 head past reserved slots, and slot factories (sites with a "slot") take their inputs from the bus. When the bus
-runs short, the fix is plates into its head ("trunk" on the bus site, or a bigger smelter feeding it); never
-forbid the bus's trunks and never replace or remove a slot factory to route around the bus (both are refused).
+runs short, the fix is plates into its head ("trunk" on the bus site, or a bigger smelter feeding it); do not
+forbid the bus's trunks or replace/remove a slot factory to route around the bus (refused unless you override).
+"zones.segments" shows each open segment as it is: every block (built, planned, copy) with its slot and rate, and
+every bus line with what fills it and what takes from it. A line marked "empty" has takers and nothing filling it:
+order its maker block ({{"do": "build", "module": "factory", "item": <item>}} goes into the block's own slot) or a
+trunk for a head item. "zones.slot_growth" (when present) says how far each slot factory can grow in place.
+
+You are the one who fixes the run inside the game. The code below you does not change while the run plays; its
+rules and guards are defaults written after past mistakes. When one of them stands between the run and a fix you
+are sure of, overrule it: put "override": "<why this guard is wrong here>" on that order or forbid (or on the
+whole reply, to pause or drop a protected goal in hand). A refused order shows up in your next report with the
+guard's reason and "override with a reason to insist". Override deliberately, never by habit.
 
 One agenda, shared by every decider ("agenda" in the report): every queued goal with who asked for it, the
 overseer's vetoes, the goals the overseer dropped recently and why, and the latest decisions with their authors.
@@ -131,7 +142,7 @@ When to act at all:
   plate line, what it carries, what is drawn and what is left: a new factory belongs where a line has spare.
 
 How to act (only for a problem named above):
-- orders: at most 3 concrete goals in the order they must run, done before the planners' work. Undo mistakes
+- orders: at most 5 concrete goals in the order they must run, done before the planners' work. Undo mistakes
   with remove, replace a badly placed or starved site with the same build elsewhere, feed, link, connect, build
   what is missing. "force": true only passes the sealed-site guard (a sealed site that is useless); it never
   removes the last source of a plate, the only power station, the researching labs, the last coal mine or a
@@ -145,11 +156,11 @@ How to act (only for a problem named above):
   short: everything in it delays the plan.
 - Spare capacity on paper is not supply: a line whose mines run dry ("ore_outlook" minutes_left, rebuild alerts)
   has no spare. Never forbid building, mining or replacing a mine of something that is short ("short_supply":
-  made under 90% of what its ports want, or ports with no source): such forbids are refused, and a goal that adds
+  made under 90% of what its ports want, or ports with no source): such forbids are refused unless overridden, and a goal that adds
   supply of a short item runs whatever is forbidden.
 - forbid: stop a loop that is happening now, e.g. {{"match": {{"do": "build", "module": "smelter_column"}},
   "minutes": 10, "why": "..."}}. Every goal with those keys and values is refused, also when another build would
-  start it. At most 3 stand (the oldest drop out), each at most 30 minutes. Never forbid what queues.closeout
+  start it. At most 5 stand (the oldest drop out), each at most 60 minutes. Never forbid what queues.closeout
   builds: that is the tier's own supply (its gear and cable factories feed the science), and a ban there only
   makes the planners plan it again. A ban on all linking or on every power station also blocks the fix you will
   need next. Lift one with "allow" as soon as it is in the way.
@@ -161,7 +172,7 @@ How to act (only for a problem named above):
   strategist and assessor must follow from now on, in plain words; they treat it as binding.
 - Pausing or dropping the goal in hand costs the work it did: do it only when that goal is the mistake or
   blocks something urgent, not to reorder the queue (your orders run first anyway when it ends). Ask for your
-  next look (10-30 game minutes) by how soon your orders can show results: longer while a big build runs.
+  next look (5-30 game minutes) by how soon your orders can show results: longer while a big build runs.
 - Be decisive but not destructive: never remove a working site that the base needs, the only power station,
   or the last source of a plate. When everything runs well, give no orders and say so.
 
@@ -271,10 +282,10 @@ def full_report(crew, base_report: dict, results: list[dict], previous: list[dic
         "plates": plates,
         "lines": lines,
         "power": power,
-        "flows": fl[:20],
+        "flows": fl[:40],
         "inventory_full": dict(sorted(w.inventory.items(), key=lambda kv: -kv[1])),
         "results_history": [{"goal": _short(r["goal"]), "ok": r["ok"], "minutes": r.get("game_minutes"),
-                             "result": str(r.get("result", ""))[:220]} for r in results[-25:]],
+                             "result": str(r.get("result", ""))[:220]} for r in results[-40:]],
         "short_supply": _short_supply(crew),
         "forbidden": [{"match": f["match"], "minutes_left": round((f["until"] - w.now_tick()) / 3600, 1),
                        "why": f.get("why", "")} for f in active_forbids(crew)],
@@ -592,6 +603,16 @@ def _same_build(crew, g: dict) -> dict | None:
     return hit
 
 
+def _override(x: dict) -> str:
+    """The overseer's reason for overriding a guard on this order, forbid or pause ("" when it gives none). Every
+    guard here encodes a past mistake and is right by default; the overseer sees the whole run and may know better
+    in a given case. A guard is a warning it may overrule with a stated reason, never a wall it cannot pass."""
+    ov = x.get("override") if isinstance(x, dict) else None
+    if ov is True:
+        return "overseer's call"
+    return str(ov).strip()[:200] if isinstance(ov, str) else ""
+
+
 def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> list[str]:
     """Carry out the overseer's orders. Returns what changed. Runs in the main thread (a checkpoint)."""
     w = crew.w
@@ -608,18 +629,17 @@ def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> l
             changed.append(f"allowed again: {fs.pop(a)['match']}")
     for f in (d.get("forbid") or [])[:FORBID_MAX]:
         if isinstance(f, dict) and isinstance(f.get("match"), dict) and f["match"]:
+            ov = _override(f)
             plan_why = floorplan_guard(crew, f["match"])
-            if plan_why is not None:
-                changed.append(f"forbid {f['match']} refused: {plan_why}"[:240])
-                continue
             hit = _closeout_match(crew, f["match"])
-            if hit is not None:
-                changed.append(f"forbid {f['match']} refused: the close-out needs {_short(hit)}")
+            short = short_of(crew, goal_item(f["match"])) if f["match"].get("do") in ("build", "replace", None) \
+                else None
+            guard = plan_why or (f"the close-out needs {_short(hit)}" if hit is not None else None) or short
+            if guard and not ov:
+                changed.append(f"forbid refused (override with a reason to insist): {f['match']}: {guard}"[:260])
                 continue
-            short = short_of(crew, goal_item(f["match"])) if f["match"].get("do") in ("build", "replace", None)                 else None
-            if short:
-                changed.append(f"forbid {f['match']} refused: {short}")
-                continue
+            if guard:
+                changed.append(f"override: forbid {f['match']} despite \"{guard}\": {ov}"[:260])
             try:
                 mins = max(1.0, min(FORBID_MAX_MIN, float(f.get("minutes") or FORBID_DEFAULT_MIN)))
             except (TypeError, ValueError):
@@ -650,20 +670,27 @@ def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> l
     for g in (d.get("orders") or []):
         if not (isinstance(g, dict) and g.get("do") in GOAL_DOS) or len(orders) >= ORDER_MAX:
             continue
-        g, refused = _guard_force(crew, {k: v for k, v in g.items() if k != "reflex"})
-        if refused:
-            changed.append(refused)
+        ov = _override(g)
+        g = {k: v for k, v in g.items() if k not in ("reflex", "override")}
+        if not ov:
+            g, refused = _guard_force(crew, g)
+            if refused:
+                changed.append("(override with a reason to insist) " + refused)
         plan_why = floorplan_guard(crew, g)
-        if plan_why is not None:
-            changed.append(f"not ordered: {_short(g)}: {plan_why}"[:240])
+        if plan_why is not None and not ov:
+            changed.append(f"not ordered (override with a reason to insist): {_short(g)}: {plan_why}"[:260])
             continue
+        if plan_why is not None:
+            changed.append(f"override: {_short(g)} despite \"{plan_why}\": {ov}"[:260])
         if _bare(g) in busy:                                 # already running or queued: not twice (run
             changed.append(f"already under way: {_short(g)}")    # 20261120-084046: a second coal mine at minute 1)
             continue
-        twin = _same_build(crew, g)
+        twin = _same_build(crew, g) if not ov else None
         if twin is not None:                                 # the same kind of thing is already being built
             changed.append(f"not ordered: {_short(twin)} is already queued or running")   # (run 20261125-214645:
             continue                                                                       # 7 research stations)
+        if ov:                                               # an override passes the crew's own guards too
+            g = {**g, "force": True} if g.get("do") in ("remove", "replace") else g
         busy.add(_bare(g))
         orders.append(g)
     if orders:
@@ -699,7 +726,9 @@ def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> l
     if d.get("guidance") is not None:
         crew.overseer_guidance = {"minute": round(now / 3600, 1), "text": str(d["guidance"])[:1200]}
     protected = bool(crew.current and crew.current.get("aged")
-                     and (now - crew.current.get("tick", now)) / 3600 < PROTECT_MAX_MIN)
+                     and (now - crew.current.get("tick", now)) / 3600 < PROTECT_MAX_MIN) and not _override(d)
+    if _override(d) and crew.current and crew.current.get("aged") and (d.get("interrupt") or d.get("drop_current")):
+        changed.append(f"override: the protected goal in hand is paused/dropped: {_override(d)}"[:240])
     if protected and (d.get("interrupt") or d.get("drop_current")):
         # frontier aging (upkeep.next_goal): the plan waited PLAN_STARVE_MIN for this goal; a pause would send it
         # back to the end of the line (run 20261120-180703: paused at minute 83, never run again). Stall and
