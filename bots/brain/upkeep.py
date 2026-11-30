@@ -454,6 +454,61 @@ def field_goals(crew) -> list[dict]:
     return out
 
 
+ORE_LOW_MIN = 60.0             # game minutes of ore left under which an outpost goes ahead even while science starves
+OUTPOST_ORES = ("iron-ore", "copper-ore", "coal", "stone")
+
+
+def science_short(crew) -> tuple[str, str] | None:
+    """The short stage of the science chain research waits on now (overseer.bottleneck_chain: from the packs the
+    current tech costs down to the deepest short input), as (item, why), or None when science is fed."""
+    try:
+        from .overseer import bottleneck_chain
+        b = bottleneck_chain(crew)
+    except Exception:  # noqa: BLE001 - stub crews, a world not read yet: nothing known to be short
+        return None
+    for p in b.get("packs") or []:
+        deepest = next((c for c in reversed(p.get("chain") or []) if c.get("short")), None)
+        if deepest is not None:
+            return deepest["item"], str(deepest["short"])
+    return None
+
+
+def _outpost_goal(g: dict) -> bool:
+    """An outpost or a dense field (or the scouting for one): a long trip away from the base."""
+    return g.get("module") == "outpost" or (g.get("do") == "scout" and g.get("resource") in OUTPOST_ORES)
+
+
+def hold_outposts(crew, goals: list[dict]) -> tuple[list[dict], list[tuple[dict, str]]]:
+    """The close-out's outposts and fields (ahead_goals, field_goals) wait while research is starved by a short
+    stage of the current science chain: an outpost takes the crew away for many minutes and adds ore nobody is
+    short of, while the short stage keeps the labs idle. One goes ahead anyway when its ore has under ORE_LOW_MIN
+    game minutes left (outposts.outlook) or that ore (or its plate) is itself the short stage. Returns (goals kept, [(goal
+    waiting, why)]). Run 4f7178: blue science blocks queued and dropped while close-out outposts ran."""
+    if not any(_outpost_goal(g) for g in goals):
+        return goals, []
+    short = science_short(crew)
+    if short is None:
+        return goals, []
+    item, why = short
+    try:
+        from .outposts import outlook
+        look = outlook(crew)
+    except Exception:  # noqa: BLE001 - stub crews: no ore numbers, nothing known to run low
+        look = {}
+    from .overseer import ORE_ITEM
+    keep, wait = [], []
+    for g in goals:
+        r = g.get("resource")
+        left = (look.get(r) or {}).get("minutes_left") if r else None
+        mine_short = r is not None and item in (r, ORE_ITEM.get(r))     # its ore or plate is the short stage
+        if not _outpost_goal(g) or mine_short or (left is not None and left < ORE_LOW_MIN):
+            keep.append(g)
+            continue
+        wait.append((g, (f"science is short at {why[:100]}; {r or 'its ore'} has "
+                         f"{'unknown' if left is None else left} game min left: the outpost waits")[:200]))
+    return keep, wait
+
+
 def closeout(crew, why: str) -> list[dict]:
     """The planned trip back before the next tier: the fixes for what this tier no longer accepts and what is
     broken, then headroom. Goals carry a reflex tag (stripped before they run) so the log says why."""
@@ -472,7 +527,21 @@ def closeout(crew, why: str) -> list[dict]:
         goals.append(fix)
     # progress first: what the next tier needs (prerequisites) before headroom; faster machines and growth are the
     # planners' call, not upkeep's (run 20261121-140755: a close-out upgrade spent 10 minutes on bricks and failed)
-    for g in prerequisite_goals(crew) + headroom_goals(crew) + ahead_goals(crew):
+    # the fields (prerequisite_goals) and the next patch (ahead_goals) wait while science starves at a short stage;
+    # headroom's supply builds answer a measured gap and never wait
+    pre, ahead = prerequisite_goals(crew), ahead_goals(crew)
+    kept, waiting = hold_outposts(crew, pre + ahead)
+    live = {id(g) for g in kept}
+    extra = [g for g in pre if id(g) in live] + headroom_goals(crew) + [g for g in ahead if id(g) in live]
+    if waiting:                                       # said to every decider: any of them may still order it
+        try:
+            from .agenda import agenda_of, now_of
+            ag = agenda_of(crew)
+            for g, w_why in waiting:
+                ag.record(now_of(crew), "close-out", "waits", g, w_why)
+        except Exception:  # noqa: BLE001 - stub crews
+            pass
+    for g in extra:
         key = json.dumps(g, sort_keys=True)
         if key not in seen:
             seen.add(key)

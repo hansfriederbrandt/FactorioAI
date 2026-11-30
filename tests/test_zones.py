@@ -732,7 +732,11 @@ def test_deciders_may_not_route_around_the_bus():
     plain = SimpleNamespace(id=5, kind="factory", params={"item": "iron-gear-wheel"})
     sites = {s.id: s for s in (bus, slot, plain)}
     crew = SimpleNamespace(base=SimpleNamespace(get=sites.get))
-    assert floorplan_guard(crew, {"do": "trunk", "site": 21})
+    assert floorplan_guard(crew, {"do": "trunk", "site": 21}) is None             # plates into the bus head:
+    assert floorplan_guard(crew, {"do": "trunk", "site": 21, "item": "iron-plate"}) is None    # the fix itself
+    assert floorplan_guard(crew, {"do": "trunk", "site": 21}, forbid=True)        # forbidding the bus's trunks
+    assert floorplan_guard(crew, {"site": 21}, forbid=True)
+    assert floorplan_guard(crew, {"do": "remove", "site": 23}, forbid=True) is None   # agrees with the guard
     assert floorplan_guard(crew, {"do": "replace", "site": 23, "force": True, "with": {"do": "build"}})
     assert floorplan_guard(crew, {"do": "remove", "site": 23})
     assert floorplan_guard(crew, {"do": "replace", "site": 5, "with": {"do": "build"}}) is None

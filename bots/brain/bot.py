@@ -378,7 +378,10 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
                         log(f"[brain] forbidden by the overseer, left out of the plan: {banned_now}")
                         for t in banned_now:
                             tel.event("dropped", goal=t, why="forbidden by the overseer", where="strategist plan")
-                    kept = carry_over(crew, old_goals, goals, "strategist plan", tel.event)
+                    # its own old goals that are still valid stay too (at most overseer.CARRY_PLAN_MAX), unless
+                    # the plan's "drop" list names them (run 4f7178: 83 drops, blue blocks dropped 3x in 15 min)
+                    kept = carry_over(crew, old_goals, goals, "strategist plan", tel.event,
+                                      keep_plan=True, drop=plan.get("drop"))
                     if kept:                                    # the overseer's, the fixer's, the close-out's own
                         log(f"[brain] kept from the old queue (the new plan does not cover them): {kept}")
                     goals = goals or [{"do": "wait", "seconds": 30}]

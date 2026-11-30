@@ -14,7 +14,11 @@ plan goal. The queues stay (the plan, the urgent fixes, the close-out), but ever
 - a relink that found no measurable cause UNKNOWN_RELINKS times for one port is not done again: that port gets
   a second trunk instead (unknown_relink);
 - every decision is recorded with who made it, and every decider sees the same summary (who asked for what,
-  what was vetoed, what was dropped and why).
+  what was vetoed, what was dropped and why);
+- every refusal, whichever guard said no (the agenda's holds, an overseer forbid, the floorplan guard, the
+  consumer gate), is counted per (asker, goal, reason): the summary's "refused" lists the ones that repeat
+  within REFUSE_WINDOW_MIN, and "dropped_by_new_plan" the goals a new plan took out of the queue. Information
+  only: nothing is held back for having been refused (run 4f7178: 17 and 44 refusals of one trunk nobody saw).
 """
 from __future__ import annotations
 
@@ -33,6 +37,11 @@ FAIL_HOLD_MIN = 60.0           # ...or these game minutes pass; then it gets one
 NEVER_HELD = ("wait", "feed", "act", None)   # fuel by hand changes minute to minute; "act" goals all share one target
 REASON_CHARS = 120             # a reason is compared on its first characters (the rest lists alternatives tried)
 UNKNOWN_RELINKS = 2            # relinks of one port that found "no measurable cause" before it gets a second trunk
+REFUSE_WINDOW_MIN = 30.0       # refusals counted over these game minutes...
+REFUSE_SHOW_N = 2              # ...and shown to the deciders once one (asker, goal, reason) repeats this often
+REFUSE_LIST_MAX = 6            # entries in the summary's "refused" and "dropped_by_new_plan" lists
+REFUSE_BOOK_MAX = 120          # (asker, goal, reason) entries remembered at most (the oldest go first)
+PLAN_DROPS_KEPT = 12           # goals a new plan took out of the queue, remembered at most
 
 
 def reason_key(msg) -> str:
@@ -132,6 +141,46 @@ class Agenda:
     def note_dropped(self, minute: float, goal: dict, who: str, why: str = "") -> None:
         self.dropped[_target(goal)] = (float(minute), who, str(why)[:160])
         self.record(minute, who, "drop", goal, why)
+
+    # ------------------------------------------------------------------ refusals and plan drops (information only)
+    def note_refused(self, minute: float, who: str, goal: dict, why: str) -> None:
+        """Count a refusal of this decider's goal under its reason (numbers taken out, reason_key), and record it.
+        Every refusal path calls this; summary() shows the ones that repeat. It never holds anything back."""
+        if not isinstance(goal, dict):
+            return
+        minute = float(minute)
+        book = self._book("refusals")
+        key = (str(who), _target(goal), reason_key(why))
+        e = book.get(key)
+        if e is None:
+            e = book[key] = {"who": str(who), "goal": _short(goal), "minutes": []}
+        e["why"] = str(why)[:160]
+        e["minutes"] = [m for m in e["minutes"] if minute - m < REFUSE_WINDOW_MIN][-20:] + [round(minute, 1)]
+        if len(book) > REFUSE_BOOK_MAX:            # the entries refused longest ago go first
+            for k in sorted(book, key=lambda k: book[k]["minutes"][-1])[:len(book) - REFUSE_BOOK_MAX]:
+                book.pop(k, None)
+        self.record(minute, who, "refused", goal, why)
+
+    def refused(self, now: float, who: str | None = None) -> list[str]:
+        """The refusals that repeat (REFUSE_SHOW_N+ times in the last REFUSE_WINDOW_MIN game minutes), most first:
+        "<goal> (<who>, <n>x in 30 min): <reason>". who: only that decider's."""
+        rows = []
+        for e in self._book("refusals").values():
+            n = sum(1 for m in e["minutes"] if now - m < REFUSE_WINDOW_MIN)
+            if n >= REFUSE_SHOW_N and (who is None or e["who"] == who):
+                rows.append((n, e["minutes"][-1], e))
+        rows.sort(key=lambda r: (-r[0], -r[1]))
+        return [f"{e['goal'][:80]} ({e['who']}, {n}x in {REFUSE_WINDOW_MIN:.0f} min): {e['why'][:100]}"
+                for n, _, e in rows[:REFUSE_LIST_MAX]]
+
+    def note_plan_drop(self, minute: float, goal: dict, where: str, why: str) -> None:
+        """A goal a new plan (strategist, overseer, close-out) took out of the queue: remembered for the deciders
+        (it used to be a telemetry event only: 83 drops in one run that no decider ever saw)."""
+        if not isinstance(goal, dict):
+            return
+        drops = self.__dict__.setdefault("plan_drops", deque(maxlen=PLAN_DROPS_KEPT))
+        drops.append({"minute": round(float(minute), 1), "goal": _short(goal), "where": str(where),
+                      "why": str(why)[:120]})
 
     def note_done(self, minute: float, goal: dict) -> None:
         t = _target(goal)
@@ -285,7 +334,7 @@ class Agenda:
         t = _target(goal)
         hold = self.holds(crew, goal, who)
         if hold is not None:
-            self.record(now, who, "refused", goal, hold)
+            self.note_refused(now, who, goal, hold)
             return False, f"not queued: {hold}"
         at = self.where_is(crew, goal)
         if at is not None:
@@ -322,6 +371,11 @@ class Agenda:
             "dropped_recently": [f"{t[:90]} by {d[1]} {now - d[0]:.0f} min ago: {d[2][:80]}"
                                  for t, d in self.dropped.items() if now - d[0] < HOLD_DROPPED_MIN][:6],
             "held_after_failing": [f"{h['goal'][:80]}: {h['why'][:120]}" for h in self._book("stuck").values()][:6],
+            # refused again and again (any guard): asking unchanged is refused again
+            "refused": self.refused(now),
+            "dropped_by_new_plan": [f"{d['minute']} {d['goal'][:80]} ({d['where']}): {d['why'][:70]}"
+                                    for d in list(self.__dict__.get("plan_drops") or [])
+                                    if now - d["minute"] < REFUSE_WINDOW_MIN][-REFUSE_LIST_MAX:],
             "decisions": [f"{h['minute']} {h['who']} {h['action']} {h['goal'][:80]}"
                           + (f" ({h['why'][:60]})" if h["why"] else "") for h in list(self.history)[-n:]],
         }
