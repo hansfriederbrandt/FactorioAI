@@ -48,7 +48,9 @@ GOAL_HELP = """Goals you may give (JSON objects, done in order by the crew):
 - {"do": "relink", "site": <id>, "item"?: "<item>"}  take up the belts into one site's input ports and lay them
                                                     again (from a plate line built since, or around what walled
                                                     them in): rework one input, not the whole site. A link reaches
-                                                    at most 220 tiles: a farther source needs a trunk
+                                                    at most 220 tiles: a farther source needs a trunk. With
+                                                    "merge": true (belt_mains' could_merge) its belt of its own
+                                                    becomes a branch off a belt passing near it
 - {"do": "trunk", "site": <id>, "item": "<item>"}  one long belt (more than 220 tiles) from the nearest spare source
                                                     of the item into the site's unfed port, as a goal of its own.
                                                     Only for a far source: a nearer mine or a factory next to its
@@ -93,6 +95,11 @@ GOAL_HELP = """Goals you may give (JSON objects, done in order by the crew):
                                                     (e.g. the mine feeding the factory you are about to build)
 Modules:
 """ + "\n".join(f"- {m.name}: {m.describe}" for m in MODULES.values())
+
+
+def _belt_mains(crew) -> list[dict]:
+    from .overseer import belt_mains
+    return belt_mains(crew)
 
 
 def _upkeep_status(crew) -> dict:
@@ -179,6 +186,8 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
         # every input port no belt feeds, with why (nodes.py): routing, not totals, says what is short
         **_nodes(crew),
         "short_coal_belts": crew.coal_chains(),
+        # per item: separate belts, branches and side feeds, and links that could branch off a belt near them
+        "belt_mains": _belt_mains(crew),
         # belts of any item whose source makes less than their ports take (the link step feeds spare sources in)
         "short_belts": [c for c in crew.short_chains() if c["item"] != "coal"],
         # which sites run on their own (sealed: left alone), and what still needs hands or repair, with the fix
@@ -554,6 +563,9 @@ its output (base_status.idle, after 45 minutes) and may then be removed for its 
 Inputs are matched by rate: a source chest gives what one drill, furnace or factory share makes, and a belt
 that feeds more than that is listed in short_belts; the link step feeds an unused source of the item into it
 from the side. When no source is spare, build more of the item, not another link.
+One main belt per material: new links branch off a belt of the item that passes near (spare sources join it from
+the side) before laying a belt of their own. "belt_mains" says per item how many separate belts there are and
+which could merge, with the relink that does it ("merge": true); order a few when an item runs on many belts.
 Grow out of hands as players do: a workshop item made in bulk (8+/min) gets a belt factory once belts can make
 it (the courier is one man and cannot carry rocket-scale amounts), and the building the crew keeps
 hand-crafting gets a small factory of its own (a mall); base_status.next_growth shows both and the close-out

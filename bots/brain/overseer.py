@@ -102,6 +102,11 @@ Look hard at, among others:
   again, from the same source. The crew diagnoses every relink and swaps in the fitting repair anyway.
 - belts: unfed ports, stuck links and why, short coal belts. A port nobody can belt to needs its consumer moved
   (replace it with the same build, which goes on open ground near its inputs) or a new source next to it.
+- belt_mains: per item, how many separate belts carry it, how many branches (taps) and side feeds (boosts) they
+  have, and "could_merge": links with a belt of their own that could branch off a belt passing near instead, each
+  with its order ({{"do": "relink", "site": id, "item": item, "merge": true}}: the branch is planned first, and the
+  old belt stays if it cannot be laid). One main belt per material from a mining area beats a belt per consumer:
+  order merges when an item runs on many separate belts, coal first, a few at a time and not while it is short.
 - power: capacity against what the network really draws (power.demand_kw; demand_source says whether the game
   measured it). Do not build power for full_load_kw. Too little power is urgent; far too much is wasted iron.
 - coal: mined against burned, boilers and furnace rows fed by hand that the foreman cannot keep up with.
@@ -243,6 +248,16 @@ def _links(crew) -> list[dict]:
              "kind": ln.get("kind"), "laid_minute": ln.get("minute")} for ln in getattr(crew, "links", [])]
 
 
+def belt_mains(crew) -> list[dict]:
+    """Per item: separate belts, taps, boosts, belt pieces, and links that could merge into a belt passing near
+    them, each with its relink order (crew.belt_mains). Run 20261130-103306: coal ran on 16 belts of their own
+    and no decider could see it."""
+    try:
+        return crew.belt_mains() if hasattr(crew, "belt_mains") else []
+    except Exception:  # noqa: BLE001 - a report line is never worth a crash
+        return []
+
+
 def _diagnoses(crew) -> list[dict]:
     try:
         from .triage import diagnoses
@@ -293,6 +308,7 @@ def full_report(crew, base_report: dict, results: list[dict], previous: list[dic
         "machines": per_site,
         "idle": idle,
         "links": _links(crew),
+        "belt_mains": belt_mains(crew),
         "repair_diagnoses": _diagnoses(crew),
         "ports": ports,
         "plates": plates,

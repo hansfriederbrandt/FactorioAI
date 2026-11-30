@@ -306,7 +306,13 @@ def test_a_coal_belt_takes_only_the_ports_its_chest_can_feed():
     crew, mine, b1, b2, first = _coal_crew(GridWorld())
     free = crew._free_outputs("coal", b2, need=30)
     assert [(x, y) for x, y, _ in free] == [(0.5, 10.5)]          # the first chest already feeds a boiler
-    assert crew._belt_taps("coal", b2, need=30) == []              # so its belt lends no coal to a second one
+    # its belt lends coal to a second boiler only because the spare chest beside it can be fed in from the side
+    # (run 20261130-103306: one main belt, not a belt per chest); with that chest promised elsewhere it lends none
+    assert crew._belt_taps("coal", b2, need=30)
+    assert crew._reserves[("coal", (0.5, 0.5))] == [(0.5, 10.5)]
+    crew._promised = {(0.5, 10.5)}
+    assert crew._belt_taps("coal", b2, need=30) == []
+    crew._promised = set()
     first["port"]["per_minute"] = 5.6                              # a furnace row leaves room for more
     assert crew._belt_taps("coal", b2, need=5.6)
 

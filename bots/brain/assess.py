@@ -1037,6 +1037,11 @@ def _nodes_view(crew) -> dict:
         return {}
 
 
+def _belt_mains(crew) -> list[dict]:
+    from .overseer import belt_mains
+    return belt_mains(crew)
+
+
 def _agenda(crew):
     try:
         from .agenda import agenda_of, now_of
@@ -1076,6 +1081,7 @@ def situation(crew, alerts: list[dict], doctrine: str = "") -> dict:
         "short_coal_belts": crew.coal_chains() if hasattr(crew, "coal_chains") else [],
         "short_belts": [c for c in (crew.short_chains() if hasattr(crew, "short_chains") else [])
                         if c["item"] != "coal"],
+        "belt_mains": _belt_mains(crew),
         "sealed_sites": sorted(getattr(crew, "sealed", {})),
         "current_goal_is_frontier": _frontier(crew),
         "foreman_priority": crew.foreman.priority,
