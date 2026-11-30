@@ -74,6 +74,22 @@ def test_an_eras_own_recipe_researched_early_waits_for_its_slot_too():
     assert zones.waits_for_zone(crew, "chemical-science-pack") is None          # its own recipe not in: as asked
     minute["now"] += zones.ERA_WAIT_MAX + 1
     assert zones.waits_for_zone(crew, "advanced-circuit") is None               # the era never came: free-form
+    crew.kn.unlocked |= zones.OPEN_RECIPES[2]                                  # the rest comes in much later
+    why = zones.waits_for_zone(crew, "chemical-science-pack")
+    assert why and "era 2" in why                                              # a fresh wait, not the used-up one
+
+
+def test_every_later_era_slot_item_is_one_of_its_eras_own_recipes():
+    """An item a later era puts in a slot waits for it only if it is one of OPEN_RECIPES[era] (else, researched
+    before the era, it would go up outside the zones)."""
+    from atlas.plan.graph import Kit
+    kit = Kit.for_research(set())
+    for n in sorted(zones.SEGMENTS):
+        if n == 1:
+            continue
+        earlier = {s.product for m in zones.SEGMENTS if m < n for s in zones.segment_specs(m, kit)}
+        new = {s.product for s in zones.segment_specs(n, kit)} - earlier
+        assert new <= zones.OPEN_RECIPES[n], (n, new - zones.OPEN_RECIPES[n])
 
 
 def test_the_silo_goes_into_the_floorplans_silo_slot():

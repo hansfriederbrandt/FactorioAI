@@ -3542,7 +3542,10 @@ def waits_for_zone(crew, item: str) -> str | None:
     # factory (and its own cable and green-circuit feeders) went up outside the zones while era 2 waited on
     # chemical-science-pack, with nothing yet to use the circuits
     now = crew._minute() if hasattr(crew, "_minute") else 0.0
-    since = z.__dict__.setdefault("era_wait_since", {}).setdefault(era, now)
+    # its own clock while research is still missing: an early wait that ran out (rail researched long before the
+    # purple era) must not use up the wait the era's science gets once all its recipes are in
+    key = f"{era}:{','.join(missing)}" if missing else era
+    since = z.__dict__.setdefault("era_wait_since", {}).setdefault(key, now)
     if now - since > ERA_WAIT_MAX:
         return None                                   # it cannot open: free-form rather than nothing
     why = (f"the era opens once {', '.join(missing)} is researched" if missing else
