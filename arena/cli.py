@@ -182,6 +182,9 @@ def cmd_local_run(args) -> None:
                     from brain.overseer import Overseer  # type: ignore
                     from dotenv_lite import load_env  # type: ignore
                     load_env()
+                    if args.overseer_minutes is None:   # real minutes into game minutes at this run's clock speed
+                        speed = float(s.tasks[args.task].clock_speed or 1.0)
+                        args.overseer_minutes = round(args.overseer_real_minutes * speed, 1)
                     overseer = Overseer(openai_bot.make_client(args.provider, None, None), args.overseer_model,
                                         effort=None if args.overseer_effort == "none" else args.overseer_effort,
                                         period_min=args.overseer_minutes, max_cost_usd=args.overseer_max_cost,
@@ -496,8 +499,12 @@ def main(argv: list[str] | None = None) -> None:
     # fixes the run in the game and may overrule the guards; on medium it cost $0.05 a look
     p.add_argument("--overseer-effort", choices=["none", "minimal", "low", "medium", "high", "xhigh"],
                    default="high", help="the overseer's reasoning effort")
-    p.add_argument("--overseer-minutes", type=float, default=10.0,
-                   help="game minutes between the overseer's looks (it may ask for 5-30)")
+    p.add_argument("--overseer-minutes", type=float, default=None,
+                   help="game minutes between the overseer's looks (it may ask for 5-30); default: "
+                        "--overseer-real-minutes of real time at the run's clock speed")
+    p.add_argument("--overseer-real-minutes", type=float, default=10.0,
+                   help="real minutes between the overseer's looks (2026-11-30: every 10 real minutes, the user's "
+                        "choice); used when --overseer-minutes is not given")
     p.add_argument("--overseer-max-cost", type=float, default=5.0, help="the overseer's own cost cap in USD")
     p.add_argument("--no-overseer", action="store_true", help="brain bot: no overseer")
     p.add_argument("--daily-max-cost", type=float, default=None,
