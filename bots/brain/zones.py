@@ -69,6 +69,7 @@ ANCHOR_SHIFTS = (0, -24, 24, -48, 48)    # where along a yard side the spine may
 ANCHOR_GAPS = (1, 24, 48)                # how far out from the yard
 KEEP = 2                  # quick layouts finished with the oil corridor (the best by score)
 RETRY_MIN = 20.0          # nothing fitted (too little land seen yet): try again after this many game minutes
+POWER_SLOTS = 4           # steam station slots reserved on the shore nearest the spine (plan_power)
 OIL_LAZY = True           # the oil corridor is reserved only once crude is known (Zones.reserve_oil), not up front
 # era segments: the targets each is sized for (items a second; each later segment keeps the earlier ones). Segment 1
 # is what the brain's road asks of red and green (roadmap.SCIENCE_RATE: 15/min each), not the whole era's 30
@@ -103,10 +104,13 @@ SEGMENT_ZONES = ("make", "science")       # smelting stays with the brain's fiel
 # a segment opens only once these are unlocked (and see ready()). The strip designer needs assemblers and
 # long-handed inserters (automation): the zones test, seed 737373, researched logistics first, and segment 1
 # failed "no layout candidate" until automation was in
-# Segment 1 also waits for green science: the opening (red science included) stays the brain's own, organic, in the
-# start yard; zoning starts with green (run 20261127-145615: its first red factory went 150 tiles out along the
-# spine before any bus, the copper belt to it failed twice, and red was automated only at game minute 66)
-OPEN_RECIPES = {1: {"underground-belt", "assembling-machine-1", "long-handed-inserter", "logistic-science-pack"},
+# Segment 1 no longer waits for green science. It did (run 20261127-145615: its first red factory went 150 tiles out
+# along the spine before any bus), but logistics needs red science, so the opening's red factory always stands
+# before segment 1 can open, and a slot factory lays its bus first now (bus_first). Run 4f7178: green was in at
+# minute ~111 and built round the start yard, logistics only by ~240 (the planner dropped it at minute 23), and
+# segment 1 opened at 251, after the whole opening stood. The floorplan now asks for the research it waits on
+# (gate_research) and opens once logistics and electric mining are in; green goes straight into its slot.
+OPEN_RECIPES = {1: {"underground-belt", "assembling-machine-1", "long-handed-inserter"},
                 2: {"chemical-science-pack", "advanced-circuit", "engine-unit"},
                 3: {"production-science-pack", "rail", "electric-furnace", "productivity-module"},
                 4: {"utility-science-pack", "low-density-structure", "flying-robot-frame", "processing-unit"},
@@ -621,6 +625,33 @@ class Zones:
         centre, yard, fp = self.plan(world, base, log=log)
         return self.apply(centre, yard, fp, log=log)
 
+    # ------------------------------------------------------------ rooms kept for one builder's growth
+    def reserve_room(self, key: str, tiles) -> int:
+        """Keep tiles free for one builder only (a workshop floor's growth): no other building, belt or pole goes
+        there (slot_only); the owner takes them back with release_room as it grows. Returns how many tiles."""
+        tiles = set(tiles) - self.block
+        if not tiles:
+            return 0
+        self.__dict__.setdefault("rooms", {}).setdefault(key, set()).update(tiles)
+        self.block |= tiles
+        self._refresh()
+        return len(tiles)
+
+    def _rooms(self) -> set:
+        """Every tile kept as a room (planners on their own ground keep off them)."""
+        return set().union(*(self.__dict__.get("rooms") or {}).values()) if self.__dict__.get("rooms") else set()
+
+    def room_of(self, key: str) -> set:
+        return set((self.__dict__.get("rooms") or {}).get(key, ()))
+
+    def release_room(self, key: str, tiles=None) -> None:
+        mine = (self.__dict__.get("rooms") or {}).get(key)
+        if not mine:
+            return
+        give = set(mine) if tiles is None else set(tiles) & mine
+        mine -= give
+        self.release(give)
+
     def release(self, tiles) -> None:
         """Give tiles back (a slot the segment does not need after all)."""
         tiles = set(tiles)
@@ -642,11 +673,70 @@ class Zones:
         snap["yard"] = self.yard or snap["yard"]
         return snap
 
+    def _ledger_now(self, snap: dict):
+        """A ledger of today's ground with every corridor and slot of the floorplan claimed (plan_oil, plan_power)."""
+        scan_p = planning_scan(snap["scan"], snap["blocked"] | rect_tiles(snap["yard"]) | self._head_keep() | self._rooms())
+        led = _base_ledger(scan_p)
+        for cid, c in self.corridors.items():
+            claim = _claim("corridor", cid, c.kind)
+            led._claims[cid], led._tiles[cid] = claim, set(c.tiles)
+            for t in c.tiles:
+                led._owner[t] = claim
+        for s in self.slots:
+            claim = _claim("slot", s.id, s.zone)
+            led._claims[s.id], led._tiles[s.id] = claim, set(s.tiles)
+            for t in s.tiles:
+                led._owner[t] = claim
+        return scan_p, led
+
+    def plan_power(self, snap: dict, want: int = POWER_SLOTS):
+        """Steam station slots on the shore nearest the spine, with a corridor to it (atlas floorplan.place_power)
+        on today's ground: (corridors, slots) to add, both empty when no shore fits. Run 4f7178: stations went up
+        at whatever water was nearest the base, two of them hand-fed all game, one whose coal belt failed 12
+        times; the zones dropped Atlas's power slots."""
+        from atlas.layout.floorplan import Floorplan, place_power
+        scan_p, led = self._ledger_now(snap)
+        fp = Floorplan(scan_p, led, self.anchor or (0, 0), self.heading or (1, 0), dict(self.corridors),
+                       list(self.slots), demand={"power": int(want)})
+        place_power(fp)
+        corr = {cid: c for cid, c in fp.corridors.items() if c.kind == "power" and cid not in self.corridors}
+        have = {s.id for s in self.slots}
+        slots = [s for s in fp.slots if s.zone == "power" and s.id not in have]
+        return corr, slots
+
+    def apply_power(self, corr: dict, slots: list, log=None) -> int:
+        if not slots:
+            self.warnings.append("no power slot fits on a shore near the spine")
+            return 0
+        self.corridors.update(corr)
+        self.slots += slots
+        ctiles = set().union(*(c.tiles for c in corr.values())) if corr else set()
+        stiles = set().union(*(s.tiles for s in slots))
+        self.block |= ctiles | stiles
+        self.belt_ok |= ctiles - stiles
+        self._refresh()
+        self._fp = None
+        if log:
+            log(f"[zones] {len(slots)} power slot(s) reserved on the shore ({', '.join(s.id for s in slots)})")
+        return len(slots)
+
+    def power_spot(self):
+        """A free power slot for a steam station: (the slot, its centre), its land given back for the station
+        (claimed), or None. The slot starts on the land tile next to the water (atlas _shore_rect)."""
+        claimed = self.__dict__.get("claimed") or {}
+        for s in self.slots:
+            if s.zone != "power" or s.id in claimed:
+                continue
+            x0, y0, sw, sh = s.rect
+            self.claim(s, "steam")
+            return s, (x0 + sw / 2, y0 + sh / 2)
+        return None
+
     def plan_oil(self, snap: dict):
         """The oil corridor from the nearest crude field to the spine (atlas floorplan.place_oil) on today's
         ground, around everything reserved and built: (corridors, slots) to add, both empty when none fits."""
         from atlas.layout.floorplan import Floorplan, place_oil
-        scan_p = planning_scan(snap["scan"], snap["blocked"] | rect_tiles(snap["yard"]) | self._head_keep())
+        scan_p = planning_scan(snap["scan"], snap["blocked"] | rect_tiles(snap["yard"]) | self._head_keep() | self._rooms())
         led = _base_ledger(scan_p)
         for cid, c in self.corridors.items():
             claim = _claim("corridor", cid, c.kind)
@@ -697,7 +787,7 @@ class Zones:
         sp = self.corridors.get("spine")
         if sp is None or not sp.cells:
             return None, []
-        scan_p = planning_scan(snap["scan"], snap["blocked"] | rect_tiles(snap["yard"]) | self._head_keep())
+        scan_p = planning_scan(snap["scan"], snap["blocked"] | rect_tiles(snap["yard"]) | self._head_keep() | self._rooms())
         led = _base_ledger(scan_p)
         for cid, c in self.corridors.items():
             claim = _claim("corridor", cid, c.kind)
@@ -1585,7 +1675,10 @@ def science_check(crew, z, now: float) -> str:
         asked["pack-lines"] = now
         notes.append("zones: the labs' pack lines queued (not laid yet)")
     notes += switch_to_bus(crew, lb.n, packs & laid, leftovers_only=True)
+    unlocked = getattr(getattr(crew, "kn", None), "unlocked", None)
     for b in makers:
+        if unlocked is not None and b.product not in unlocked:
+            continue                          # (segment 1 opens before green's recipe: its slot waits for it)
         if not z.is_built(b) and due(b.key):
             goal = {"do": "build", "module": "factory", "item": b.product,
                     "per_minute": round(float(b.spec.per_s) * 60, 1),
@@ -1618,6 +1711,117 @@ def science_check(crew, z, now: float) -> str:
     return "; ".join(notes)
 
 
+# ==================================================================== one set of factories, not two
+# Run 4f7178: segment 1's slot factories for red and green science, gears and circuits went up at minutes 290-356,
+# and the start yard's own red (site 16) and green (site 19) factories kept running beside them on the same scarce
+# iron until the end. Once a slot factory runs, the start-yard factory for the same item comes down as soon as
+# nothing standing takes from it any more (its links go first: the slot's labs retire the old labs, so the old
+# packs factory loses its last consumer; then its gear and circuit feeders lose theirs), and its inputs go back
+# to the pool (spare for the bus head).
+GATE_ASK_MIN = 20.0        # the research segment 1 waits on is asked again at most this often
+GATE_TECHS = (("assembling-machine-1", "automation"), ("long-handed-inserter", "automation"),
+              ("underground-belt", "logistics"))
+RETIRE_SLOT_MIN = 10.0     # a slot factory runs this long (every port fed, machines working) before its twin goes
+
+
+def _slot_running(site) -> bool:
+    if not all(pt.get("fed") for pt in site.params.get("ports", []) if pt.get("item")):
+        return False
+    census = getattr(site, "census", None) or {}
+    working = sum(int(c.get("working", 0)) for name, c in census.items() if "assembling-machine" in name)
+    return working > 0 or (getattr(site, "health", None) or {}).get("working", 0) > 0
+
+
+def _takers(crew, site, item: str) -> list:
+    """Standing sites that take `item` from this site by belt (links out of its chests or line, taps of them)."""
+    srcs = {(x, y) for x, y, s in crew.outputs(item) if s is site}
+    if not srcs:
+        return []
+    root = getattr(crew, "_coal_root", lambda ln: tuple(ln.get("source") or ()))
+    out = []
+    for ln in getattr(crew, "links", []):
+        if ln.get("item") != item:
+            continue
+        r = root(ln)
+        if tuple(ln.get("source") or ()) in srcs or (r is not None and tuple(r) in srcs):
+            to = crew.base.get(ln.get("to_site"))
+            if to is not None and to is not site:
+                out.append(to)
+    for key in (getattr(crew, "science_links", None) or {}):
+        if tuple(key) in srcs:
+            out.append(site)                          # packs to a research station
+    return out
+
+
+def gate_research(crew, z, now: float) -> str:
+    """While the floorplan is reserved and segment 1 is shut for want of research, that research is asked for
+    (front of the queue, once a GATE_ASK_MIN): automation, then logistics (underground belts: the bus and every
+    slot design cross belts), and electric mining. Returns a note."""
+    if not z.reserved or z.is_open(1):
+        return ""
+    kn = getattr(crew, "kn", None)
+    unlocked = set(getattr(kn, "unlocked", ()) or ())
+    done = set(getattr(kn, "researched", ()) or ())
+    want = [t for r, t in GATE_TECHS if r not in unlocked]
+    if "electric-mining-drill" not in done and "electric-mining-drill" not in unlocked:
+        want.append("electric-mining-drill")
+    if not want:
+        return ""
+    tech = want[0]
+    asked = z.__dict__.setdefault("gate_asked", {})
+    if now - asked.get(tech, -1e9) < GATE_ASK_MIN:
+        return ""
+    goal = {"do": "research", "tech": tech,
+            "reflex": f"zones: segment 1 (the bus and its slots) opens once {tech} is in"}
+    if _propose_front(crew, goal):
+        asked[tech] = now
+        return f"zones: {tech} research queued (segment 1 waits for it)"
+    return ""
+
+
+def retire_twins(crew, z, now: float) -> str:
+    """The start-yard factories whose item a running slot factory of the live segment makes, with nothing standing
+    taking from them, proposed for removal (once per LABS_ASK_GAP_MIN). A science pack's twin waits until the
+    slot's labs run (the old labs take its packs by hand until then)."""
+    if not z.opened:
+        return ""
+    watch = z.__dict__.setdefault("retire_watch", {})
+    asked = z.__dict__.setdefault("labs_asked", {})
+    running: set[str] = set()
+    for s in crew.base.sites:
+        key = (s.params or {}).get("segment_block")
+        if not key or s.kind != "factory":
+            continue
+        item = s.params.get("item")
+        if not item:
+            continue
+        if not _slot_running(s):
+            watch.pop(key, None)
+            continue
+        if now - watch.setdefault(key, now) >= RETIRE_SLOT_MIN:
+            running.add(item)
+    if not running:
+        return ""
+    labs_run = "slot" in (z.__dict__.get("labs_running") or {})
+    notes = []
+    for s in list(crew.base.sites):
+        item = (s.params or {}).get("item")
+        if s.kind != "factory" or (s.params or {}).get("segment_block") or item not in running:
+            continue
+        if item.endswith("science-pack") and not labs_run:
+            continue
+        if _takers(crew, s, item) or not (now - asked.get(f"twin-{s.id}", -1e9) >= LABS_ASK_GAP_MIN):
+            continue
+        goal = {"do": "remove", "site": s.id,
+                "reflex": f"zones: the slot factory makes {item} now and nothing takes from site {s.id}: one set "
+                          "of factories, its inputs go back to the pool"}
+        if _propose(crew, goal):
+            asked[f"twin-{s.id}"] = now
+            notes.append(f"zones: start-yard {item} factory site {s.id} retired (its slot factory runs)")
+            crew.log(f"[zones] {notes[-1]}")
+    return "; ".join(notes)
+
+
 # ==================================================================== the crew's hooks
 def attach(crew, zones: Zones | None) -> None:
     """One Zones object for the crew, its world (world.free asks it) and the factory module."""
@@ -1630,6 +1834,27 @@ def attach(crew, zones: Zones | None) -> None:
         MODULES["factory"].zones = zones
     except Exception:  # noqa: BLE001
         pass
+
+
+def _safe(crew, what: str, fn, *args) -> str:
+    """One step of the build hook on its own: a failure is logged and skips only that step."""
+    try:
+        return fn(*args) or ""
+    except Exception as exc:  # noqa: BLE001 - the zones are an aid
+        try:
+            crew.log(f"[zones] {what} skipped: {type(exc).__name__}: {str(exc)[:140]}")
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
+
+def _plan_power_now(crew, z) -> str:
+    w = crew.w
+    snap = z.snapshot(w, crew.base)
+    snap["yard"] = z.yard or snap["yard"]
+    think = getattr(w, "think", None)
+    res = think("planning the power slots", z.plan_power, snap) if think is not None else z.plan_power(snap)
+    return "zones: power slots reserved" if z.apply_power(*res, log=crew.log) else ""
 
 
 def after_build(crew, site) -> str:
@@ -1663,6 +1888,12 @@ def after_build(crew, site) -> str:
                 if think is not None else z.plan(snap=snap)
             n = z.apply(*res, log=crew.log)
             note = f"zones: {n} tiles reserved out of the start yard"
+        if z.reserved and not any(s.zone == "power" for s in z.slots) and (
+                now - z.__dict__.get("power_tried", -1e9) >= RETRY_MIN):
+            z.power_tried = now
+            got = _safe(crew, "power slots", _plan_power_now, crew, z)
+            if got:
+                note = (note + "; " if note else "") + got
         if z.reserved and OIL_LAZY and "oil" not in z.corridors and \
                 (z.oil_tried is None or now - z.oil_tried >= RETRY_MIN):
             snap = z.oil_snapshot(w, crew.base)          # crude known: keep its corridor free from now on
@@ -1750,6 +1981,11 @@ def after_build(crew, site) -> str:
         if site.params.get("segment_block"):            # a slot factory: ports on laid lines are fed by their taps
             for n in z.live():
                 feed_ports(crew, n)
+        for what, fn in (("head check", head_check), ("research for segment 1", gate_research),
+                         ("retiring twins", retire_twins)):
+            got = _safe(crew, what, fn, crew, z, now)
+            if got:
+                note = (note + "; " if note else "") + got
         grown = grow_check(crew, z, now)
         if grown:
             note = (note + "; " if note else "") + grown
@@ -1935,6 +2171,10 @@ def survey(world, base, half: int = 160, step: int = 40) -> None:
 # ==================================================================== the segment bus, built
 BUS_BUDGET_MIN = 30.0     # game minutes a bus goal may take (crew.GOAL_BUDGET_MIN["bus"])
 HEAD_SHORT = 0.5          # a head port's sources give less than this share of its demand: plates first
+HEAD_FULL = 0.9           # a fed head port whose belt brings less than this share of what the era takes is short
+HEAD_CHECK_MIN = 15.0     # game minutes between looks at what the head ports really get (after_build)
+HEAD_ASK_MIN = 30.0       # the same head input's own plates are asked again at most this often
+HEAD_DRILLS_MIN = 4       # the head's own field has at least this many drills
 
 
 def step_key(s) -> tuple:
@@ -2093,6 +2333,7 @@ def update_head(crew, n: int, extra=()) -> list[str]:
         return []
     laid = set(site.params.get("laid") or ())
     want = seg.demand(z.active_blocks(n, extra))
+    planned = seg.demand([b for b in seg.blocks if b.ok and not b.growth])
     ports = site.params.setdefault("ports", [])
     have = {pt["item"]: pt for pt in ports}
     out = []
@@ -2101,41 +2342,151 @@ def update_head(crew, n: int, extra=()) -> list[str]:
         if item not in laid or item not in want:
             continue
         rate = round(want[item] * 60, 1)
-        if item in have:
-            have[item]["per_minute"] = rate
-        else:
-            hp["per_minute"] = rate
+        pt = have.get(item)
+        if pt is None:
+            pt = hp
             ports.append(hp)
+        pt["per_minute"] = rate
+        # what the whole era takes of it: the head's own supply is sized to this, ahead of the slots
+        pt["planned_per_minute"] = round(max(want[item], planned.get(item, 0.0)) * 60, 1)
         out.append(item)
     return out
 
 
-def head_supply(crew, n: int) -> str:
-    """Plates into the head: for each unfed head port, the plates first (mines or a dense field, when the spare
-    sources give less than HEAD_SHORT of its demand), then a trunk goal (crew.trunk: a long belt from the nearest
-    spare source, or a link when one is in reach) proposed through the agenda."""
+def head_want(pt) -> float:
+    """A minute of the item the head port is for: what the era's blocks take (planned_per_minute), at least what
+    the built ones do."""
+    return max(float(pt.get("per_minute") or 0), float(pt.get("planned_per_minute") or 0))
+
+
+def head_got(crew, pt) -> float:
+    """A minute of the item the head port's belt really brings: 0 unfed; its chain's share when the chain's ports
+    take more than its source gets (crew._budget, boosts and second trunks counted)."""
+    if not pt.get("fed"):
+        return 0.0
+    want = float(pt.get("per_minute") or 0)
+    gets = getattr(crew, "port_gets", None)
+    if gets is not None and getattr(crew, "links", None) is not None:
+        got = gets(pt)                                # inserters on the way counted (Crew.port_gets)
+        return want if got is None else got
+    links, budget, root_of = getattr(crew, "links", None), getattr(crew, "_budget", None), getattr(crew, "_coal_root",
+                                                                                                    None)
+    if not links or budget is None or root_of is None:
+        return want                                   # fed by the bus or a stub crew: as booked
+    end = tuple(pt.get("end") or ())
+    ln = next((q for q in links if (q.get("port") is pt or tuple((q.get("port") or {}).get("end") or ()) == end)
+               and q.get("boost_into") is None and q.get("kind") not in ("science", "trunk")), None)
+    if ln is None:
+        return want
+    root = root_of(ln)
+    load, supply = budget(pt["item"]).get(tuple(root) if root is not None else None) or [want, want]
+    if load <= 0.5:
+        return supply
+    return want * min(1.0, supply / load)
+
+
+def head_plates_goal(crew, pt, short: float) -> dict | None:
+    """The head's own plates: a field of the ore (a dense one near the base when its patches have room, else the
+    nearest big patch) sized to `short`, its smelting column beside the bus head (column_near), so its plate line
+    is a short belt into the head port, not whatever another line has left over. Run 4f7178: the head's iron came
+    from one 37.5/min mine for 350 game minutes while the bus took 130/min. None for an item that is no plate."""
+    ore = (getattr(crew, "PLATE_ORE", None) or {}).get(pt.get("item"))
+    if ore is None:
+        return None
+    from .outposts import DRILL_PER_MIN, belt_drills
+    unlocked = getattr(getattr(crew, "kn", None), "unlocked", None)
+    cap = belt_drills(unlocked) if unlocked is not None else 27
+    drills = max(HEAD_DRILLS_MIN, min(cap, math.ceil(short / DRILL_PER_MIN) + 1))
+    goal = None
+    try:
+        from .supply import near_field
+        full = getattr(crew, "patch_full", lambda r: False)
+        goal = near_field(crew, ore, short, "furnace") if not full(ore) else None
+    except Exception:  # noqa: BLE001 - a stub crew: the plain outpost
+        goal = None
+    if goal is None:
+        goal = {"do": "build", "module": "outpost", "resource": ore, "count": drills, "near_first": True}
+    goal = dict(goal)
+    goal["count"] = max(int(goal.get("count") or 0), drills) if not goal.get("near_base") else goal["count"]
+    goal["column_near"] = list(pt.get("approach") or pt.get("end"))
+    goal["for_head"] = pt["item"]
+    return goal
+
+
+def head_supply(crew, n: int, now: float | None = None) -> str:
+    """Plates into the head. Every head port, fed or not, is weighed by what its belt really brings (head_got)
+    against what the era takes (head_want). One short of HEAD_FULL gets:
+    - its own plates when the spare sources cannot cover the gap (head_plates_goal: a field whose column stands
+      beside the head; once a HEAD_ASK_MIN), and
+    - a trunk goal: an unfed port's first feed, a fed one's second belt joined from the side (crew.trunk ->
+      _second_trunk); the boost step also feeds the new column's line in by itself."""
     site = bus_site(crew, n)
     if site is None:
         return ""
+    z = crew.zones
+    if now is None:
+        now = crew._minute() if hasattr(crew, "_minute") else 0.0
+    asked = z.__dict__.setdefault("head_asked", {})
     notes = []
     for pt in site.params.get("ports", []):
-        if pt.get("fed") or not pt.get("item"):
+        if not pt.get("item"):
             continue
-        item, want = pt["item"], float(pt.get("per_minute") or 0)
-        more = getattr(crew, "_more_plates", None)
+        item, want = pt["item"], head_want(pt)
+        try:
+            got = head_got(crew, pt)
+        except Exception:  # noqa: BLE001 - a crew without belts: as booked
+            got = want if pt.get("fed") else 0.0
+        if pt.get("fed") and got >= HEAD_FULL * want:
+            continue
+        short = want - got
         try:
             spare = crew.spare_rate(item)
         except Exception:  # noqa: BLE001 - a stub crew
             spare = want
-        if more is not None and item in getattr(crew, "PLATE_ORE", {}) and spare < HEAD_SHORT * want:
-            try:
-                got = more(item, want - spare)
-                if got:
-                    notes.append(got)
-            except Exception as exc:  # noqa: BLE001 - the trunk still takes whatever plates there are
-                notes.append(f"plates for the head failed: {str(exc)[:100]}")
+        if spare < short and now - asked.get(item, -1e9) >= HEAD_ASK_MIN:
+            goal = head_plates_goal(crew, pt, short - spare)
+            if goal is not None:
+                goal["reflex"] = (f"zones: the bus head takes {want:.0f} {item}/min and gets {got:.0f}; the spare "
+                                  f"sources have {spare:.0f}: its own field, its column beside the head")
+                if _propose_front(crew, goal):
+                    asked[item] = now
+                    notes.append(f"the head's own {item} queued ({goal['resource']}, {goal['count']} drills)")
         if propose_trunk(crew, site, item):
-            notes.append(f"trunk of {item} into the bus head queued")
+            notes.append(f"{'second ' if pt.get('fed') else ''}trunk of {item} into the bus head queued")
+    return "; ".join(notes)
+
+
+def _propose_front(crew, goal: dict) -> bool:
+    try:
+        from .agenda import agenda_of
+        ok, _ = agenda_of(crew).propose(crew, goal, who="zones", front=True)
+        return bool(ok)
+    except Exception:  # noqa: BLE001 - a crew without an agenda: queue it plainly
+        urgent = getattr(crew, "urgent", None)
+        same = lambda g: {k: v for k, v in g.items() if k != "reflex"} == \
+            {k: v for k, v in goal.items() if k != "reflex"} or \
+            (goal.get("for_head") is not None and g.get("for_head") == goal.get("for_head"))
+        if urgent is None or any(same(g) for g in urgent):
+            return False
+        urgent.append(goal)
+        return True
+
+
+def head_check(crew, z, now: float) -> str:
+    """Every HEAD_CHECK_MIN: the live bus's head ports weighed again (head_supply). Before this they were looked at
+    only when a bus goal ran, and a port counted as done once any belt fed it."""
+    last = z.__dict__.get("head_checked")
+    if last is not None and now - last < HEAD_CHECK_MIN:
+        return ""
+    z.head_checked = now
+    notes = []
+    for n in z.live():
+        if bus_site(crew, n) is None:
+            continue
+        update_head(crew, n)
+        h = head_supply(crew, n, now)
+        if h:
+            notes.append(h)
     return "; ".join(notes)
 
 
