@@ -180,3 +180,15 @@ def test_science_goals_and_deciders_own_factory_orders_turn_into_slot_growth():
     finally:
         zones.grow_slot = real
     assert calls == ["automation-science-pack", "iron-gear-wheel"]
+
+
+def test_a_slot_block_whose_site_is_taken_up_is_offered_again():
+    scan, w, base, z, seg = planned(FIXTURE)
+    z2 = _zones_copy(z, w)
+    gear = next(b for b in z2.segment(1).blocks if b.product == "iron-gear-wheel" and not b.growth)
+    for blk in z2.segment(1).blocks:
+        z2.mark_built(blk, (0, 0))
+    assert z2.slot_block("iron-gear-wheel") is None or z2.slot_block("iron-gear-wheel").key != gear.key
+    assert z2.unmark_built(gear.key)
+    assert z2.slot_block("iron-gear-wheel").key == gear.key      # the rebuild goes back into its own slot
+    assert not z2.unmark_built(gear.key)

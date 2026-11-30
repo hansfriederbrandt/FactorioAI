@@ -205,6 +205,17 @@ class Crew:
         20261119-202811: 66 game minutes of walking between coal chests with a full inventory)."""
         if getattr(self, "supervisor", None) is not None:
             self.supervisor.tick(self)
+        z = getattr(self, "zones", None)
+        if z is not None and hasattr(z, "prune_built") and getattr(z, "opened", None):
+            now = self._minute()
+            if now - self.__dict__.get("_prune_at", -1e9) >= 5.0:
+                self.__dict__["_prune_at"] = now
+                try:
+                    freed = z.prune_built(self.w, self.base)
+                    if freed:
+                        self.log(f"[zones] slot block(s) {freed} stood empty with no site: free for their item again")
+                except Exception as exc:  # noqa: BLE001 - the floorplan never fails a goal
+                    self.log(f"[zones] built check skipped: {type(exc).__name__}: {str(exc)[:100]}")
         try:                                            # filler research gives way to the roadmap (once a minute)
             self.research_road_check()
         except Exception as exc:  # noqa: BLE001 - research never fails a goal
@@ -2022,6 +2033,9 @@ class Crew:
                 self._in_row_field = False
 
     SLOT_CLEARABLE = ("labs", "research_station")   # storage chests are movable already (make_way)
+    # the poles a removed site left standing (a "poles" stub): its slot's rebuild takes them up and powers itself
+    # (run 20261130-150303: the gear block's replacement found make-1's old poles and went up free-form)
+    SLOT_CLEARABLE_STUBS = ("poles",)
 
     def build(self, goal: dict) -> str:
         """Build a module (_build_one); a floorplan slot it must go into that has buildings on it is cleared of what
@@ -2044,7 +2058,7 @@ class Crew:
         gone, kept = [], []
         for s in sites:
             ok = s.kind.startswith("unfinished") or (s.kind in self.SLOT_CLEARABLE
-                                                     and not (s.params or {}).get("segment_block"))
+                                                     and not (s.params or {}).get("segment_block"))                 or (s.kind in self.SLOT_CLEARABLE_STUBS and (s.params or {}).get("from_site") is not None)
             if not ok:
                 kept.append(f"site {s.id} ({s.kind})")
                 continue
@@ -4468,6 +4482,15 @@ class Crew:
         self.base.remove(site)
         self.foreman.forget(site)
         self._prune_link_fails()
+        key = (site.params or {}).get("segment_block")
+        z = getattr(self, "zones", None)
+        if key and z is not None and hasattr(z, "unmark_built"):
+            try:
+                if z.unmark_built(key):
+                    self.log(f"[zones] slot block {key} is free again: the next {site.params.get('item') or 'build'} "
+                             "goes back into it")
+            except Exception as exc:  # noqa: BLE001 - the floorplan never stops a removal
+                self.log(f"[zones] slot block {key} not freed: {type(exc).__name__}: {str(exc)[:100]}")
         if kept:                              # its poles stay standing: a powered stub other routes can reuse
             stub = Site("poles", {"from_site": site.id}, site.centre, poles=[tuple(map(math.floor, e[1:3])) for e in kept],
                         entities=kept, powered=site.powered, built_minute=site.built_minute)

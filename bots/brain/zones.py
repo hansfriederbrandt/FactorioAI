@@ -1371,6 +1371,35 @@ class Zones:
         """The segment block that makes this item (None: the head brings it in, or nothing does)."""
         return next((b for b in self.segment(n).blocks if b.ok and b.product == item), None)
 
+    def unmark_built(self, key: str) -> bool:
+        """A slot block's site was taken up: its slot is free for it again (slot_block offers it to the next build
+        of its item). Run 20261130-150303: the overseer replaced broken gear block 23 "in its own make-1 slot", the
+        block still counted as built, and the new gear factory went up free-form 100 tiles away."""
+        hit = False
+        for st in self.opened.values():
+            if key in (st.get("built") or {}):
+                st["built"].pop(key, None)
+                hit = True
+        return hit
+
+    def prune_built(self, w, base) -> list[str]:
+        """Blocks counted as built whose site is gone and whose slot stands empty (nothing of ours on its tiles):
+        freed for the next build of their item (a removal before unmark_built existed left them marked)."""
+        have = {(s.params or {}).get("segment_block") for s in getattr(base, "sites", [])}
+        freed = []
+        for n in self.live():
+            built = (self.opened.get(n) or {}).get("built") or {}
+            for b in self.segment(n).blocks:
+                if b.key not in built or b.key in have:
+                    continue
+                tiles = set(getattr(b.slot, "tiles", ()) or ())
+                if tiles and any(s.kind != "poles" for s in slot_blockers(w, base, tiles)):
+                    continue                     # something stands there: the deciders' call, not a rebuild
+                # (a removed block's kept poles may stand on it: the slot build works round or takes them)
+                built.pop(b.key, None)
+                freed.append(b.key)
+        return freed
+
     def is_built(self, block: SegBlock) -> bool:
         return block.key in (self.opened.get(block.n) or {}).get("built", {})
 

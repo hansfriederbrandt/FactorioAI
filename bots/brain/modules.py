@@ -1347,9 +1347,11 @@ class Factory(Module):
             return None
         taken = {t for t in d.tiles() if w.blocked(t) and t not in w.movable}
         if taken:
-            if str(p["item"]).endswith("science-pack") and not p.get("override"):
-                # science goes into its slot, onto the bus the labs take from: the slot is cleared, never left
-                # (run 20261130-103306: science and labs ended up outside the zone)
+            if not p.get("override"):
+                # a slot item goes into its slot: what may safely come up there is cleared (Crew._clear_slot:
+                # leftovers, a removed site's poles), the rest is named for the deciders; outside the zones only by
+                # the overseer's override (run 20261130-103306: science and labs ended up outside the zone; run
+                # 20261130-150303: the gear block's rebuild went up free-form over make-1's leftover poles)
                 raise SlotBlocked(block.slot.id, taken, p["item"])
             w.log(f"[zones] slot {block.slot.id} for {p['item']} lost {len(taken)} tiles: free-form instead")
             return None
