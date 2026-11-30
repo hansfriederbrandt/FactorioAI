@@ -59,6 +59,10 @@ GOAL_HELP = """Goals you may give (JSON objects, done in order by the crew):
                                                     1->2->3, stone->steel furnace, fast inserters): same layout,
                                                     picked up and placed one by one; no site: the one that gains
                                                     most. Only helps a site that waits on its machines
+- {"do": "grow", "site": <id>}                       a floorplan slot factory (zones.slot_factories): more of its
+                                                    machines inside its own slot, on the same bus taps and output
+                                                    line (zones.slot_growth says how much it can still grow; none
+                                                    left: "upgrade" or a second factory)
 - {"do": "repair", "site": <id>}                     place the pipes and buildings a build could not, and close
                                                     holes in a site's belt lines (the pipe-gap and gap alerts
                                                     name them): fluid and items stop at a gap
@@ -640,7 +644,7 @@ class LLMStrategist:
             out = {}
         goals = [g for g in out.get("goals") or [] if isinstance(g, dict) and g.get("do") in
                  ("build", "research", "stock", "remove", "replace", "connect", "design", "wait", "feed",
-                  "priority", "link", "link_science", "relink", "upgrade", "scout", "repair", "repipe", "purge", "trunk",
+                  "priority", "link", "link_science", "relink", "upgrade", "grow", "scout", "repair", "repipe", "purge", "trunk",
                   "modules", "act")][:6]
         if out.get("doctrine"):
             self.doctrine = str(out["doctrine"])[:800]

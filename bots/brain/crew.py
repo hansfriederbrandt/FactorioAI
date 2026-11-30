@@ -70,7 +70,7 @@ EXPECTED_LOAD = 0.7     # share of their full load the sites with every input fe
 GOAL_BUDGET_MIN = {"build": 25.0, "replace": 30.0, "remove": 8.0, "link": 10.0, "link_science": 10.0, "stock": 8.0,
                    "act": 15.0,
                    "modules": 15.0,
-                   "feed": 4.0, "connect": 6.0, "upgrade": 20.0, "repair": 8.0, "repipe": 8.0, "scout": 20.0, "design": 4.0,
+                   "feed": 4.0, "connect": 6.0, "upgrade": 20.0, "grow": 20.0, "repair": 8.0, "repipe": 8.0, "scout": 20.0, "design": 4.0,
                    "priority": 1.0, "purge": 10.0, "relink": 12.0, "trunk": 40.0,
                    "bus": 30.0}                 # a zone segment's bus (zones.BUS_BUDGET_MIN)
 RESEARCH_BUDGET_MIN = 25.0
@@ -475,6 +475,8 @@ class Crew:
             return self.scout(goal.get("resource"))
         if do == "upgrade":
             return self.upgrade(goal.get("site"))
+        if do == "grow":
+            return self.grow(goal)
         if do == "repair":
             return self.repair(goal.get("site"))
         if do == "repipe":
@@ -784,6 +786,21 @@ class Crew:
             if d.idx in floors:
                 for s in self.base.of("pumpjack"):
                     d.pumpjacks_joined |= {(x, y) for name, x, y, _ in s.entities if name == "pumpjack"}
+
+    def grow(self, goal: dict) -> str:
+        """{"do": "grow", "site": id}: a site made bigger where it stands, by its kind. A floorplan slot factory
+        gets more of its machines inside its own slot (zones.grow_in_place: its strips made longer, the same bus
+        taps and output line, nothing that stands touched). Any decider may order it; zones.grow_check orders it
+        too when a slot factory runs flat out."""
+        site = self.base.get(goal.get("site"))
+        if site is None:
+            raise BuildError(f"there is no site {goal.get('site')}")
+        if (site.params or {}).get("segment_block"):
+            from . import zones as zmod
+            with self.w.step("build"):
+                return zmod.grow_in_place(self, site.id)
+        raise BuildError(f"site {site.id} ({site.kind}) cannot grow in place: only floorplan slot factories do "
+                         "(zones.slot_growth); \"upgrade\" makes a site faster, a second build makes more")
 
     def upgrade(self, site_id=None) -> str:
         """Faster machines where the old ones stand (upgrade.py). No site: the one that gains most."""

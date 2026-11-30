@@ -68,7 +68,7 @@ def test_a_segment_opened_without_copies_is_never_replanned_with_them():
     assert not any(b.growth for b in z2.segment(1).blocks)
 
 
-def test_a_block_flat_out_for_ten_minutes_gets_its_copy_and_later_goals_build_it():
+def test_a_block_flat_out_for_ten_minutes_gets_its_copy_and_later_goals_build_it(monkeypatch):
     scan, w, base, z, seg = planned(FIXTURE)
     z2 = _zones_copy(z, w)
     z2.opened[1]["growth"] = True
@@ -92,6 +92,10 @@ def test_a_block_flat_out_for_ten_minutes_gets_its_copy_and_later_goals_build_it
     site.census = {"assembling-machine-1": {"working": 5}}
     assert zones.grow_check(crew, z2, 50.0) == ""
     note = zones.grow_check(crew, z2, 61.0)
+    assert f"more {item}" in note and f"more machines in its slot {green.slot.id}" in note   # in place first
+    assert any(g.get("do") == "grow" and g.get("site") == site.id for g in crew.urgent)
+    monkeypatch.setattr(zones, "in_place_plan", lambda zz, blk: None)        # its slot full: the copy next
+    note = zones.grow_check(crew, z2, 62.0)
     assert f"more {item}" in note and copy.slot.id in note
     assert any(g.get("module") == "factory" and g.get("item") == item for g in crew.urgent)
     assert zones.grow_check(crew, z2, 70.0) == ""                             # asked once
@@ -109,7 +113,7 @@ def test_a_bus_fed_slot_factory_counts_as_making_its_item():
     assert Crew.makes(crew, "automation-science-pack") and not Crew.makes(crew, "logistic-science-pack")
 
 
-def test_more_of_a_slot_item_grows_its_slot_factory_instead_of_a_free_form_one():
+def test_more_of_a_slot_item_grows_its_slot_factory_instead_of_a_free_form_one(monkeypatch):
     scan, w, base, z, seg = planned(FIXTURE)
     z2 = _zones_copy(z, w)
     red = next(b for b in z2.segment(1).blocks if b.product == "automation-science-pack" and not b.growth)
@@ -123,12 +127,15 @@ def test_more_of_a_slot_item_grows_its_slot_factory_instead_of_a_free_form_one()
     assert zones.grow_slot(crew, z2, red.product) is None                  # its slot block is not built yet
     z2.mark_built(red, (0, 0))
     note = zones.grow_slot(crew, z2, red.product)
+    assert upgraded == [] and "grew instead of a new factory" in note and "grew in place" in note   # more machines
+    monkeypatch.setattr(zones, "in_place_plan", lambda zz, blk: None)        # its slot full: faster machines
+    note = zones.grow_slot(crew, z2, red.product)
     assert upgraded == [site.id] and "grew instead of a new factory" in note
     assert zones.grow_slot(crew, z2, "transport-belt") is None             # no floorplan block: free-form
     crew.kn = type("K", (), {"unlocked": set()})()                         # nothing faster unlocked
     import pytest as _p
     from brain.world import BuildError
-    with _p.raises(BuildError, match="fastest machines"):
+    with _p.raises(BuildError, match="slot full and the fastest machines"):
         zones.grow_slot(crew, z2, red.product)
     # the flat-out trigger asks for the same: faster machines in its slot when no copy is planned
     crew.kn = type("K", (), {"unlocked": {"assembling-machine-2"}})()
