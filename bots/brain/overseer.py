@@ -69,8 +69,9 @@ game minutes, and you think it through properly before you act.
 
 The floorplan (when the report has "zones"): the base grows along a main bus. A bus site carries plates from its
 head past reserved slots, and slot factories (sites with a "slot") take their inputs from the bus. When the bus
-runs short, the fix is plates into its head ("trunk" on the bus site, or a bigger smelter feeding it); do not
-forbid the bus's trunks or replace/remove a slot factory to route around the bus (refused unless you override).
+runs short, the fix is plates into its head: a "trunk" into the bus site (always allowed) or a bigger smelter
+feeding it. A forbid that would hold back the bus's own trunks, and replacing/removing a slot factory to route
+around the bus, are refused unless you override.
 "zones.segments" shows each open segment as it is: every block (built, planned, copy) with its slot and rate, and
 every bus line with what fills it and what takes from it. A line marked "empty" has takers and nothing filling it:
 order its maker block ({{"do": "build", "module": "factory", "item": <item>}} goes into the block's own slot) or a
@@ -93,7 +94,9 @@ One agenda, shared by every decider ("agenda" in the report): every queued goal 
 overseer's vetoes, the goals the overseer dropped recently and why, and the latest decisions with their authors.
 Read it before you act. Do not ask again for something already queued or running (it is merged, not done twice),
 never re-queue what the overseer vetoed or dropped (it is refused), and build on the others' decisions instead of
-undoing them. The overseer has the final word.
+undoing them. The overseer has the final word. "agenda.refused" lists goals refused 2+ times in the last 30 game
+minutes (goal, who asked, how often, the reason): a decider stuck on a guard shows up there, and you may unblock it
+(an order with "override") or settle it. "agenda.dropped_by_new_plan" lists what new plans took out and why.
 
 Your job: find what is wrong, wasted or stupid in the base and in what the bot is doing, and fix it now.
 Look at the whole run the way an engineer reviewing it would, not only at the snapshot: "log_tail" is the bot's
@@ -649,18 +652,66 @@ def still_wanted(crew, g: dict) -> bool:
         return False
 
 
+CARRY_PLAN_MAX = 4             # old strategist plan goals a new strategist plan carries at most (unless it drops them)
+
+
+def _plan_own(g: dict) -> bool:
+    """A goal of the strategist's own plan (no decider's tag on it)."""
+    r = str(g.get("reflex") or "")
+    return not r or r.startswith("strategist")
+
+
+def _dropped_by(g: dict, drop) -> bool:
+    """Whether the new plan's "drop" list names this goal: a partial goal (every key it gives equal, like a
+    forbid's match) or the goal's short text as the report shows it."""
+    from .agenda import _short as agenda_short
+    for d in drop or []:
+        if isinstance(d, dict) and d:
+            if all(g.get(k) == v for k, v in d.items() if k != "reflex"):
+                return True
+        elif isinstance(d, str) and d.strip():
+            text = d.split(" [asked by", 1)[0].strip()
+            if text in (_short(g).strip(), agenda_short(g).strip(), _bare(g)):
+                return True
+    return False
+
+
+def _failing(crew, g: dict) -> str | None:
+    """Why an old plan goal keeps failing (held by the agenda, or failed twice with one reason), or None."""
+    try:
+        from .agenda import FAIL_HOLD_N, _target, agenda_of
+        ag = agenda_of(crew)
+        t = _target(g)
+        h = ag._book("stuck").get(t)
+        if h is not None:
+            return f"held after failing: {h['why'][:100]}"
+        by = ag._book("fails").get(t) or {}
+        worst = max(by.items(), key=lambda kv: kv[1], default=None)
+        if worst is not None and worst[1] >= FAIL_HOLD_N - 1:
+            return f"failed {worst[1]}x the same way ({worst[0][:80]})"
+    except Exception:  # noqa: BLE001 - stub crews
+        return None
+    return None
+
+
 def carry_over(crew, old: list[dict], new: list[dict], where: str,
-               event=lambda kind, **data: None) -> list[str]:
+               event=lambda kind, **data: None, keep_plan: bool = False, drop=None) -> list[str]:
     """A new plan replaces the plan queue: goals of the old one that the overseer, the fixer or the close-out
     queued, and that the new plan does not cover (same goal, or the same target), go on at its end (in place,
     up to PLAN_MAX), unless forbidden now or their trigger cleared. Every other goal of the old queue that is
     not in the new one gets a "dropped" event with the reason, so a review sees drops directly. Run
     20261122-133537: "stock small-electric-pole" was asked four times and never ran (two strategist plans
-    replaced the queue under it); the overseer's own plan was gone eight minutes later. Returns what was kept."""
+    replaced the queue under it); the overseer's own plan was gone eight minutes later. Returns what was kept.
+
+    keep_plan (a strategist plan replacing a strategist plan): the old plan's own goals that are still valid (not
+    forbidden, not cleared or superseded, not failing) stay too, after the tagged ones and at most
+    CARRY_PLAN_MAX of them, unless the new plan names them in its "drop" list (drop: partial goals or short
+    texts). Run 4f7178: 83 drops in one run; the blue science blocks were queued and dropped 3x in 15 minutes.
+    Every drop also goes into the agenda (dropped_by_new_plan), so the deciders see it."""
     covered = {_bare(g) for g in new} | {same_target(g) for g in new}
     busy = {same_target(g) for g in getattr(crew, "urgent", [])} | (
         {same_target(crew.current["goal"])} if getattr(crew, "current", None) else set())
-    keep, gone = [], []
+    keep, carried, gone = [], [], []
     seen = set()
     for g in old:
         if not isinstance(g, dict) or g.get("do") == "wait":
@@ -668,27 +719,50 @@ def carry_over(crew, old: list[dict], new: list[dict], where: str,
         if _bare(g) in covered or same_target(g) in covered or same_target(g) in busy or _bare(g) in seen:
             continue                                    # the new plan (or a queued fix) does it: nothing lost
         seen.add(_bare(g))
-        tagged = str(g.get("reflex", "")).startswith(CARRY_TAGS) or \
-            _bare(g) in (getattr(crew, "carry_keys", None) or set()) or still_wanted(crew, g)
+        asked = str(g.get("reflex", "")).startswith(CARRY_TAGS) or \
+            _bare(g) in (getattr(crew, "carry_keys", None) or set())    # the overseer's, fixer's, close-out's
+        tagged = asked or still_wanted(crew, g)
         f = forbidden(crew, g)
         cleared = trigger_cleared(crew, g)
         if f is not None:
             gone.append((g, f"forbidden by the overseer: {f.get('why', '')}"[:120]))
         elif cleared:
             gone.append((g, f"nothing left to do: {cleared}"[:160]))
+        elif keep_plan and not asked and _dropped_by(g, drop):    # its own goals only: never the overseer's
+            gone.append((g, "dropped by the new plan"))
         elif tagged:
             keep.append(g)
+        elif keep_plan and _plan_own(g):
+            failing = _failing(crew, g)
+            if failing:
+                gone.append((g, failing[:160]))
+            else:
+                carried.append(g)
         else:
             gone.append((g, "not in the new plan"))
     room = max(0, PLAN_MAX - len(new))
     gone += [(g, "the new plan is full") for g in keep[room:]]
     keep = keep[:room]
+    room -= len(keep)
+    n = min(room, CARRY_PLAN_MAX)
+    gone += [(g, f"the new plan is full (at most {CARRY_PLAN_MAX} old plan goals carry over)") for g in carried[n:]]
+    keep += carried[:n]
     new.extend(keep)
     if getattr(crew, "carry_keys", None):              # remembered only while still queued
         live = {_bare(g) for g in new}
         crew.carry_keys = {k for k in crew.carry_keys if k in live}
+    try:
+        from .agenda import agenda_of, now_of
+        ag, minute = agenda_of(crew), now_of(crew)
+    except Exception:  # noqa: BLE001 - a crew without an agenda: the events still say it
+        ag = None
     for g, why in gone:
         event("dropped", goal=_short(g), why=why, where=where)
+        if ag is not None:
+            ag.note_plan_drop(minute, g, where, why)
+    if ag is not None:
+        for g in carried[:n]:
+            ag.record(minute, "plan", "carried", g, f"{where}: still valid, not in the new plan's drop list")
     return [_short(g) for g in keep]
 
 
@@ -708,20 +782,44 @@ def _closeout_match(crew, match: dict) -> dict | None:
     return None
 
 
-def floorplan_guard(crew, g: dict) -> str | None:
+def _bus_ids(base) -> list:
+    """The ids of the floorplan's bus sites (none for a stub base without a site list)."""
+    try:
+        sites = base.of("bus") if hasattr(base, "of") else [s for s in base.sites if s.kind == "bus"]
+        return [s.id for s in sites]
+    except Exception:  # noqa: BLE001 - stub bases in tests
+        return []
+
+
+def floorplan_guard(crew, g: dict, forbid: bool = False) -> str | None:
     """Why an AI decider may not do this to the zones floorplan (None: it may). The bus is fed by its trunks, and a
     slot factory takes its inputs from the bus: the fix for a short bus is plates into its head, never a factory
     torn down and rebuilt elsewhere. The overnight zones test (seed 737373): the overseer forbade the bus head's
     iron trunk ("existing plate lines will do"), its relink failed 3x, then it ordered the gear and green science
-    slot factories replaced by organic ones."""
+    slot factories replaced by organic ones.
+
+    g is a goal (an order, a plan goal, an assessor fix), or with forbid=True the match of a forbid. A trunk INTO
+    a bus site is the prescribed fix (every prompt and zones.propose_trunk ask for it) and always passes; what is
+    refused is a forbid that would hold the bus's own trunks back (one naming the bus site, or every trunk), and a
+    slot factory replaced or removed to route around the bus. Runs refused the prescribed trunk 17 and 44 times."""
     base = getattr(crew, "base", None)
     if base is None or not isinstance(g, dict):
+        return None
+    if forbid:
+        # a forbid holds back every goal it matches: refused when a trunk into a bus site would be one of them
+        if g.get("do") not in (None, "trunk") or any(k not in ("do", "site", "item") for k in g):
+            return None
+        buses = _bus_ids(base) if g.get("site") is None else []
+        site = base.get(g["site"]) if g.get("site") is not None else None
+        if site is not None and site.kind == "bus":
+            return f"site {site.id} is the floorplan's bus: its trunks are how plates reach it"
+        if g.get("site") is None and g.get("do") == "trunk" and buses:
+            return (f"it would hold back the trunks into the floorplan's bus (site {buses[0]}): they are how plates "
+                    "reach it")
         return None
     site = base.get(g.get("site")) if g.get("site") is not None else None
     if site is None:
         return None
-    if g.get("do") == "trunk" and site.kind == "bus":
-        return f"site {site.id} is the floorplan's bus: its trunks are how plates reach it"
     if g.get("do") in ("replace", "remove") and (site.params or {}).get("slot"):
         return (f"site {site.id} is the slot factory of {site.params['slot']}: it takes its inputs from the bus; "
                 "a short input is fixed at the bus (trunk plates into its head), not by moving the factory")
@@ -779,6 +877,15 @@ def _override(x: dict) -> str:
     return str(ov).strip()[:200] if isinstance(ov, str) else ""
 
 
+def _refused(crew, now_tick: float, who: str, goal: dict, why: str) -> None:
+    """A refusal into the agenda's memory (agenda.note_refused): the deciders see it once it repeats."""
+    try:
+        from .agenda import agenda_of
+        agenda_of(crew).note_refused(now_tick / 3600, who, goal, why)
+    except Exception:  # noqa: BLE001 - a crew without an agenda: the change list still says it
+        pass
+
+
 def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> list[str]:
     """Carry out the overseer's orders. Returns what changed. Runs in the main thread (a checkpoint)."""
     w = crew.w
@@ -796,13 +903,14 @@ def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> l
     for f in (d.get("forbid") or [])[:FORBID_MAX]:
         if isinstance(f, dict) and isinstance(f.get("match"), dict) and f["match"]:
             ov = _override(f)
-            plan_why = floorplan_guard(crew, f["match"])
+            plan_why = floorplan_guard(crew, f["match"], forbid=True)
             hit = _closeout_match(crew, f["match"])
             short = short_of(crew, goal_item(f["match"])) if f["match"].get("do") in ("build", "replace", None) \
                 else None
             guard = plan_why or (f"the close-out needs {_short(hit)}" if hit is not None else None) or short
             if guard and not ov:
                 changed.append(f"forbid refused (override with a reason to insist): {f['match']}: {guard}"[:260])
+                _refused(crew, now, "overseer forbid", f["match"], guard)
                 continue
             if guard:
                 changed.append(f"override: forbid {f['match']} despite \"{guard}\": {ov}"[:260])
@@ -845,6 +953,7 @@ def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> l
         plan_why = floorplan_guard(crew, g)
         if plan_why is not None and not ov:
             changed.append(f"not ordered (override with a reason to insist): {_short(g)}: {plan_why}"[:260])
+            _refused(crew, now, "overseer", g, plan_why)
             continue
         if plan_why is not None:
             changed.append(f"override: {_short(g)} despite \"{plan_why}\": {ov}"[:260])
@@ -878,8 +987,17 @@ def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> l
     if isinstance(plan, list) and not str(d.get("plan_why") or "").strip():
         changed.append("plan kept: no plan_why given")
     elif isinstance(plan, list):
-        goals = [g for g in plan if isinstance(g, dict) and g.get("do") in GOAL_DOS
-                 and floorplan_guard(crew, g) is None][:PLAN_MAX]
+        goals = []
+        for g in plan:
+            if not (isinstance(g, dict) and g.get("do") in GOAL_DOS):
+                continue
+            plan_why = floorplan_guard(crew, g)
+            if plan_why is not None:                    # said, not left out silently
+                changed.append(f"left out of the plan: {_short(g)}: {plan_why}"[:260])
+                _refused(crew, now, "overseer", g, plan_why)
+                continue
+            goals.append(g)
+        goals = goals[:PLAN_MAX]
         drop_forbidden(crew, goals)
         # remembered by key (not tagged: an untagged goal is the plan's own, which pauses and ages as such), so
         # a strategist plan after this one keeps what it does not cover

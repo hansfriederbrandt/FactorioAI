@@ -2,7 +2,11 @@
 
 Both take the same one-page report and return the same plan:
 
-    {"note": "...", "doctrine": "the standing long-term plan", "goals": [goal, ...]}
+    {"note": "...", "doctrine": "the standing long-term plan", "goals": [goal, ...], "drop": [goal, ...]}
+
+"drop" (optional, the LLM's only): goals of its last plan it no longer wants. Its last plan's goals that are still
+valid and not in the new one stay queued after it (overseer.carry_over, at most overseer.CARRY_PLAN_MAX) unless
+named here, as partial goals ({"do": "build", "module": "labs"}) or their short text from the agenda.
 
 ScriptedStrategist  a free opening book: from nothing to automated green science. Used for tests, as the
                     baseline, and as the LLM's fallback when it is unavailable or out of budget.
@@ -21,6 +25,8 @@ from typing import Any
 
 from .crew import Crew
 from .modules import MODULES
+
+PLAN_DROP_MAX = 8              # entries of a plan's "drop" list read at most
 
 GOAL_HELP = """Goals you may give (JSON objects, done in order by the crew):
 - {"do": "build", "module": "<module>", ...args}   build a module: the crew unlocks and crafts its kit, builds
@@ -463,8 +469,9 @@ running while you think, so plan several steps ahead.
 
 The floorplan (when the report has "zones"): the base grows along a main bus. A bus site carries plates from its
 head past reserved slots, and slot factories (sites with a "slot") take their inputs from the bus. When the bus
-runs short, the fix is plates into its head ("trunk" on the bus site, or a bigger smelter feeding it); never
-forbid the bus's trunks and never replace or remove a slot factory to route around the bus (both are refused).
+runs short, the fix is plates into its head: a "trunk" into the bus site (always allowed) or a bigger smelter
+feeding it. Never replace or remove a slot factory to route around the bus (refused); a forbid of the bus's own
+trunks is refused too.
 Every factory goes into the zones: an item no floorplan era makes takes a free slot of its own (the spine grows
 for one); a factory ordered for an item a slot already makes grows that slot factory instead (more machines in its
 slot, then faster machines), never a second copy; an item a later era makes waits for that era's slot (the reply
@@ -474,7 +481,9 @@ One agenda, shared by every decider ("agenda" in the report): every queued goal 
 overseer's vetoes, the goals the overseer dropped recently and why, and the latest decisions with their authors.
 Read it before you act. Do not ask again for something already queued or running (it is merged, not done twice),
 never re-queue what the overseer vetoed or dropped (it is refused), and build on the others' decisions instead of
-undoing them. The overseer has the final word.
+undoing them. The overseer has the final word. "agenda.refused" lists goals refused 2+ times in the last 30 game
+minutes (goal, who asked, how often, the reason): asking again unchanged is refused again, so act on the reason
+instead. "agenda.dropped_by_new_plan" lists what new plans took out of the queue and why.
 
 The task: {title}
 {summary}
@@ -671,8 +680,14 @@ around it (another module, research first, more plate supply).
 An overseer looks at the whole base every few minutes and has the last word: "overseer.guidance" is binding
 (plan along it, never against it), and never plan a goal that "overseer.forbidden" matches.
 
+Your last plan's goals that are still queued and still valid (not done, failing, forbidden or superseded) stay
+queued after your new goals, at most 4 of them, unless you name them in "drop": a list of partial goals (every key
+you give must match, e.g. {{"do": "build", "module": "labs"}}) or their text as agenda.plan shows it. Drop what you
+no longer want rather than just leaving it out; "agenda.dropped_by_new_plan" shows what new plans took out and why.
+
 Reply with JSON only:
-{{"note": "one sentence about this decision", "doctrine": "...", "goals": [goal, ...]}}   (1 to 6 goals)"""
+{{"note": "one sentence about this decision", "doctrine": "...", "goals": [goal, ...], "drop": []}}   (1 to 6 goals;
+"drop" optional)"""
 
 
 class LLMStrategist:
@@ -733,7 +748,9 @@ class LLMStrategist:
                   "modules", "act")][:6]
         if out.get("doctrine"):
             self.doctrine = str(out["doctrine"])[:800]
+        drop = [d for d in out.get("drop") or [] if isinstance(d, (dict, str))][:PLAN_DROP_MAX] \
+            if isinstance(out.get("drop"), list) else []
         plan = {"note": str(out.get("note", ""))[:300], "doctrine": self.doctrine, "goals": goals,
-                "latency_s": self.last_latency}
+                "latency_s": self.last_latency, **({"drop": drop} if drop else {})}
         self.notes.append({"minute": rep["game_minute"], **plan})
         return plan

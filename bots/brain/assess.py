@@ -1070,6 +1070,16 @@ def _power_room(crew, s) -> dict:
         return {}
 
 
+def _own_refusals(crew, who: str = "assessor") -> list[str]:
+    """The assessor's own goals refused again and again lately (agenda.refused): it never saw them before, they
+    went to the supervisor's notes only."""
+    try:
+        from .agenda import agenda_of, now_of
+        return agenda_of(crew).refused(now_of(crew), who=who)
+    except Exception:  # noqa: BLE001 - stub crews in tests
+        return []
+
+
 def situation(crew, alerts: list[dict], doctrine: str = "") -> dict:
     """One page for the assessor: what is happening now and what is going wrong."""
     w, base = crew.w, crew.base
@@ -1087,6 +1097,7 @@ def situation(crew, alerts: list[dict], doctrine: str = "") -> dict:
                           "protected": bool(cur.get("aged"))} if cur else None),
         "urgent_queue": [_short(g) for g in crew.urgent],
         "agenda": _agenda(crew),
+        "assessor_refused": _own_refusals(crew),   # your own goals refused 2+ times lately, and why
         "plan_waited_min": round(_plan_waited(crew), 1),
         "plan_queue": [_short(g) for g in crew.plan_queue[:6]],
         "closeout_queue": [_short(g) for g in getattr(crew, "closeout_queue", [])[:6]],
@@ -1167,14 +1178,17 @@ at full speed: amend the plan as soon as a problem appears, not when the current
 
 The floorplan (when the report has "zones"): the base grows along a main bus. A bus site carries plates from its
 head past reserved slots, and slot factories (sites with a "slot") take their inputs from the bus. When the bus
-runs short, the fix is plates into its head ("trunk" on the bus site, or a bigger smelter feeding it); never
-forbid the bus's trunks and never replace or remove a slot factory to route around the bus (both are refused).
+runs short, the fix is plates into its head: a "trunk" into the bus site (always allowed) or a bigger smelter
+feeding it. Never replace or remove a slot factory to route around the bus (refused); a forbid of the bus's own
+trunks is refused too.
 
 One agenda, shared by every decider ("agenda" in the report): every queued goal with who asked for it, the
 overseer's vetoes, the goals the overseer dropped recently and why, and the latest decisions with their authors.
 Read it before you act. Do not ask again for something already queued or running (it is merged, not done twice),
 never re-queue what the overseer vetoed or dropped (it is refused), and build on the others' decisions instead of
-undoing them. The overseer has the final word.
+undoing them. The overseer has the final word. "agenda.refused" lists goals refused 2+ times in the last 30 game
+minutes (goal, who asked, how often, the reason), and "assessor_refused" your own among them: asking again unchanged
+is refused again, so act on the reason instead. "agenda.dropped_by_new_plan" lists what new plans took out.
 
 Progress first: the run is judged by how far it gets, not by how tidy the base is. Fix fully what the next stage
 needs (the plan's next build, the inputs and fluids of the sites making the next science, the labs); give the rest
@@ -1391,6 +1405,12 @@ class Supervisor:
             changed.append("its goals held back: the overseer's orders run first" if not goals
                            else "one urgent fix let through ahead of the overseer's orders")
         mainline = [getattr(crew, "plan_queue", []), getattr(crew, "closeout_queue", [])]   # the run's own work
+        from .agenda import agenda_of, now_of
+        ag = agenda_of(crew)
+
+        def refuse(g, why):                              # every refusal is said and remembered (agenda.refused)
+            changed.append(f"{_short(g)}: {why}"[:200])
+            ag.note_refused(now_of(crew), who, g, why)
         for g in goals[:3]:
             if not isinstance(g, dict) or g.get("do") not in GOAL_DOS:
                 continue                                 # whoever decided, only goals the crew knows
@@ -1398,13 +1418,15 @@ class Supervisor:
             key = bare(g)
             if key in queued or key == cur:
                 continue
-            if who != "rules" and forbidden(crew, g) is not None:
-                continue                                 # refused when it ran anyway: not queued at all
+            f = forbidden(crew, g) if who != "rules" else None
+            if f is not None:                            # refused when it ran anyway: not queued at all
+                refuse(g, f"vetoed by the overseer: {str(f.get('why') or '')[:100]}")
+                continue
             if who != "rules":
                 from .overseer import floorplan_guard
                 plan_why = floorplan_guard(crew, g)
                 if plan_why is not None:                 # the zones floorplan: the bus is fixed, not bypassed
-                    changed.append(f"{_short(g)}: {plan_why}"[:200])
+                    refuse(g, plan_why)
                     continue
             try:
                 from .nodes import consumer_block
@@ -1412,15 +1434,12 @@ class Supervisor:
             except Exception:  # noqa: BLE001 - stub crews in tests
                 held = None
             if held is not None:                         # its item's factories already starve (nodes.py)
-                changed.append(f"{_short(g)}: {held[:160]}")
+                refuse(g, held[:160])
                 continue
             goal = {**g, "reflex": f"{who}: {d.get('note', '')}"[:160]}
-            from .agenda import agenda_of, now_of
-            ag = agenda_of(crew)
             hold = ag.holds(crew, goal, who)
             if hold is not None:                         # vetoed, or the overseer dropped it a moment ago
-                ag.record(now_of(crew), who, "refused", goal, hold)
-                changed.append(f"{_short(g)}: {hold[:120]}")
+                refuse(g, hold[:120])
                 continue
             if who == "assessor":
                 # the assessor amends the run, it does not fight it (run 20261120-092648): a job the plan or the
