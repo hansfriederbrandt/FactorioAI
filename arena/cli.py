@@ -374,11 +374,16 @@ def cmd_vet_seed(args) -> None:
     from pydantic import TypeAdapter
     from .models import Action
     from .replay import _make_backend
+    from .backends.base import BackendError
     s = _settings(args)
     task = s.tasks[args.task]
     b = _make_backend(s, s.competition.backend)
     try:
         b.setup(task, args.seed)
+        try:                               # realtime tasks refuse actions until the clock runs ("clock_not_started")
+            b.start_clock(task.budgets.ticks, run=False)        # the world stays paused: nothing moves on spawn
+        except BackendError:
+            pass                           # backends without a realtime clock take actions right away
         obs = b.act(TypeAdapter(Action).validate_python({"type": "observe", "radius": 20}), 0).data
         report = {k: {"distance": v["distance"], "tiles": v["tiles"], "amount": v["amount"]}
                   for k, v in obs["resource_summary"].items()}
