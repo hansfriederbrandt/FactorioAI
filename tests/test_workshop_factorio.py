@@ -18,18 +18,20 @@ from fastapi.testclient import TestClient
 from arena.controller import RunManager
 from arena.gateway import create_app
 
-pytestmark = [pytest.mark.factorio, factorio]
+pytestmark = [pytest.mark.factorio, factorio, pytest.mark.usefixtures("factorio_progress")]
 
 
 @pytest.fixture
-def fclient(tmp_path):
+def fclient(tmp_path, factorio_progress):
     s = make_settings(tmp_path, backend="factorio")
     token = s.add_team("alpha")
     manager = RunManager(s)
     with TestClient(create_app(s, manager, start_reaper=False)) as http:
         try:
+            factorio_progress("starting Factorio run and checking workshop")
             yield ArenaClient(token=token, http=http)
         finally:
+            factorio_progress("stopping run and cleaning up")
             manager.stop()
 
 
@@ -43,7 +45,7 @@ def _wait(pred, seconds, step=2.0):
     return pred()
 
 
-def test_workshop_mine_and_silo(fclient, tmp_path):
+def test_workshop_mine_and_silo(fclient, tmp_path, factorio_progress):
     from brain.crew import Crew
     from brain.knowledge import Knowledge
     from brain.modules import MODULES
@@ -60,6 +62,7 @@ def test_workshop_mine_and_silo(fclient, tmp_path):
     w.scan()
     crew = Crew(w, log=print)
 
+    factorio_progress("building two steam-power stations")
     rec: list = []
     w.recorder = rec
     power = MODULES["steam_power"].build(w, crew.base, {"engines": 2})
@@ -76,6 +79,7 @@ def test_workshop_mine_and_silo(fclient, tmp_path):
 
     # a research station, and a "science factory" (a chest of red packs) belted to one of its ports
     from brain.modules import Site
+    factorio_progress("building and connecting research station")
     print(crew.build({"do": "build", "module": "research_station", "count": 3}))
     station = next(s for s in crew.base.of("labs") if s.params.get("station"))
     sx, sy = station.labs[0]
@@ -92,6 +96,7 @@ def test_workshop_mine_and_silo(fclient, tmp_path):
         d = w.observe(8, x=sx, y=sy, include=["entities"], names=["lab"])
         return sum(((e.get("inventories") or {}).get("input") or {}).get("automation-science-pack", 0)
                    for e in d.get("entities") or [])
+    factorio_progress("waiting for science packs to reach labs")
     got = _wait(lab_packs, 60)
     if not got:                                           # what the link looks like before failing
         d = w.observe(24, x=(sx + src[0]) / 2, y=(sy + src[1]) / 2, include=["entities"],
@@ -102,6 +107,7 @@ def test_workshop_mine_and_silo(fclient, tmp_path):
 
     # factories feed factories: a low density structure belt factory (copper from its own drills) whose steel
     # and plastic come in through input cells, belted from two chests standing in for the factories that make them
+    factorio_progress("building and connecting low-density-structure factory")
     print(crew.build({"do": "build", "module": "factory", "item": "low-density-structure", "per_minute": 2}))
     lds = crew.base.of("factory")[-1]
     assert {pt["item"] for pt in lds.params.get("ports", [])} == {"steel-plate", "plastic-bar"}
@@ -119,9 +125,11 @@ def test_workshop_mine_and_silo(fclient, tmp_path):
         d = w.observe(8, x=ox, y=oy, include=["entities"])
         return next((((e.get("inventories") or {}).get("contents") or {}).get("low-density-structure", 0)
                      for e in d.get("entities") or [] if (e["x"], e["y"]) == (ox, oy)), 0)
+    factorio_progress("waiting for low-density structures")
     assert _wait(lds_made, 180) > 0, "the chained factory made no low density structure"
 
     ws = MODULES["workshop"]
+    factorio_progress("building battery workshop")
     ws.spare = lambda base, floor=None: {"sulfur": 100.0}             # we carry sulfur: no oil needed for this check
     print(crew.build({"do": "build", "module": "workshop", "item": "battery", "per_minute": 4}))
     site = crew.base.of("workshop")[0]
@@ -134,6 +142,7 @@ def test_workshop_mine_and_silo(fclient, tmp_path):
         d = w.observe(8, x=ox, y=oy, include=["entities"])
         return next((((e.get("inventories") or {}).get("contents") or {}).get("battery", 0)
                      for e in d.get("entities") or [] if (e["x"], e["y"]) == (ox, oy)), 0)
+    factorio_progress("waiting for batteries")
     got = _wait(batteries, 90)
     if not got:                                           # say what the cells look like before failing
         cx, cy = site.centre
@@ -144,6 +153,7 @@ def test_workshop_mine_and_silo(fclient, tmp_path):
 
     # oil, when the map has crude in range: pumpjack -> refinery (advanced) -> cracking -> plastic
     if w.oil_wells():
+        factorio_progress("building oil and plastic production")
         print(crew.build({"do": "build", "module": "pumpjack", "count": 2}))
         ws.spare = lambda base, floor=None: {}
         print(crew.build({"do": "build", "module": "workshop", "item": "plastic-bar", "per_minute": 10}))
@@ -157,6 +167,7 @@ def test_workshop_mine_and_silo(fclient, tmp_path):
             d = w.observe(8, x=px, y=py, include=["entities"])
             return next((((e.get("inventories") or {}).get("contents") or {}).get("plastic-bar", 0)
                          for e in d.get("entities") or [] if (e["x"], e["y"]) == (px, py)), 0)
+        factorio_progress("waiting for plastic")
         got = _wait(plastic, 150)
         if not got:
             cx, cy = oil.centre
@@ -166,6 +177,7 @@ def test_workshop_mine_and_silo(fclient, tmp_path):
     else:
         print("no crude oil within the scan radius on this map: the oil chain is not checked")
 
+    factorio_progress("building electric mine")
     print(crew.build({"do": "build", "module": "electric_mine", "resource": "iron-ore", "count": 2}))
     mine = crew.base.of("electric_mine")[0]
 
@@ -176,8 +188,10 @@ def test_workshop_mine_and_silo(fclient, tmp_path):
             total += sum(((e.get("inventories") or {}).get("contents") or {}).get("iron-plate", 0)
                          for e in d.get("entities") or [] if (e["x"], e["y"]) == (x, y))
         return total
+    factorio_progress("waiting for plates from electric mine")
     assert _wait(plates, 60) > 0, "electric mine: no plates reached its chests"
 
+    factorio_progress("building rocket silo")
     print(crew.build({"do": "build", "module": "silo"}))
     silo = crew.base.of("silo")[0]
     print(crew.courier(force=True))
@@ -186,6 +200,7 @@ def test_workshop_mine_and_silo(fclient, tmp_path):
     def parts():
         d = w.observe(8, x=sx, y=sy, include=["entities"], names=["rocket-silo"])
         return next((e.get("rocket_parts") or 0 for e in d.get("entities") or []), 0)
+    factorio_progress("waiting for rocket parts")
     made = _wait(parts, 90)
     if not made:
         d = w.observe(10, x=sx, y=sy, include=["entities"])

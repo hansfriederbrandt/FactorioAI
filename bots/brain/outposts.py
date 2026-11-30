@@ -63,6 +63,10 @@ def belt_drills(unlocked, dense: bool = True) -> int:
     return max(2, int(belts.TIER_ROOM * t["per_minute"] * (1.0 if dense else 0.5) // DRILL_PER_MIN))
 
 
+def field_room(unlocked) -> int:
+    return min(belt_drills(unlocked), belt_drills(set()))
+
+
 # ------------------------------------------------------------------ the patches we work, and the next ones
 def _box_near(box, pt, margin: float = 8.0) -> bool:
     return box[0] - margin <= pt[0] <= box[2] + margin and box[1] - margin <= pt[1] <= box[3] + margin
@@ -121,15 +125,36 @@ def outlook(crew) -> dict:
             p = spare[0]
             c = (p["centre"]["x"], p["centre"]["y"]) if p.get("centre") else (p["nearest"]["x"], p["nearest"]["y"])
             nxt = {"distance": round(math.dist(c, home)), "tiles": p.get("tiles"), "amount": p.get("amount")}
+        grow = can_grow(crew, r)
         short = full or (left is not None and left < RUNWAY_MIN)
         fix = None
-        if short:
+        if short and full and grow and (left is None or left >= RUNWAY_MIN):
+            fix = {"do": "grow", "site": grow[0]["site"], "count": grow[0]["drills"]}
+        elif short:
             fix = {"do": "build", "module": "outpost", "resource": r, "count": OUTPOST_MIN.get(r, 8)} if spare \
                 else {"do": "scout", "resource": r}
         out[r] = {"worked_patches": len(mine), "amount_left": amount, "mined_per_min": round(rate, 1),
                   "minutes_left": round(left) if left is not None else None, "room_for_more": not full,
-                  "next_patch": nxt, "fix": fix}
+                  "can_grow": grow, "next_patch": nxt, "fix": fix}
     return out
+
+
+def can_grow(crew, resource: str) -> list[dict]:
+    room = getattr(crew, "grow_room", None)
+    candidates = getattr(crew, "grow_candidates", None)
+    if not callable(room) or not callable(candidates):
+        return []
+    out = []
+    try:
+        sites = candidates(resource) + (candidates(resource, True) if resource != "coal" else [])
+        for site in sites:
+            count = room(site)
+            if count > 0:
+                out.append({"site": site.id, "kind": "field" if site.kind == "outpost" else "row",
+                            "drills": count})
+    except Exception:
+        return out
+    return sorted(out, key=lambda entry: -entry["drills"])
 
 
 def plan_field(crew, resource: str, drills: int = FIELD_DRILLS) -> dict | None:
@@ -250,28 +275,37 @@ class Outpost(Module):
     WIRE = 7.5                  # a small pole's wire reach
     SUPPLY = 2                  # a small pole's supply area: 5x5, two tiles each side
 
-    def field_poles(self, w, drills, belt, row: int) -> list | None:
+    def field_poles(self, w, drills, belt, row: int, chain=()) -> list | None:
         """Poles that power every drill of a band, each within wire reach of the one before (so the band is one
         net the power router joins at any pole): the free tile covering the most drills still dark, nearest the
         row between the drill rows (the free column of each pair), the band walked from one end. None when some
         drill cannot be reached. Run 20261125-164938: the fixed pole spots of a one-row field stood on an old
-        burner mine and a furnace, the poles were skipped, and 3 of its 4 drills never got power."""
+        burner mine and a furnace, the poles were skipped, and 3 of its 4 drills never got power. `chain` keeps
+        growth poles connected to the existing field network."""
         taken = set(belt) | {t for cx, cy, _ in drills for t in self.drill_tiles(cx, cy)}
         reach = self.SUPPLY + 1                        # a 5x5 supply area touching a 3x3 drill
-        dark = sorted(((cx, cy) for cx, cy, _ in drills), key=lambda d: (d[0], d[1]))
+        chain = [tuple(q) for q in chain]
+        lit = lambda d, ps: any(abs(q[0] - d[0]) <= reach and abs(q[1] - d[1]) <= reach for q in ps)
+        dark = [(cx, cy) for cx, cy, _ in drills if not lit((cx, cy), chain)]
+        if chain:
+            dark.sort(key=lambda d: min(math.dist(d, q) for q in chain))
+        else:
+            dark.sort(key=lambda d: (d[0], d[1]))
         poles: list = []
         while dark:
             d = dark[0]
             cands = [(d[0] + dx, d[1] + dy) for dx in range(-reach, reach + 1) for dy in range(-reach, reach + 1)]
-            cands = [q for q in cands if q not in taken and q not in poles and w.free({q})]
-            if poles:
+            cands = [q for q in cands if q not in taken and q not in poles and q not in chain and w.free({q})]
+            if chain:
+                cands = [q for q in cands if any(math.dist(q, e) <= self.WIRE for e in poles + chain)]
+            elif poles:
                 cands = [q for q in cands if math.dist(q, poles[-1]) <= self.WIRE]
             if not cands:
                 return None
             best = max(cands, key=lambda q: (sum(abs(q[0] - e[0]) <= reach and abs(q[1] - e[1]) <= reach
                                                  for e in dark), q[0], -abs(q[1] - row)))
             poles.append(best)
-            dark = [e for e in dark if not (abs(best[0] - e[0]) <= reach and abs(best[1] - e[1]) <= reach)]
+            dark = [e for e in dark if not lit(e, poles + chain)]
         return poles
 
     def _dense_ok(self, w, ore: set, foreign: set, cx: int, cy: int, own) -> bool:
@@ -328,7 +362,8 @@ class Outpost(Module):
                 if poles is None:                      # a drill no pole can reach here: not this band
                     continue
                 ordered = sorted(belt, key=lambda t: t[0] * flow)
-                best, best_score = {"y": sy, "sx": sx, "drills": drills, "belt": ordered, "poles": poles}, score
+                best, best_score = {"y": sy, "sx": sx, "k1": k - 1, "drills": drills, "belt": ordered,
+                                    "poles": poles}, score
                 if len(drills) >= n:
                     break
         return best
@@ -387,6 +422,7 @@ class Outpost(Module):
         box = [min(xs) - 2, lay["y"] - 2, max(xs) + 2, lay["y"] + 6]
         site.params.update({"head": list(head), "head_dir": d, "trunk_to": None, "box": box,
                             "per_minute": DRILL_PER_MIN * site.params["count"],
+                            "band": {"y": lay["y"], "sx": lay["sx"], "k0": 0, "k1": lay["k1"]},
                             **({"field": True} if p.get("field") else {}),
                             **({"column_at": list(self.column_at)} if self.column_at else {})})
         site.centre = (sum(xs) / len(xs) + 0.5, lay["y"] + 2.5)
@@ -395,6 +431,94 @@ class Outpost(Module):
         fields.pop(own, None)                          # the plan's reservation becomes the field's own ground
         fields[f"field-{r}-{head[0]},{head[1]}"] = box
         return site
+
+    @staticmethod
+    def band(site) -> dict | None:
+        p = site.params
+        if not p.get("dense") or p.get("head_dir") not in ("east", "west"):
+            return None
+        if p.get("band"):
+            return dict(p["band"])
+        box, head = p.get("box"), p.get("head")
+        if not box or not head:
+            return None
+        sx, y = int(box[0]) + 3, int(box[1]) + 2
+        d = int(box[2]) - 2 - sx
+        if int(head[1]) != y + 2 or d < 1 or d % 7 not in (1, 5):
+            return None
+        return {"y": y, "sx": sx, "k0": 0, "k1": 2 * (d // 7) + (1 if d % 7 == 5 else 0)}
+
+    @staticmethod
+    def field_key(site) -> str:
+        head = site.params.get("head") or (0, 0)
+        return f"field-{site.params.get('resource')}-{head[0]},{head[1]}"
+
+    def grow_plan(self, w, site, add: int) -> dict | None:
+        b = self.band(site)
+        resource = site.params.get("resource")
+        if b is None or add <= 0 or not resource:
+            return None
+        flow = 1 if site.params["head_dir"] == "east" else -1
+        ore = w.resources.get(resource, set())
+        foreign = foreign_ore(w, resource)
+        own = self.field_key(site)
+        y, sx, k0, k1 = int(b["y"]), int(b["sx"]), int(b["k0"]), int(b["k1"])
+        k = k0 if flow > 0 else k1
+        drills: list = []
+        belt: list = []
+        for kk in range(k0, k1 + 1):
+            cx = self.drill_x(sx, kk)
+            for cy, facing in ((y, "south"), (y + 4, "north")):
+                if len(drills) < add and self._dense_ok(w, ore, foreign, cx, cy, own):
+                    drills.append((cx, cy, facing))
+        while len(drills) < add:
+            k = k - 1 if flow > 0 else k + 1
+            cx = self.drill_x(sx, k)
+            span = [(cx + dx, y + 2) for dx in (-1, 0, 1)]
+            gap = [(cx + 2, y + 2)] if k % 2 else []
+            if not w.free(set(span + gap)):
+                break
+            here = []
+            if self._dense_ok(w, ore, foreign, cx, y, own):
+                here.append((cx, y, "south"))
+            if len(drills) + len(here) < add and self._dense_ok(w, ore, foreign, cx, y + 4, own):
+                here.append((cx, y + 4, "north"))
+            if not here:
+                break
+            drills += here
+            belt += span + gap
+            k0, k1 = min(k0, k), max(k1, k)
+        if not drills:
+            return None
+        poles = self.field_poles(w, drills, belt, y + 1, chain=site.poles)
+        if poles is None:
+            return None
+        return {"drills": drills, "belt": sorted(belt, key=lambda t: t[0] * flow), "poles": poles,
+                "band": {"y": y, "sx": sx, "k0": k0, "k1": k1}}
+
+    def grow_place(self, w, site, plan: dict) -> int:
+        direction = site.params["head_dir"]
+        for t in plan["belt"]:
+            w.place("transport-belt", t[0] + 0.5, t[1] + 0.5, direction, {t})
+        for cx, cy, facing in plan["drills"]:
+            w.place("electric-mining-drill", cx + 0.5, cy + 0.5, facing, self.drill_tiles(cx, cy))
+        for t in plan["poles"]:
+            w.place(POLE, t[0] + 0.5, t[1] + 0.5, "north", {t})
+        p = site.params
+        site.poles += [tuple(t) for t in plan["poles"]]
+        p["count"] = int(p.get("count") or 0) + len(plan["drills"])
+        p["per_minute"] = DRILL_PER_MIN * p["count"]
+        p["band"] = dict(plan["band"])
+        xs = [t[0] for t in plan["belt"]] or [cx for cx, _, _ in plan["drills"]]
+        y = int(plan["band"]["y"])
+        box = list(p.get("box") or [min(xs) - 2, y - 2, max(xs) + 2, y + 6])
+        box[0], box[2] = min(box[0], min(xs) - 2), max(box[2], max(xs) + 2)
+        p["box"] = box
+        site.centre = ((box[0] + box[2]) / 2 + 0.5, y + 2.5)
+        fields = getattr(w, "ore_fields", None)
+        if fields is not None:
+            fields[self.field_key(site)] = list(box)
+        return len(plan["drills"])
 
     @staticmethod
     def unit(cx: int, cy: int) -> dict:
@@ -744,6 +868,214 @@ class SmelterColumn(Module):
             w.keepout |= {tuple(pt["end"]), tuple(pt["approach"])}
         return site
 
+    @staticmethod
+    def _burner_unit(w, site, bx: int, by: int, k: int, fys: list, into: str, fur: str | None,
+                     product: str) -> None:
+        if into == "chest":
+            y = by + k
+            w.place("inserter", bx - 0.5, y + 0.5, "east", {(bx - 1, y)})
+            w.place("iron-chest", bx - 1.5, y + 0.5, "north", {(bx - 2, y)})
+            site.chests.append((bx - 1.5, y + 0.5, product))
+            if k % 4 == 0 and w.free({(bx - 3, y)}):
+                w.place(POLE, bx - 2.5, y + 0.5, "north", {(bx - 3, y)})
+                site.poles.append((bx - 3, y))
+            return
+        y = by + fys[k]
+        ftiles = {(bx - 3, y), (bx - 2, y), (bx - 3, y + 1), (bx - 2, y + 1)}
+        w.place(fur, bx - 2.0, y + 1.0, "north", ftiles)
+        site.burners.append((bx - 2.0, y + 1.0))
+        site.plate_furnaces.append((bx - 2.0, y + 1.0, product))
+        w.fuel(bx - 2.0, y + 1.0, 5)
+        w.place("inserter", bx - 0.5, y + 0.5, "east", {(bx - 1, y)})
+        w.place("inserter", bx - 3.5, y + 0.5, "east", {(bx - 4, y)})
+        if into == "line":
+            for t in ((bx - 5, y), (bx - 5, y + 1)):
+                w.place("transport-belt", t[0] + 0.5, t[1] + 0.5, "south", {t})
+        else:
+            w.place("iron-chest", bx - 4.5, y + 0.5, "north", {(bx - 5, y)})
+            site.chests.append((bx - 4.5, y + 0.5, product))
+        w.place("long-handed-inserter", bx - 3.5, y + 1.5, "west", {(bx - 4, y + 1)})
+        for t in ((bx - 6, y), (bx - 6, y + 1)):
+            w.place("transport-belt", t[0] + 0.5, t[1] + 0.5, "south", {t})
+        if k % 2 == 0 and into != "line":
+            for q in ((bx - 1, y + 1), (bx - 5, y + 1)):
+                if w.free({q}):
+                    w.place(POLE, q[0] + 0.5, q[1] + 0.5, "north", {q})
+                    site.poles.append(q)
+
+    @staticmethod
+    def _pole_row(w, site, bx: int, y: int) -> None:
+        for t in ((bx - 5, y), (bx - 6, y)):
+            w.place("transport-belt", t[0] + 0.5, t[1] + 0.5, "south", {t})
+        q = (bx - 3, y)
+        w.place(POLE, q[0] + 0.5, q[1] + 0.5, "north", {q})
+        site.poles.append(q)
+
+    @staticmethod
+    def _electric_unit(w, site, bx: int, by: int, k: int, fys: list, into: str, product: str) -> None:
+        y = by + fys[k]
+        ftiles = {(bx + dx, y + dy) for dx in (-4, -3, -2) for dy in (0, 1, 2)}
+        w.place(ELECTRIC_FURNACE, bx - 2.5, y + 1.5, "north", ftiles)
+        site.plate_furnaces.append((bx - 2.5, y + 1.5, product))
+        w.place("inserter", bx - 0.5, y + 1.5, "east", {(bx - 1, y + 1)})
+        w.place("inserter", bx - 4.5, y + 1.5, "east", {(bx - 5, y + 1)})
+        if into == "line":
+            for dy in (0, 1, 2):
+                w.place("transport-belt", bx - 5.5, y + dy + 0.5, "south", {(bx - 6, y + dy)})
+        else:
+            w.place("iron-chest", bx - 5.5, y + 1.5, "north", {(bx - 6, y + 1)})
+            site.chests.append((bx - 5.5, y + 1.5, product))
+        if k % 2 == 0:
+            for q in ((bx - 1, y + 2), (bx - 5, y + 2)):
+                if w.free({q}):
+                    w.place(POLE, q[0] + 0.5, q[1] + 0.5, "north", {q})
+                    site.poles.append(q)
+
+    @staticmethod
+    def _burner_elec(bx: int, by: int, ks, fys: list, into: str) -> list:
+        if into == "chest":
+            return [(bx - 1, by + k) for k in ks]
+        return [(bx - 1, by + fys[k]) for k in ks] + [(bx - 4, by + fys[k] + dy) for k in ks for dy in (0, 1)]
+
+    @staticmethod
+    def _electric_elec(bx: int, by: int, ks, fys: list) -> list:
+        return [(bx - 1, by + fys[k] + 1) for k in ks] + [(bx - 5, by + fys[k] + 1) for k in ks]
+
+    @staticmethod
+    def _fill_poles(w, site, elec: list, refusal: str) -> None:
+        for t in uncovered(elec, site.poles):
+            if not uncovered([t], site.poles):
+                continue
+            q = next((q for q in sorted(((t[0] + dx, t[1] + dy) for dx in range(-2, 3) for dy in range(-2, 3)),
+                                        key=lambda q: abs(q[0] - t[0]) + abs(q[1] - t[1]))
+                      if w.free({q})), None)
+            if q is not None:
+                w.place(POLE, q[0] + 0.5, q[1] + 0.5, "north", {q})
+                site.poles.append(q)
+        dark = uncovered(elec, site.poles)
+        if dark:
+            raise BuildError(refusal.format(n=len(dark)) + f" (first at {dark[0]})")
+
+    COLUMN_MAX = 24
+
+    @staticmethod
+    def frame(col) -> tuple[int, int] | None:
+        port = next((pt for pt in col.params.get("ports", []) if pt.get("item") and not pt.get("fuel")), None)
+        if port is None:
+            return None
+        return int(port["end"][0]), int(port["end"][1]) + 1
+
+    @staticmethod
+    def furnace_of(col) -> str | None:
+        if (col.params.get("into") or "") == "chest":
+            return None
+        return next((e[0] for e in col.entities if e[0] in FURNACE_IN),
+                    col.params.get("furnace") or "stone-furnace")
+
+    def ore_in(self, col, add: int | None = None) -> float:
+        furnace = self.furnace_of(col)
+        stone = 2.0 if col.params.get("resource") == "stone" else 1.0
+        if add is not None:
+            return 45.0 * add if furnace is None else FURNACE_IN.get(furnace, 18.75) * add * stone
+        if furnace is None:
+            return 45.0 * int(col.params.get("count") or 0)
+        have = [FURNACE_IN[e[0]] for e in col.entities if e[0] in FURNACE_IN]
+        if not have:
+            have = [FURNACE_IN.get(furnace, 18.75)] * int(col.params.get("count") or 0)
+        return sum(have) * stone
+
+    def grow_why(self, w, col, add: int, linked: bool = False) -> str | None:
+        frame = self.frame(col)
+        into = col.params.get("into") or self._into(col.params)
+        n = int(col.params.get("count") or 0)
+        if frame is None or n <= 0:
+            return "its ore port is not known"
+        if n + add > self.COLUMN_MAX:
+            return f"it has {n} furnaces, {self.COLUMN_MAX} at most"
+        if into == "line" and linked:
+            return "its plate line is belted on from its foot"
+        bx, by = frame
+        electric = self.furnace_of(col) == ELECTRIC_FURNACE
+        old, new = self.tiles(bx, by, n, into, electric), self.tiles(bx, by, n + add, into, electric)
+        foot: set = set()
+        if into == "line":
+            lx, rows = (bx - 6 if electric else bx - 5), self.furnace_rows(n, into, electric)[2]
+            foot = {(lx, by + rows + k) for k in range(3)}
+        need = (new - old) | foot
+        resources = getattr(w, "resources", None) or {}
+        ore = set().union(*[set(tiles) for name, tiles in resources.items() if name != "crude-oil"]) if resources else set()
+        if need & ore:
+            return "the ground below its foot is ore"
+        if reserved(w, need):
+            return "the ground below its foot is set aside for an ore field"
+        free_belt = getattr(w, "free_belt", None) or (lambda tile: w.free({tile}))
+        for tile in sorted(need, key=lambda q: (q[1], q[0])):
+            if not (free_belt(tile) if tile in foot else w.free({tile})):
+                return f"the ground below its foot is taken (at {tile})"
+        return None
+
+    def grow_kit(self, col, add: int) -> dict:
+        into = col.params.get("into") or self._into(col.params)
+        n = int(col.params.get("count") or 0)
+        furnace = self.furnace_of(col)
+        electric = furnace == ELECTRIC_FURNACE
+        rows = self.furnace_rows(n + add, into, electric)[2] - self.furnace_rows(n, into, electric)[2]
+        if furnace is None:
+            return {"iron-chest": add, "inserter": add, "transport-belt": rows, POLE: add // 4 + 2}
+        line = into == "line"
+        if electric:
+            out = {ELECTRIC_FURNACE: add, "inserter": 2 * add, "transport-belt": rows * (2 if line else 1),
+                   POLE: 2 * (add // 2 + 1) + 2}
+        else:
+            out = {furnace: add, "inserter": 2 * add, "long-handed-inserter": add,
+                   "transport-belt": rows * (3 if line else 2), POLE: add + 2}
+        if not line:
+            out["iron-chest"] = add
+        return out
+
+    def grow_place(self, w, col, add: int) -> int:
+        bx, by = self.frame(col)
+        into = col.params.get("into") or self._into(col.params)
+        n = int(col.params.get("count") or 0)
+        furnace = self.furnace_of(col)
+        electric = furnace == ELECTRIC_FURNACE
+        fys, gaps, rows = self.furnace_rows(n + add, into, electric)
+        _, gaps0, rows0 = self.furnace_rows(n, into, electric)
+        resource = col.params.get("resource")
+        product = PRODUCT.get(resource, resource) if into != "chest" else resource
+        for row in range(rows0, rows):
+            w.place("transport-belt", bx + 0.5, by + row + 0.5, "south", {(bx, by + row)})
+        ks = range(n, n + add)
+        if electric:
+            for k in ks:
+                self._electric_unit(w, col, bx, by, k, fys, into, product)
+            self._fill_poles(w, col, self._electric_elec(bx, by, ks, fys),
+                             "the column's new furnaces leave {n} inserter(s) outside every pole's supply area")
+        else:
+            for k in ks:
+                self._burner_unit(w, col, bx, by, k, fys, into, furnace, product)
+            for gap in gaps:
+                if gap not in gaps0:
+                    self._pole_row(w, col, bx, by + gap)
+            self._fill_poles(w, col, self._burner_elec(bx, by, ks, fys, into),
+                             "the column's new furnaces leave {n} machine(s) outside every pole's supply area")
+        p = col.params
+        p["count"] = n + add
+        col.centre = (bx - 2.5, by + rows / 2)
+        if into == "line" and p.get("line"):
+            lx = bx - 6 if electric else bx - 5
+            taps = p["line"].get("taps", 0)
+            p["line"].update(line_record(product, [(lx, by + row) for row in range(rows)], "south",
+                                         (lx, by + rows), FURNACE_IN.get(furnace, 18.75) * (n + add)))
+            p["line"]["taps"] = taps
+            lanes = getattr(w, "lanes", None)
+            if lanes is not None:
+                lanes |= {(lx, by + rows + k) for k in range(3)}
+        for port in p.get("ports", []):
+            if port.get("fuel"):
+                port["per_minute"] = round(1.4 * (n + add), 1)
+        return add
+
     def _build_electric(self, w, base, p, bx: int, by: int, n: int, trunk: bool) -> Site:
         """An electric column: the trunk (or the ore link) down column bx, an inserter at bx - 1 lifts ore into a
         3x3 electric furnace (bx - 4..bx - 2, three rows each), an inserter at bx - 5 lifts its plates onto the line
@@ -834,7 +1166,8 @@ def plan_trunk(crew, start: tuple, port: dict, block: set = frozenset(), ug_reac
                                     and t not in block and _near_line(t, start, appr, wd))
         steps = belts.route_belt(free, start, appr, end, avoid=others - mine, underground=ug, margin=width,
                                  limit=600_000, ug_block=crew.ug_cover() if ug and hasattr(crew, "ug_cover") else None,
-                                 ug_reach=ug_reach or belts.UG_REACH)
+                                 ug_reach=ug_reach or belts.UG_REACH,
+                                 ground=belts.ore_ground(crew.w) if hasattr(crew, "w") else None)
         if steps:
             return steps
     return None

@@ -68,8 +68,10 @@ game minutes, and you think it through properly before you act.
 
 The floorplan (when the report has "zones"): the base grows along a main bus. A bus site carries plates from its
 head past reserved slots, and slot factories (sites with a "slot") take their inputs from the bus. When the bus
-runs short, the fix is plates into its head ("trunk" on the bus site, or a bigger smelter feeding it); never
-forbid the bus's trunks and never replace or remove a slot factory to route around the bus (both are refused).
+runs short, the fix is plates into its head ("trunk" on the bus site, or a bigger smelter feeding it); do not
+forbid the bus's trunks or replace/remove a slot factory to route around the bus (refused unless overridden).
+"sites" may include "can_grow": the number of extra drills an electric mine row or dense field can add in place.
+Prefer {{"do": "grow", "site": id, "count": n}} on a mine that can grow before building another mine.
 
 One agenda, shared by every decider ("agenda" in the report): every queued goal with who asked for it, the
 overseer's vetoes, the goals the overseer dropped recently and why, and the latest decisions with their authors.
@@ -206,9 +208,20 @@ def _sites(crew) -> list[dict]:
             "chests": [what for *_, what in s.chests][:12],
             "health": s.health, "powered": s.powered, "built_minute": s.built_minute,
             "sealed": s.id in sealed, "buildings": dict(names.most_common(8)),
+            **_growth(crew, s),
             **({"note": s.note[:200]} if s.kind.startswith("unfinished") and s.note else {}),   # why it stopped
         })
     return out
+
+
+def _growth(crew, site) -> dict:
+    grows = getattr(crew, "grows", None)
+    try:
+        if callable(grows) and grows(site):
+            return {"can_grow": int(crew.grow_room(site))}
+    except Exception:
+        pass
+    return {}
 
 
 def _links(crew) -> list[dict]:
@@ -424,7 +437,7 @@ def trigger_cleared(crew, g: dict) -> str | None:
     base = getattr(crew, "base", None)
     site = base.get(site_id) if base is not None and site_id is not None else None
     if site_id is not None and base is not None and site is None and do in ("remove", "replace", "connect", "relink",
-                                                                            "purge", "upgrade", "repair", "feed"):
+                                                                            "purge", "upgrade", "grow", "repair", "feed"):
         return f"site {site_id} is gone"
     if do == "connect" and site is not None and site.powered and not site.health.get("no_power"):
         return f"site {site_id} has power"

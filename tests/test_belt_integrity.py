@@ -98,6 +98,23 @@ def test_a_link_that_stands_as_planned_is_left_alone():
     assert crew.audit_links() == [] and rec in crew.links and not w.picked
 
 
+def test_belt_router_prefers_a_detour_around_known_ore():
+    ground = {(x, 0) for x in range(1, 7)}
+    steps = belts.route_belt(lambda _tile: True, (0, 0), (8, 0), (9, 0), underground=False, ground=ground)
+
+    assert steps
+    assert not {step[1] for step in steps if step[0] == "belt"} & ground
+
+
+def test_belt_router_can_still_cross_ore_when_it_is_the_only_route():
+    ground = {(x, 0) for x in range(0, 10)}
+    steps = belts.route_belt(lambda tile: tile[1] == 0, (0, 0), (8, 0), (9, 0),
+                             underground=False, ground=ground)
+
+    assert steps
+    assert any(step[0] == "belt" and step[1] in ground for step in steps)
+
+
 # ------------------------------------------------------------------ an outpost builds one column, not one per link step
 def test_an_outpost_builds_one_column_even_when_the_columns_own_link_step_comes_back_to_it(monkeypatch):
     from brain import outposts

@@ -180,6 +180,7 @@ class Crew:
         world.checkpoint = self.checkpoint
         world.tend = lambda: self.foreman.patrol(force=True)   # while a layout is worked out in the background
         world.make_way = self.make_way                    # a build that needs a storage chest's tile moves it
+        world.make_room = lambda: self.ensure_space(12, force=True) > 0
         world.obtainable = self.can_obtain                # can the crew get n of an item (a design asks first)
         world.on_dug = self.forget_dug                    # a dig-out took buildings: their sites forget them
 
@@ -475,6 +476,8 @@ class Crew:
             return self.scout(goal.get("resource"))
         if do == "upgrade":
             return self.upgrade(goal.get("site"))
+        if do == "grow":
+            return self.grow(goal)
         if do == "repair":
             return self.repair(goal.get("site"))
         if do == "repipe":
@@ -482,6 +485,278 @@ class Crew:
         if do == "modules":
             return self.fit_modules(goal.get("site"))
         raise BuildError(f"unknown goal {do}")
+
+    def grow(self, goal: dict) -> str:
+        site = self.base.get(goal.get("site"))
+        if site is None:
+            raise BuildError(f"there is no site {goal.get('site')}")
+        try:
+            add = max(1, int(goal.get("count") or 4))
+        except (TypeError, ValueError) as exc:
+            raise BuildError("grow count must be a positive integer") from exc
+        if site.kind == "electric_mine":
+            return self._grow_row(site, min(MODULES["electric_mine"].ROW_MAX, add))[1]
+        if site.kind == "outpost":
+            return self._grow_field(site, add)[1]
+        if (site.params or {}).get("segment_block"):
+            from .zones import grow_in_place
+            return grow_in_place(self, site.id)
+        raise BuildError(f"site {site.id} ({site.kind}) cannot grow in place; only electric-mine rows and dense "
+                         "fields and slot factories are supported")
+
+    def _grow_make(self, kit: dict) -> None:
+        kit = {k: v for k, v in kit.items() if v}
+        fuel = 10 * (kit.get("stone-furnace", 0) + kit.get("steel-furnace", 0))
+        if fuel:
+            item = self.fuel_item()
+            kit[item] = kit.get(item, 0) + fuel * (2 if item == "wood" else 1)
+        with self.w.step("unlock"):
+            self.unlock_items(list(kit))
+        with self.w.step("make"):
+            self.make(kit)
+
+    def _grow_parts(self, site: Site, place) -> int:
+        keep = {k: list(getattr(site, k)) for k in ("chests", "burners", "plate_furnaces", "poles")}
+        rec: list = []
+        self.w.recorder = rec
+        try:
+            with self.w.step("build"):
+                out = place()
+        except BuildError:
+            self.w.recorder = None
+            self._undo(rec)
+            for k, value in keep.items():
+                setattr(site, k, value)
+            raise
+        except BaseException:
+            site.entities.extend(rec)
+            raise
+        finally:
+            self.w.recorder = None
+        site.entities.extend(rec)
+        return out
+
+    def _grow_row(self, site: Site, add: int) -> tuple[int, str]:
+        em = MODULES["electric_mine"]
+        plan = em.grow_plan(self.w, site, add)
+        if plan is None:
+            raise BuildError("no free ore beside the row's open end, or its drills are not a straight row")
+        self._grow_make(em.grow_kit(site, plan))
+        self.w.doing(f"growing mine site {site.id}")
+        try:
+            n = self._grow_parts(site, lambda: em.grow_place(self.w, site, plan))
+        except BuildError:
+            if plan.get("strip_end") is not None and getattr(self.w, "keepout", None) is not None:
+                self.w.keepout |= {tuple(plan["strip_end"])}
+            raise
+        if site.params.get("fuel") == "hand":
+            self.release_strip(site.id)
+            self.reserve_strips()
+        made = {what for *_, what in site.chests if what not in self.TAGS}
+        try:
+            if made and any(pt["item"] in made for other, pt in self.unfed_ports() if other is not site):
+                self.link()
+        except BuildError as exc:
+            self.foreman.note(f"site {site.id} grew; linking its new chests failed for now: {str(exc)[:100]}")
+        msg = f"grew electric_mine site {site.id} by {n} units to {site.params['count']}"
+        self.log(f"[crew] {msg}")
+        return n, msg
+
+    GROW_ORES = ("iron-ore", "copper-ore", "coal", "stone")
+    GROW_LEAST = 2
+
+    def grows(self, site: Site) -> bool:
+        return site.kind == "electric_mine" or (
+            site.kind == "outpost" and bool(site.params.get("dense")) and site.params.get("trunk_to") is not None
+        )
+
+    def grow_candidates(self, resource: str, raw: bool = False) -> list[Site]:
+        from . import outposts
+        if getattr(self, "base", None) is None:
+            return []
+        home = self.base.centre or self.w.pos
+        chest = raw or resource == "coal"
+        out = []
+        for site in self.base.sites:
+            if site.params.get("resource") != resource or not self.grows(site) or _depleted(site) \
+                    or math.dist(site.centre, home) > outposts.NEAR_FIELD_MAX:
+                continue
+            if site.kind == "outpost":
+                compatible = (outposts.column_into(site.params) == "chest") == chest
+            else:
+                into = site.params.get("into") or MODULES["electric_mine"]._into(site.params)
+                compatible = (into == "chest") == chest
+            if compatible:
+                out.append(site)
+        return sorted(out, key=lambda site: (site.kind != "outpost", math.dist(site.centre, home)))
+
+    def grow_room(self, site: Site) -> int:
+        if not self.grows(site):
+            return 0
+        cache = self.__dict__.setdefault("_grow_room", {})
+        minute = round(self._minute())
+        cached = cache.get(site.id)
+        if cached is not None and cached[0] == minute:
+            return cached[1]
+        try:
+            if site.kind == "outpost":
+                plan, _, _ = self._field_growth(site, 30)
+                count = len(plan["drills"]) if plan else 0
+            else:
+                em = MODULES["electric_mine"]
+                with self._margins_lifted(site):
+                    plan = em.grow_plan(self.w, site, em.ROW_MAX)
+                count = len(plan["units"]) if plan else 0
+        except Exception:
+            count = 0
+        cache[site.id] = (minute, count)
+        return count
+
+    def _line_taken(self, site: Site) -> bool:
+        line = site.params.get("line")
+        if not line:
+            return False
+        source = tuple(line["source"])
+        return bool(line.get("taps")) or any(tuple(rec.get("source") or ()) == source
+                                             for rec in getattr(self, "links", []))
+
+    @contextmanager
+    def _margins_lifted(self, *sites: Site):
+        saved = {site.id: set(map(tuple, getattr(self, "site_lanes", {}).get(site.id, []))) for site in sites}
+        for site in sites:
+            self._release_margin(site)
+        try:
+            yield
+        finally:
+            for site in sites:
+                if site.kind in self.MARGIN_KINDS:
+                    self._reserve_margin(site)
+                    self._reserve_margin(site, set(map(tuple, getattr(self, "site_lanes", {}).get(site.id, [])))
+                                         | saved[site.id])
+                elif saved[site.id]:
+                    self._reserve_margin(site, saved[site.id])
+
+    def _field_growth(self, site: Site, add: int) -> tuple[dict | None, int, str]:
+        from . import outposts
+        outpost, column_mod = MODULES["outpost"], MODULES["smelter_column"]
+        column = self.base.get(site.params.get("trunk_to"))
+        if column is None or column.kind != "smelter_column":
+            return None, 0, "its smelting column is not known"
+        drills = sum(e[0] == "electric-mining-drill" for e in site.entities) or int(site.params.get("count") or 0)
+        room = outposts.field_room(getattr(self.kn, "unlocked", None)) - drills
+        if room <= 0:
+            return None, 0, f"its {drills} drills fill its belt"
+        per_drill = outposts.DRILL_PER_MIN
+        spare = int((column_mod.ore_in(column) - per_drill * drills) // per_drill)
+        with self._margins_lifted(site, column):
+            plan = outpost.grow_plan(self.w, site, min(add, room))
+            if plan is None:
+                return None, 0, "no free ore across its belt or at its upstream end"
+            count, furnaces, why = len(plan["drills"]), 0, ""
+            if count > spare:
+                unit = column_mod.ore_in(column, 1)
+                furnaces = min(math.ceil((count - spare) * per_drill / unit),
+                               column_mod.COLUMN_MAX - int(column.params.get("count") or 0))
+                column_why = (column_mod.grow_why(self.w, column, furnaces, self._line_taken(column))
+                              if furnaces > 0 else f"it has {column_mod.COLUMN_MAX} furnaces")
+                if column_why is not None:
+                    furnaces = 0
+                fit = spare + int(furnaces * unit // per_drill)
+                if fit < count:
+                    why = f"its column smelts {max(0, fit)} more ({column_why or 'at its full size'})"
+                    if fit < 1:
+                        return None, 0, f"its column cannot smelt more ore: {column_why or 'at its full size'}"
+                    plan = outpost.grow_plan(self.w, site, fit)
+                    if plan is None:
+                        return None, 0, "no free ore across its belt or at its upstream end"
+                    count = len(plan["drills"])
+                    furnaces = min(furnaces, math.ceil(max(0, count - spare) * per_drill / unit))
+        return plan, furnaces, why
+
+    def _grow_field(self, site: Site, add: int) -> tuple[int, str]:
+        from . import outposts
+        outpost, column_mod = MODULES["outpost"], MODULES["smelter_column"]
+        if not self.grows(site):
+            raise BuildError(f"outpost site {site.id} is not a dense field with its column and trunk standing")
+        plan, furnaces, why = self._field_growth(site, add)
+        if plan is None:
+            raise BuildError(why)
+        column = self.base.get(site.params["trunk_to"])
+        kit = {"electric-mining-drill": len(plan["drills"]), "transport-belt": len(plan["belt"]),
+               "small-electric-pole": len(plan["poles"])}
+        if furnaces:
+            for item, count in column_mod.grow_kit(column, furnaces).items():
+                kit[item] = kit.get(item, 0) + count
+        self._grow_make(kit)
+        self.w.doing(f"growing field site {site.id}")
+        with self._margins_lifted(site, column):
+            if furnaces:
+                self._grow_parts(column, lambda: column_mod.grow_place(self.w, column, furnaces))
+            count = self._grow_parts(site, lambda: outpost.grow_place(self.w, site, plan))
+        msg = (f"grew field site {site.id} by {count} drills to {site.params['count']} "
+               f"({site.params['per_minute']:.0f} ore/min)"
+               + (f", its column site {column.id} by {furnaces} furnaces to {column.params['count']}"
+                  if furnaces else "")
+               + (f"; {why}" if why else ""))
+        self.log(f"[crew] {msg}")
+        self.__dict__.get("_grow_room", {}).pop(site.id, None)
+        self.__dict__.get("_grow_room", {}).pop(site.id, None)
+        self._after_grow(site if not furnaces else column)
+        return count, msg
+
+    def grow_site(self, site: Site, add: int) -> tuple[int, str]:
+        if site.kind == "outpost":
+            return self._grow_field(site, add)
+        if site.kind == "electric_mine":
+            return self._grow_row(site, add)
+        raise BuildError(f"site {site.id} is a {site.kind}: only electric mines and dense fields grow")
+
+    def _after_grow(self, site: Site) -> None:
+        made = {what for *_, what in site.chests if what not in self.TAGS}
+        try:
+            if made and any(pt["item"] in made for other, pt in self.unfed_ports() if other is not site):
+                self.link()
+        except BuildError as exc:
+            self.foreman.note(f"site {site.id} grew; linking its new chests failed for now: {str(exc)[:100]}")
+
+    def _grow_ore(self, resource: str, raw: bool, asked: int) -> tuple[int, list[str], list[str]]:
+        added, messages, why = 0, [], []
+        for site in self.grow_candidates(resource, raw):
+            if added >= asked:
+                break
+            try:
+                count, message = self.grow_site(site, asked - added)
+            except BuildError as exc:
+                why.append(f"site {site.id}: {str(exc)[:90]}")
+                continue
+            added += count
+            messages.append(message)
+        return added, messages, why
+
+    def _grow_mine_instead(self, goal: dict) -> str | None:
+        module, resource = goal.get("module"), goal.get("resource")
+        if module not in ("electric_mine", "outpost") or resource not in self.GROW_ORES:
+            return None
+        if any(goal.get(k) for k in ("box", "field_key", "for_head", "column_near", "no_grow")):
+            return None
+        if getattr(self, "_replacing", None) is not None or getattr(self, "_in_row_field", False):
+            return None
+        into = goal.get("into") or ("chest" if resource == "coal" else "furnace")
+        asked = max(1, int(goal.get("count") or 4))
+        added, messages, why = self._grow_ore(resource, into == "chest" and resource != "coal", asked)
+        if not added:
+            if why:
+                self.log(f"[crew] no {resource} mine grows ({'; '.join(why)[:200]}): a new one as asked")
+            return None
+        summary = "; ".join(messages)
+        if added >= min(asked, max(self.GROW_LEAST, (asked + 1) // 2)):
+            return summary + (f" ({asked - added} fewer than asked: no room for more where they stand)"
+                             if added < asked else "")
+        rest = {**goal, "count": asked - added, "no_grow": True}
+        try:
+            return f"{summary}; " + self.build(rest)
+        except BuildError as exc:
+            return f"{summary}; a new mine for the other {asked - added} failed: {str(exc)[:160]}"
 
     def _clear_and_build(self, old: Site, new: dict) -> str:
         """Break before make, for a small mine on a full patch: its drills (and furnaces) come down first so a
@@ -1396,6 +1671,10 @@ class Crew:
             # are full (run 20261124-120854: an iron outpost 360 tiles out while the iron patch at home had room)
             goal = {**goal, "near_first": True}
         goal = self._slot_not_workshop(goal)
+        if goal.get("module") in ("electric_mine", "outpost"):
+            grown = self._grow_mine_instead(goal)
+            if grown is not None:
+                return grown
         if goal.get("module") != "factory":
             return self._build(goal)
         waiting = self._wait_for_zone(goal)
@@ -2915,6 +3194,8 @@ class Crew:
             if need <= 0:
                 return 0
             plan, freed = self._stash_plan(need)
+            if not plan and force:
+                plan, freed = self._overflow_plan(need)
             if not plan:
                 self.foreman.note("inventory full of what the build in hand needs: build something with it")
                 return 0
@@ -2963,6 +3244,32 @@ class Crew:
                 before = math.ceil(left(i) / stack(i))
                 plan[i] = plan.get(i, 0) + over
                 freed += before - math.ceil(left(i) / stack(i))
+        return plan, freed
+
+    OVERFLOW_RAW = ("iron-plate", "copper-plate", "steel-plate", "stone-brick", "iron-ore", "copper-ore", "stone",
+                    "coal", "wood", "plastic-bar")
+    OVERFLOW_KEEP_STACKS = 4
+
+    def _overflow_plan(self, need: int) -> tuple[dict[str, int], int]:
+        """Move surplus raw materials to storage after an action fails for lack of inventory space."""
+        inv = {i: n for i, n in self.w.inventory.items() if n > 0 and i in self.OVERFLOW_RAW}
+        stack = lambda i: int((self.kn.items.get(i) or {}).get("stack_size") or 50)
+        plan: dict[str, int] = {}
+        freed = 0
+        for item in sorted(inv, key=lambda q: -math.ceil(inv[q] / stack(q))):
+            if freed >= need:
+                break
+            keep = self.OVERFLOW_KEEP_STACKS * stack(item)
+            if item in FUEL:
+                keep = max(keep, KEEP_ON_HAND.get(item, 100))
+            over = inv[item] - keep
+            if over <= 0:
+                continue
+            plan[item] = over
+            freed += math.ceil(inv[item] / stack(item)) - math.ceil(keep / stack(item))
+        if plan:
+            self.log(f"[crew] inventory full of the build's own materials: {plan} go to storage (taken back as "
+                     "its crafts need them)")
         return plan, freed
 
     def _stash(self, item: str, n: int, exclude=frozenset()) -> int:
@@ -5630,7 +5937,8 @@ class Crew:
             if not opts:
                 return None
             steps = belts.route_belt(free, opts, appr, end, avoid=others, underground=ug, margin=margin, soft=soft,
-                                     ug_block=self.ug_cover() if ug else None)
+                                     ug_block=self.ug_cover() if ug else None,
+                                     ground=belts.ore_ground(self.w))
             if not steps:
                 return None
             if reach and belts.route_len(steps) > belts.LINK_ROUTE_MAX:

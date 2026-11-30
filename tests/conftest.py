@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -69,3 +70,33 @@ def start_active(http, token, task="level1-iron", mode="practice"):
 
 factorio = pytest.mark.skipif(os.environ.get("ARENA_FACTORIO") != "1",
                               reason="set ARENA_FACTORIO=1 to run against real Factorio in Docker")
+
+
+@pytest.fixture
+def factorio_progress(request):
+    started = time.monotonic()
+    stopped = threading.Event()
+    phase = "preparing test"
+    lock = threading.Lock()
+
+    def report(message):
+        nonlocal phase
+        with lock:
+            phase = str(message)
+            print(f"\n[Factorio {request.node.name} +{time.monotonic() - started:.0f}s] {phase}", flush=True)
+
+    def heartbeat():
+        while not stopped.wait(15):
+            with lock:
+                print(f"\n[Factorio {request.node.name} +{time.monotonic() - started:.0f}s] "
+                      f"still running: {phase}", flush=True)
+
+    report("preparing test")
+    thread = threading.Thread(target=heartbeat, daemon=True)
+    thread.start()
+    try:
+        yield report
+    finally:
+        stopped.set()
+        thread.join()
+        report("test and cleanup complete")

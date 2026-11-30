@@ -60,6 +60,9 @@ GOAL_HELP = """Goals you may give (JSON objects, done in order by the crew):
                                                     1->2->3, stone->steel furnace, fast inserters): same layout,
                                                     picked up and placed one by one; no site: the one that gains
                                                     most. Only helps a site that waits on its machines
+- {"do": "grow", "site": <id>, "count": n}             add drills to a straight electric-mine row or dense field,
+                                                    or grow a slot factory inside its slot; fields grow only as
+                                                    far as their linked smelting column can handle
 - {"do": "repair", "site": <id>}                     place the pipes and buildings a build could not, and close
                                                     holes in a site's belt lines (the pipe-gap and gap alerts
                                                     name them): fluid and items stop at a gap
@@ -430,8 +433,9 @@ running while you think, so plan several steps ahead.
 
 The floorplan (when the report has "zones"): the base grows along a main bus. A bus site carries plates from its
 head past reserved slots, and slot factories (sites with a "slot") take their inputs from the bus. When the bus
-runs short, the fix is plates into its head ("trunk" on the bus site, or a bigger smelter feeding it); never
-forbid the bus's trunks and never replace or remove a slot factory to route around the bus (both are refused).
+runs short, add plates into its head ("trunk" on the bus site, or a bigger smelter feeding it). A slot factory can
+grow in place before a copy or faster machines; use {{"do": "grow", "site": id}} when asked. Do not forbid bus
+trunks or replace/remove a slot factory to route around the bus.
 
 One agenda, shared by every decider ("agenda" in the report): every queued goal with who asked for it, the
 overseer's vetoes, the goals the overseer dropped recently and why, and the latest decisions with their authors.

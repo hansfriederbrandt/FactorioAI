@@ -42,6 +42,15 @@ To start the hosted bot run with a fixed game duration and watchdog interval:
 python .\start_bot.py --game-minutes 90 --watchdog-check-minutes 10
 ```
 
+To run with the scripted strategist instead of an AI strategist:
+
+```powershell
+python .\start_bot_no_ai.py --game-minutes 90 --watchdog-check-minutes 10
+```
+
+The watchdog uses Copilot reviews when its interval is positive. Set `--watchdog-check-minutes 0` to disable and
+stop the watchdog as well, so no Copilot reviews run.
+
 The watchdog can also be started separately:
 
 ```powershell
@@ -173,6 +182,11 @@ ARENA_FACTORIO=1 uv run python -m pytest tests/test_freeplay_factorio.py   # the
 uv run arena local-run --backend factorio --task freeplay-green --bot brain
 uv run arena serve                                         # gateway on 127.0.0.1:8720
 ```
+
+For live Factorio integration-test progress, use `ARENA_FACTORIO=1 uv run python -m pytest -m factorio -v -s`.
+The tests report their current phase and elapsed time every 15 seconds while waiting; `-s` displays those messages
+immediately. In PowerShell, set the variable first with `$env:ARENA_FACTORIO = "1"`. The map snapshot test
+rewrites `tests/fixtures/map_1008.json`; check the resulting diff after running the full Factorio suite.
 
 ## Watching a run
 

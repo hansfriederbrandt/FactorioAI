@@ -2317,6 +2317,199 @@ class ElectricMine(Module):
                            len(units) * (self.ELECTRIC_PLATE_RATE if electric else self.PLATE_RATE))
 
 
+    def _place_unit(self, w, site, cx: int, cy: int, lay: str, fuel: bool, elec: bool, made: str,
+                    fur: str = "stone-furnace") -> None:
+        u = self.unit(cx, cy, lay, fuel, elec)
+        ch = u["chest"]
+        if elec:
+            fx, fy = u["furnace"]
+            w.place(ELECTRIC_FURNACE, fx, fy, "north", u["furnace_tiles"])
+            site.plate_furnaces.append((fx, fy, made))
+            ix, iy = u["inserter"]
+            w.place("inserter", ix + 0.5, iy + 0.5, "south", {(ix, iy)})
+        elif lay in ("furnace", "line"):
+            fx, fy = u["furnace"]
+            w.place(fur, fx, fy, "north", {t for t in u["rest"] if cy - 3 <= t[1] <= cy - 2})
+            site.plate_furnaces.append((fx, fy, made))
+            site.burners.append((fx, fy))
+            w.fuel(fx, fy, 10)
+            ix, iy = u["inserter"]
+            w.place("inserter", ix + 0.5, iy + 0.5, "south", {(ix, iy)})
+            if fuel:
+                qx, qy = u["fuel_inserter"]
+                w.place("long-handed-inserter", qx + 0.5, qy + 0.5, "north", {(qx, qy)})
+                for t in u["belt"]:
+                    w.place("transport-belt", t[0] + 0.5, t[1] + 0.5, "east", {t})
+        if lay != "line":
+            w.place("iron-chest", ch[0] + 0.5, ch[1] + 0.5, "north", {ch})
+            site.chests.append((ch[0] + 0.5, ch[1] + 0.5, made))
+        w.place("electric-mining-drill", cx + 0.5, cy + 0.5, "north", u["drill"])
+
+    ROW_MAX = 20
+
+    def row_of(self, site) -> tuple[list[int], int] | None:
+        drills = sorted({(math.floor(x), math.floor(y)) for name, x, y, _ in site.entities
+                         if name == "electric-mining-drill"})
+        if not drills:
+            return None
+        lay = site.params.get("into") or self._into(site.params)
+        electric = lay in ("furnace", "line") and site.params.get("furnace") == ELECTRIC_FURNACE
+        step = self.unit_w(electric)
+        cy = drills[0][1]
+        xs = [cx for cx, _ in drills]
+        if any(y != cy for _, y in drills) or any(b - a != step for a, b in zip(xs, xs[1:])):
+            return None
+        return xs, cy
+
+    @staticmethod
+    def _lit(tiles, poles) -> bool:
+        return any(abs(q[0] - t[0]) <= 2 and abs(q[1] - t[1]) <= 2 for q in poles for t in tiles)
+
+    def grow_plan(self, w, site, add: int) -> dict | None:
+        r = site.params.get("resource")
+        lay = site.params.get("into") or self._into(site.params)
+        elec = lay in ("furnace", "line") and site.params.get("furnace") == ELECTRIC_FURNACE
+        fuel = lay in ("furnace", "line") and not elec and site.params.get("fuel") == "belt"
+        row = self.row_of(site)
+        if row is None or add <= 0 or not r:
+            return None
+        xs, cy = row
+        add = min(add, self.ROW_MAX - len(xs))
+        if add <= 0:
+            return None
+        step = self.unit_w(elec)
+        ln = site.params.get("line") if lay == "line" else None
+        if lay == "line" and not ln:
+            return None
+        if ln:
+            sides = [-1] if ln.get("facing") == "east" else [1]
+            if fuel and sides == [-1]:
+                return None
+        elif fuel:
+            sides = [1]
+        else:
+            sides = [-1, 1]
+        ore = w.resources.get(r, set())
+        foreign = foreign_ore(w, r)
+        strip_end = (xs[-1] + 2, cy - 6) if fuel else None
+        best = None
+        for side in sides:
+            run: list = []
+            while len(run) < add:
+                cx = xs[0] - step * (len(run) + 1) if side < 0 else xs[-1] + step * (len(run) + 1)
+                u = self.unit(cx, cy, lay, fuel, elec)
+                need = (u["drill"] | u["rest"]) - ({strip_end} if strip_end else set())
+                if sum(t in ore for t in u["drill"]) < 7 or mixes_ore(cx, cy, foreign) or thin_ground(w, cx, cy) \
+                        or reserved(w, u["drill"]) or not w.free(need):
+                    break
+                run.append(cx)
+            if run and (best is None or len(run) > len(best[1])):
+                best = (side, run)
+        if best is None:
+            return None
+        side, run = best
+        poles: list = []
+        have = [tuple(q) for q in site.poles]
+        py = cy - 3 if lay in ("furnace", "line") else cy - 2
+        for i, cx in enumerate(run):
+            if elec:
+                poles.append((cx + 2, cy - 3))
+                continue
+            u = self.unit(cx, cy, lay, fuel, elec)
+            parts = set(u["drill"]) | ({u["inserter"]} if "inserter" in u else set()) | \
+                ({u["fuel_inserter"]} if "fuel_inserter" in u else set())
+            if self._lit(parts, have + poles):
+                continue
+            spots = [(cx - 1, py), (cx + 2, py)] if side < 0 else [(cx + 2, py), (cx - 1, py)]
+            pick = next((q for q in spots if w.free({q}) and self._lit(parts, [q])
+                         and (not (have + poles) or any(math.dist(q, e) <= 7.5 for e in have + poles))), None)
+            if pick is None:
+                run = run[:i]
+                break
+            poles.append(pick)
+        if not run:
+            return None
+        line: list = []
+        if ln:
+            y = cy - (6 if elec else 5)
+            if side < 0:
+                line = [(x, y) for x in range(min(run), xs[0])]
+            else:
+                line = [(x, y) for x in range(max(run), xs[-1], -1)]
+            ours = {t for cx in run for t in self.unit(cx, cy, lay, fuel, elec)["rest"]}
+            free_belt = getattr(w, "free_belt", None) or (lambda t: w.free({t}))
+            if not all(t in ours or free_belt(t) for t in line):
+                return None
+        return {"side": side, "units": run, "cy": cy, "lay": lay, "fuel": fuel, "elec": elec, "poles": poles,
+                "line": line, "strip_end": strip_end}
+
+    def grow_kit(self, site, plan: dict) -> dict:
+        n = len(plan["units"])
+        out = {"electric-mining-drill": n}
+        if plan["poles"]:
+            out["small-electric-pole"] = len(plan["poles"])
+        if plan["lay"] != "line":
+            out["iron-chest"] = n
+        belts = len(plan["line"])
+        if plan["lay"] in ("furnace", "line"):
+            out[self.row_furnace(site, plan["elec"])] = n
+            out["inserter"] = n
+            if plan["fuel"]:
+                out["long-handed-inserter"] = n
+                belts += 3 * n
+        if belts:
+            out["transport-belt"] = belts
+        return out
+
+    @staticmethod
+    def row_furnace(site, elec: bool) -> str:
+        if elec:
+            return ELECTRIC_FURNACE
+        return next((e[0] for e in site.entities if e[0] in ("stone-furnace", "steel-furnace")), "stone-furnace")
+
+    def grow_place(self, w, site, plan: dict) -> int:
+        from . import belts
+        r = site.params["resource"]
+        lay, fuel, elec, cy = plan["lay"], plan["fuel"], plan["elec"], plan["cy"]
+        plate = {"iron-ore": "iron-plate", "copper-ore": "copper-plate", "stone": "stone-brick"}.get(r, r)
+        made = r if lay == "chest" else plate
+        fur = self.row_furnace(site, elec)
+        units = plan["units"]
+        old = self.row_of(site)
+        xs = sorted((old[0] if old else []) + list(units))
+        strip = [t for cx in units for t in self.unit(cx, cy, lay, fuel)["belt"]] if fuel else []
+        keepout = getattr(w, "keepout", None)
+        if plan["strip_end"] is not None and keepout is not None:
+            keepout.discard(tuple(plan["strip_end"]))
+        old_end = [(plan["strip_end"][0] - 1, cy - 6)] if plan["strip_end"] is not None else []
+        with belts.job_for(w, ["coal"], strip, old_end):
+            for cx in units:
+                self._place_unit(w, site, cx, cy, lay, fuel, elec, made, fur)
+        for q in plan["poles"]:
+            w.place("small-electric-pole", q[0] + 0.5, q[1] + 0.5, "north", {q})
+        ln = site.params.get("line") if lay == "line" else None
+        if ln and plan["line"]:
+            with belts.job_for(w, [ln["item"]], plan["line"], [tuple(ln["tiles"][0])]):
+                for t in plan["line"]:
+                    w.place("transport-belt", t[0] + 0.5, t[1] + 0.5, ln["facing"], {t})
+        site.poles += [tuple(q) for q in plan["poles"]]
+        site.params["count"] = int(site.params.get("count") or 0) + len(units)
+        site.centre = (sum(xs) / len(xs) + 0.5, cy - 1.5)
+        if ln:
+            ln["tiles"] = [tuple(t) for t in plan["line"]] + [tuple(t) for t in ln["tiles"]]
+            ln["rate"] = round(len(xs) * (self.ELECTRIC_PLATE_RATE if elec else self.PLATE_RATE), 2)
+        if fuel:
+            if keepout is not None:
+                keepout |= set(belts.strip_ends(strip))
+            for pt in site.params.get("ports", []):
+                if pt.get("fuel"):
+                    pt["per_minute"] = round(1.4 * len(xs), 1)
+        return len(units)
+
+    PLATE_RATE = 18.75
+    ELECTRIC_PLATE_RATE = 30.0
+
+
 # ---------------------------------------------------------------- pumpjack
 class Pumpjack(Module):
     name = "pumpjack"

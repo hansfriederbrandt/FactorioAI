@@ -68,7 +68,8 @@ def test_a_segment_opened_without_copies_is_never_replanned_with_them():
     assert not any(b.growth for b in z2.segment(1).blocks)
 
 
-def test_a_block_flat_out_for_ten_minutes_gets_its_copy_and_later_goals_build_it():
+def test_a_block_flat_out_for_ten_minutes_gets_its_copy_and_later_goals_build_it(monkeypatch):
+    monkeypatch.setattr(zones, "GROW_IN_PLACE", False)
     scan, w, base, z, seg = planned(FIXTURE)
     z2 = _zones_copy(z, w)
     z2.opened[1]["growth"] = True
@@ -97,6 +98,25 @@ def test_a_block_flat_out_for_ten_minutes_gets_its_copy_and_later_goals_build_it
     assert zones.grow_check(crew, z2, 70.0) == ""                             # asked once
 
 
+def test_a_flat_slot_block_first_gets_an_in_place_growth_goal():
+    scan, w, base, z, seg = planned(FIXTURE)
+    z2 = _zones_copy(z, w)
+    block = next(b for b in z2.segment(1).blocks
+                 if b.product == "automation-science-pack" and not b.growth)
+    z2.mark_built(block, (0, 0))
+    base = Base()
+    site = base.add(Site("factory", {"item": block.product, "slot": block.slot.id,
+                                     "segment_block": block.key}, (0, 0)))
+    crew = bus_crew(z2, base)
+    site.census = {"assembling-machine-1": {"working": 5}}
+
+    assert zones.grow_check(crew, z2, 20.0) == ""
+    note = zones.grow_check(crew, z2, 31.0)
+
+    assert "more machines in its slot" in note
+    assert any(goal.get("do") == "grow" and goal.get("site") == site.id for goal in crew.urgent)
+
+
 def test_a_bus_fed_slot_factory_counts_as_making_its_item():
     """Run 20261127-101219: with red and green on the bus (no output chests), "automation first" saw no factory
     making them and built a second chain free-form."""
@@ -109,7 +129,7 @@ def test_a_bus_fed_slot_factory_counts_as_making_its_item():
     assert Crew.makes(crew, "automation-science-pack") and not Crew.makes(crew, "logistic-science-pack")
 
 
-def test_more_of_a_slot_item_grows_its_slot_factory_instead_of_a_free_form_one():
+def test_more_of_a_slot_item_grows_in_place_before_a_free_form_factory_or_upgrade(monkeypatch):
     scan, w, base, z, seg = planned(FIXTURE)
     z2 = _zones_copy(z, w)
     red = next(b for b in z2.segment(1).blocks if b.product == "automation-science-pack" and not b.growth)
@@ -122,6 +142,13 @@ def test_more_of_a_slot_item_grows_its_slot_factory_instead_of_a_free_form_one()
     crew.kn = type("K", (), {"unlocked": {"assembling-machine-2"}})()
     assert zones.grow_slot(crew, z2, red.product) is None                  # its slot block is not built yet
     z2.mark_built(red, (0, 0))
+    note = zones.grow_slot(crew, z2, red.product)
+    assert "grew in place" in note
+    assert upgraded == []
+    assert site.params["per_minute"] > 0
+    assert z2.block_by_key(red.key).spec.per_s > red.spec.per_s
+    # Once the slot has no more room, faster machines remain the existing fallback.
+    monkeypatch.setattr(zones, "GROW_IN_PLACE", False)
     note = zones.grow_slot(crew, z2, red.product)
     assert upgraded == [site.id] and "grew instead of a new factory" in note
     assert zones.grow_slot(crew, z2, "transport-belt") is None             # no floorplan block: free-form

@@ -2,6 +2,7 @@ import pytest
 
 import start_bot
 import start_bot_atlas
+import start_bot_no_ai
 import start_watchdog as start_watchdog_script
 import stop_all
 import stop_bot
@@ -31,6 +32,45 @@ def test_atlas_launcher_uses_atlas_and_accepts_game_length_alias():
     command = start_bot_atlas.run_arguments(args.game_minutes)
     assert command[command.index("--bot") + 1] == "atlas"
     assert command[command.index("--game-minutes") + 1] == "45"
+
+
+def test_no_ai_launcher_uses_scripted_strategist_and_accepts_zero_watchdog():
+    args = start_bot_no_ai.build_parser().parse_args([
+        "--game-length-minutes", "90",
+        "--watchdog-interval-minutes", "0",
+    ])
+
+    assert args.game_minutes == 90
+    assert args.watchdog_check_minutes == 0
+    command = start_bot_no_ai.run_arguments(args.game_minutes)
+    assert command[command.index("--bot") + 1] == "brain"
+    assert command[command.index("--strategist") + 1] == "scripted"
+    assert command[command.index("--game-minutes") + 1] == "90"
+    assert "--provider" not in command
+    assert "--model" not in command
+
+
+@pytest.mark.parametrize("interval,expected", [(20, "start"), (0, "stop")])
+def test_no_ai_launcher_starts_or_disables_watchdog(monkeypatch, interval, expected):
+    actions = []
+    monkeypatch.setattr(start_bot_no_ai, "reexec_with_system_python", lambda: None)
+    monkeypatch.setattr(
+        start_bot_no_ai,
+        "check_launch_requirements",
+        lambda **kwargs: (actions.append(("requirements", kwargs["require_copilot"])) or ("python.exe", None)),
+    )
+    monkeypatch.setattr(start_bot_no_ai, "start_watchdog",
+                        lambda _executable, minutes: actions.append(("start", minutes)))
+    monkeypatch.setattr(start_bot_no_ai, "stop_watchdog", lambda: actions.append(("stop",)))
+    monkeypatch.setattr(start_bot_no_ai, "make_run_process",
+                        lambda *_args: type("Process", (), {"wait": lambda _self: 0})())
+    monkeypatch.setattr(start_bot_no_ai, "wait_for_monitor", lambda *_args: True)
+
+    assert start_bot_no_ai.main(["--watchdog-check-minutes", str(interval)]) == 0
+    assert actions == [
+        ("requirements", interval > 0),
+        (expected, interval) if expected == "start" else ("stop",),
+    ]
 
 
 @pytest.mark.parametrize("argv,interval", [([], 20), (["--watchdog-check-minutes", "10"], 10)])

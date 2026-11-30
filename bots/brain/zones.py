@@ -65,6 +65,8 @@ GROW_FLAT_MIN = 10.0      # a block flat out (machines working, output never bac
 GROW_WORKING = 0.8        # share of its assemblers seen working
 GROW_FULL = 0.1           # at most this share seen with output backed up
 GROW_REPEAT_MIN = 30.0    # the same growth is asked again at most this often (an upgrade that did not happen)
+# First grow a flat-out block inside its own slot; copies and faster machines remain fallbacks.
+GROW_IN_PLACE = True
 ANCHOR_SHIFTS = (0, -24, 24, -48, 48)    # where along a yard side the spine may start
 ANCHOR_GAPS = (1, 24, 48)                # how far out from the yard
 KEEP = 2                  # quick layouts finished with the oil corridor (the best by score)
@@ -512,6 +514,7 @@ class Zones:
         st["_fp"] = None
         st["_seg"] = {}
         st.pop("_world", None)
+        st.pop("_grow_plans", None)
         return st
 
     def __setstate__(self, st):
@@ -1023,8 +1026,45 @@ class Zones:
         if key in self._seg:
             return self._seg[key]
         seg = design_segment(self, n, kit, self.floorplan(world, scan), growth=growth)
+        seg = self._apply_grown(n, seg)
         self._seg[key] = seg
         return seg
+
+    def _apply_grown(self, n: int, seg: Segment) -> Segment:
+        grown = (self.opened.get(n) or {}).get("grown") or {}
+        if not grown:
+            return seg
+        from . import slot_grow
+        blocks, changed = [], False
+        for block in seg.blocks:
+            record = grown.get(block.key)
+            if record is not None and block.ok and block.__dict__.get("grown_per_s") != record.get("per_s"):
+                try:
+                    design = slot_grow.design_of(record)
+                except Exception:
+                    design = None
+                if design is not None and slot_grow.extends(block.wd.design, design):
+                    block, changed = _grown_block(block, design, float(record["per_s"])), True
+            blocks.append(block)
+        if not changed:
+            return seg
+        import copy
+        out = copy.copy(seg)
+        out.__dict__ = dict(seg.__dict__)
+        out.blocks = blocks
+        return out
+
+    def record_growth(self, block: SegBlock, plan) -> None:
+        from . import slot_grow
+        state = self.opened.get(block.n)
+        if state is None:
+            return
+        state.setdefault("grown", {})[block.key] = slot_grow.to_json(plan)
+        for key in list(self._seg):
+            if key[0] == block.n:
+                self._seg[key] = self._apply_grown(block.n, self._seg[key])
+        self.__dict__.pop("_grow_plans", None)
+        self.__dict__.get("grow_watch", {}).pop(block.key, None)
 
     def growth_on(self, n: int) -> bool:
         """Does segment n plan copies in its spare slots? An opened segment keeps what it opened with (a segment
@@ -2031,21 +2071,31 @@ def slot_sites(crew, z, item: str) -> list:
 def grow_slot(crew, z, item: str, why: str = "") -> str | None:
     """More of a floorplan item: its slot factory grows instead of a free-form factory going up elsewhere.
     None when this is not for the slot (the item is no block of an open segment, or one of its blocks, a planned
-    copy included, is still unbuilt: Factory._slot_design builds that). Otherwise the slot factory's machines are
-    swapped for faster ones in place (upgrade.py; assembling machine 1 -> 2 is 1.5x); raises BuildError when the
-    slot factory is already at the fastest machines unlocked (then a free-form factory may cover the rest)."""
+    copy included, is still unbuilt: Factory._slot_design builds that). Otherwise the slot factory gets more
+    machines in its slot, then faster machines in place; raises BuildError when neither can be done."""
     if not any(b.ok and b.product == item for n in z.live() for b in z.segment(n).blocks):
         return None
     if z.slot_block(item) is not None:
         return None                                  # a slot or a planned copy is free: Factory builds it
     from . import upgrade
+    from .world import BuildError
+    for site in slot_sites(crew, z, item):
+        block = z.block_by_key((site.params or {}).get("segment_block"))
+        if block is None or in_place_plan(z, block) is None:
+            continue
+        try:
+            note = grow_in_place(crew, site.id)
+        except BuildError as exc:
+            crew.log(f"[zones] {item}: site {site.id} could not grow in place ({str(exc)[:120]})")
+            continue
+        crew.log(f"[zones] {item}: more asked ({why}); {note}")
+        return f"{item} slot factory site {site.id} grew instead of a new factory: {note}"
     for site in slot_sites(crew, z, item):
         if upgrade.candidates(crew, site):
             note = crew.upgrade(site.id)
             crew.log(f"[zones] {item}: more asked ({why}); slot factory site {site.id} grows in place: {note}")
             return f"{item} slot factory site {site.id} grew instead of a new factory: {note}"
-    from .world import BuildError
-    raise BuildError(f"every {item} slot factory already has the fastest machines unlocked")
+    raise BuildError(f"every {item} slot factory has its slot full and the fastest machines unlocked")
 
 
 def add_extra(crew, z, item: str, per_min: float) -> SegBlock | None:
@@ -2087,26 +2137,19 @@ def add_extra(crew, z, item: str, per_min: float) -> SegBlock | None:
 
 
 def grow_check(crew, z, now: float) -> str:
-    """A built slot block that has run flat out for GROW_FLAT_MIN gets its planned copy: a factory goal for its
-    item (Factory._slot_design puts it in the copy's spare slot, the bus taps come with it). Returns a note."""
+    """Propose in-place growth first, then a planned copy or faster machines for a flat-out slot block."""
     watch = z.__dict__.setdefault("grow_watch", {})       # block key -> minute first seen flat out
-    asked = z.__dict__.setdefault("grow_asked", {})       # copy key -> minute its goal was proposed
+    asked = z.__dict__.setdefault("grow_asked", {})       # growth key -> minute its goal was proposed
     sites = {s.params.get("segment_block"): s for s in crew.base.sites if (s.params or {}).get("segment_block")}
     notes = []
-    for n in z.live():                           # (a segment without planned copies still grows by upgrades)
+    for n in z.live():
         seg = z.segment(n)
         for b in seg.blocks:
-            if b.growth or not b.ok or not z.is_built(b):
+            if b.growth or not b.ok or not z.is_built(b) or b.spec.kind != "make":
                 continue
-            copy = next((c for c in seg.blocks if c.growth and c.ok and c.spec.id == b.spec.id
-                         and not z.is_built(c)), None)
             site = sites.get(b.key)
             if site is None:
                 continue
-            if copy is None:                       # no copy planned (or built): faster machines in place
-                from . import upgrade
-                if not upgrade.candidates(crew, site):
-                    continue
             flat = _flat_out(site)
             if flat is None:
                 continue
@@ -2114,18 +2157,32 @@ def grow_check(crew, z, now: float) -> str:
                 watch.pop(b.key, None)
                 continue
             since = watch.setdefault(b.key, now)
-            ask_key = copy.key if copy is not None else f"upgrade:{site.id}"
-            if now - since < GROW_FLAT_MIN or (ask_key in asked and now - asked[ask_key] < GROW_REPEAT_MIN):
+            if now - since < GROW_FLAT_MIN:
                 continue
-            if copy is not None:
+            how, copy = _growth_way(crew, z, seg, b, site)
+            if how is None:
+                continue
+            ask_key = {"in_place": f"in-place:{b.key}", "copy": copy.key if copy is not None else "",
+                       "upgrade": f"upgrade:{site.id}"}[how]
+            if ask_key in asked and now - asked[ask_key] < GROW_REPEAT_MIN:
+                continue
+            if how == "in_place":
+                plan = in_place_plan(z, b)
+                where = (f"more machines in its slot {b.slot.id} ({b.spec.per_s * 60:.1f} -> "
+                         f"{plan.per_s * 60:.1f}/min)")
+                goal = {"do": "grow", "site": site.id,
+                        "reflex": f"zones: {b.key} has run flat out for {now - since:.0f} min: {where}"}
+            elif how == "copy":
                 rate = round(float(copy.spec.per_s) * 60, 1)
                 goal = {"do": "build", "module": "factory", "item": b.product, "per_minute": rate,
                         "reflex": f"zones: {b.key} has run flat out for {now - since:.0f} min: its copy in "
                                   f"{copy.slot.id} goes up"}
+                where = f"the copy goes into {copy.slot.id}"
             else:
                 goal = {"do": "upgrade", "site": site.id,
                         "reflex": f"zones: {b.key} has run flat out for {now - since:.0f} min: faster machines "
                                   "in its slot"}
+                where = f"faster machines in site {site.id}"
             try:
                 from .agenda import agenda_of
                 ok, _ = agenda_of(crew).propose(crew, goal, who="zones")
@@ -2136,11 +2193,160 @@ def grow_check(crew, z, now: float) -> str:
                     urgent.append(goal)
             if ok:
                 asked[ask_key] = now
-                where = f"the copy goes into {copy.slot.id}" if copy is not None else \
-                    f"faster machines in site {site.id}"
                 notes.append(f"zones: more {b.product} (its block ran flat out {now - since:.0f} min; {where})")
                 crew.log(f"[zones] growing {b.key}: flat out for {now - since:.0f} min, {where}")
     return "; ".join(notes)
+
+
+def _growth_way(crew, z, seg, block, site):
+    if in_place_plan(z, block) is not None:
+        return "in_place", None
+    copy = next((c for c in seg.blocks if c.growth and c.ok and c.spec.id == block.spec.id
+                 and not z.is_built(c)), None)
+    if copy is not None:
+        return "copy", copy
+    from . import upgrade
+    if upgrade.candidates(crew, site):
+        return "upgrade", None
+    return None, None
+
+
+def in_place_plan(z, block: SegBlock):
+    if not GROW_IN_PLACE or block is None or not block.ok or block.growth or block.spec.kind != "make":
+        return None
+    cache = z.__dict__.setdefault("_grow_plans", {})
+    key = (block.key, block.slot.id, round(float(block.spec.per_s), 6))
+    if key in cache:
+        return cache[key]
+    from . import slot_grow
+    plan = None
+    try:
+        seg = z.segment(block.n)
+        from atlas.plan.data import game
+        cap = 2 * game().lane_rate(seg.kit.belt)
+        others = [other for other in seg.blocks if other.ok and not other.growth and other.key != block.key]
+
+        def fits(spec, factor) -> bool:
+            return all(value + sum(float(other.spec.bus_in.get(item, 0.0)) for other in others)
+                       <= cap + 1e-9 for item, value in spec.bus_in.items() if item != spec.product)
+
+        plan = slot_grow.extend(block.wd.design, block.spec, seg.kit, slot_tiles=set(block.slot.tiles),
+                                to_world=block.wd.tile, fits=fits)
+    except Exception:
+        plan = None
+    cache[key] = plan
+    return plan
+
+
+def _grown_block(block: SegBlock, design, per_s: float) -> SegBlock:
+    from dataclasses import replace
+    factor = per_s / max(float(block.spec.per_s), 1e-12)
+    rates = {(port.io, port.x): port.rate for port in design.ports}
+    ports = []
+    for port in block.ports:
+        rate = rates.get((port["io"], port["x"]))
+        ports.append({**port, "rate": rate.get(port["item"], port["rate"])} if rate is not None else dict(port))
+    out = replace(block, spec=block.spec.at(1.0 / factor) if abs(factor - 1.0) > 1e-9 else block.spec,
+                  wd=design.to_world(block.slot.rect, block.slot.side), ports=ports)
+    out.__dict__["grown_per_s"] = per_s
+    return out
+
+
+def _site_tier(name: str, have: set) -> str:
+    from .upgrade import SUCCESSOR
+    out, next_name = name, SUCCESSOR.get(name)
+    while next_name:
+        if next_name in have:
+            out = next_name
+        next_name = SUCCESSOR.get(next_name)
+    return out
+
+
+def growth_steps(site, block: SegBlock, plan) -> list:
+    from dataclasses import replace
+    from atlas.build.compile import step_of, walking_order
+    world_design = plan.design.to_world(block.slot.rect, block.slot.side)
+    steps = [step_of(entity.name, entity.kind, [world_design.tile(tile) for tile in entity.tiles],
+                     world_design.direction(entity.dir), entity.recipe, group="make") for entity in plan.added]
+    have = {entity[0] for entity in (getattr(site, "entities", None) or [])}
+    out = []
+    for step in walking_order(steps):
+        name = _site_tier(step.name, have)
+        out.append(replace(step, name=name) if name != step.name else step)
+    return out
+
+
+def grow_in_place(crew, site_id) -> str:
+    from .world import BuildError
+    z = crew.zones
+    site = crew.base.get(site_id)
+    if site is None:
+        raise BuildError(f"there is no site {site_id}")
+    block = z.block_by_key((site.params or {}).get("segment_block")) if z is not None else None
+    if block is None or not z.is_built(block):
+        raise BuildError(f"site {site_id} is no built slot block of the live floorplan")
+    plan = in_place_plan(z, block)
+    if plan is None:
+        raise BuildError(f"{block.key} in {block.slot.id}: no room for more machines in its slot")
+    world = crew.w
+    steps = growth_steps(site, block, plan)
+    blocked, movable = getattr(world, "blocked", None), getattr(world, "movable", None) or set()
+    if blocked is not None:
+        taken = {tuple(tile) for step in steps for tile in step.tiles
+                 if blocked(tuple(tile)) and tuple(tile) not in movable}
+        if taken:
+            raise BuildError(f"{block.key}: {len(taken)} tile(s) of its growth in {block.slot.id} are taken, e.g. "
+                             f"{sorted(taken)[0]}")
+    kit: dict[str, int] = {}
+    for step in steps:
+        kit[step.name] = kit.get(step.name, 0) + 1
+    crew.unlock_items(list(kit))
+    (getattr(crew, "make_for", None) or crew.make)(kit)
+    old = float(block.spec.per_s)
+    doing = getattr(world, "doing", None)
+    if doing is not None:
+        doing(f"growing {block.key} in place in {block.slot.id}")
+    recorder = getattr(world, "recorder", None)
+    world.recorder = site.entities
+    try:
+        placed, failed, gaps = place_steps(world, steps)
+    finally:
+        world.recorder = recorder
+    if not placed:
+        raise BuildError(f"{block.key}: none of its {len(steps)} added buildings could be placed"
+                         + (f" (first: {failed[0][:120]})" if failed else ""))
+    z.record_growth(block, plan)
+    factor = plan.per_s / max(old, 1e-12)
+    site.params["per_minute"] = round(float(site.params.get("per_minute") or old * 60) * factor, 2)
+    for port in site.params.get("ports", []):
+        if port.get("per_minute"):
+            port["per_minute"] = round(float(port["per_minute"]) * factor, 2)
+    site.poles = list(getattr(site, "poles", None) or []) + \
+        [tuple(step.tiles[0]) for step in steps if step.kind == "pole"]
+    minute = crew._minute() if hasattr(crew, "_minute") else None
+    site.params["grown"] = list(site.params.get("grown") or []) + [
+        {"minute": minute, "per_minute": round(plan.per_s * 60, 1), "machines": dict(plan.machines)}]
+    if gaps:
+        from .gaps import record
+        record(site, gaps)
+    try:
+        if bus_site(crew, block.n) is not None:
+            update_head(crew, block.n)
+    except Exception:
+        pass
+    try:
+        from . import viz
+        viz.design_slot(z.block_by_key(block.key) or block)
+    except Exception:
+        pass
+    added = ", ".join(f"+{count} {item}" for item, count in sorted(plan.machines.items()))
+    note = (f"{block.key} grew in place in {block.slot.id}: {added} ({old * 60:.1f} -> "
+            f"{plan.per_s * 60:.1f}/min), {placed} building(s) placed"
+            + (f", {len(failed)} failed (first: {failed[0][:100]})" if failed else ""))
+    crew.log(f"[zones] {note}")
+    if failed and placed < len(failed) * 2:
+        raise BuildError(f"growth in place mostly failed: {note}")
+    return note
 
 
 def survey(world, base, half: int = 160, step: int = 40) -> None:

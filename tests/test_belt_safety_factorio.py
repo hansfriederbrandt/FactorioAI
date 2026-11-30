@@ -18,18 +18,20 @@ from fastapi.testclient import TestClient
 from arena.controller import RunManager
 from arena.gateway import create_app
 
-pytestmark = [pytest.mark.factorio, factorio]
+pytestmark = [pytest.mark.factorio, factorio, pytest.mark.usefixtures("factorio_progress")]
 
 
 @pytest.fixture
-def fclient(tmp_path):
+def fclient(tmp_path, factorio_progress):
     s = make_settings(tmp_path, backend="factorio")
     token = s.add_team("alpha")
     manager = RunManager(s)
     with TestClient(create_app(s, manager, start_reaper=False)) as http:
         try:
+            factorio_progress("starting Factorio run and checking belt safety")
             yield ArenaClient(token=token, http=http)
         finally:
+            factorio_progress("stopping run and cleaning up")
             manager.stop()
 
 
@@ -38,7 +40,7 @@ def _belts_at(run, x, y, r=4):
     return {(math.floor(e["x"]), math.floor(e["y"])): e for e in d["entities"]}
 
 
-def test_merges_guard_and_foreign_items(fclient):
+def test_merges_guard_and_foreign_items(fclient, factorio_progress):
     run = RealtimeRun.wrap(fclient.start_run("sandbox-workshop", timeout=300))
     p = run.observe(4, include=["entities"])["data"]["position"]
     x0, y0 = math.floor(p["x"]) + 3, math.floor(p["y"]) - 3          # a few tiles off, inside reach
@@ -66,6 +68,7 @@ def test_merges_guard_and_foreign_items(fclient):
     assert run.insert(*chest, "coal", 20)["ok"]
     assert run.place("burner-inserter", *ins, "south")["ok"]
     assert run.insert(*ins, "coal", 2)["ok"]
+    factorio_progress("waiting for coal to reach the iron belt")
     end = time.time() + 20
     seen = {}
     while time.time() < end:

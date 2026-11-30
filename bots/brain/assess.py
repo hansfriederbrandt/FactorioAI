@@ -38,8 +38,8 @@ SOON = ("rebuild-", "swap-", "ore-soon-", "trunk-", "modules-", "retire-", "head
 FAR_LINK = "a link reaches"     # in a link failure: only the distance stopped it (Crew._link_port), a trunk fixes it
 TRUNK_AUTO_MAX = 600            # Manhattan tiles: a farther source is better made next to the site than belted over
 GOAL_DOS = ("build", "research", "stock", "remove", "replace", "connect", "feed", "priority", "wait",
-            "link", "link_science", "scout", "upgrade", "repair", "repipe", "relink", "purge", "trunk", "modules",
-            "act")
+            "link", "link_science", "scout", "upgrade", "grow", "repair", "repipe", "relink", "purge", "trunk",
+            "modules", "act")
 LONG_GOAL_MIN = 8.0
 
 
@@ -107,6 +107,8 @@ def ore_alerts(crew) -> list[dict]:
         nxt = o.get("next_patch")
         what = f"{r}: {why}; " + (f"the next patch is {nxt['distance']} tiles out: an outpost mines it and belts it home"
                                   if nxt else "no other patch known: scout for one before the drills stop")
+        if o["fix"].get("do") == "grow":
+            what = f"{r}: {why} for a new mine; site {o['fix']['site']} still grows by {o['fix']['count']} drills"
         soon = _ore_soon(crew, r, o)
         out.append({"level": "urgent" if soon else "warn", "key": f"ore-soon-{r}" if soon else f"ore-{r}",
                     "what": what + (f" ({soon}: queued now, the base must not wait for it)" if soon else ""),

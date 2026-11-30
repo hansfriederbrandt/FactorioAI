@@ -19,7 +19,7 @@ from arena.controller import RunManager
 from arena.gateway import create_app
 from arena.replay import replay_run
 
-pytestmark = [pytest.mark.factorio, factorio]
+pytestmark = [pytest.mark.factorio, factorio, pytest.mark.usefixtures("factorio_progress")]
 
 
 @pytest.fixture
@@ -28,13 +28,15 @@ def fsettings(tmp_path):
 
 
 @pytest.fixture
-def fclient(fsettings):
+def fclient(fsettings, factorio_progress):
     token = fsettings.add_team("alpha")
     manager = RunManager(fsettings)
     with TestClient(create_app(fsettings, manager, start_reaper=False)) as http:
         try:
+            factorio_progress("starting Factorio run and executing test")
             yield ArenaClient(token=token, http=http), manager
         finally:
+            factorio_progress("stopping run and cleaning up")
             manager.stop()      # a failed test must not leave its container holding the ports
 
 
@@ -51,13 +53,15 @@ def test_world_stays_paused_and_ticks_are_exact(fclient):
     run.end_and_wait()
 
 
-def test_scripted_bot_on_real_factorio_and_replay_is_identical(fclient, fsettings):
+def test_scripted_bot_on_real_factorio_and_replay_is_identical(fclient, fsettings, factorio_progress):
     client, _ = fclient
     run = client.start_run("level1-iron", timeout=300)
-    result = scripted_bot.play(run, log=lambda *a: None)
+    factorio_progress("running scripted bot")
+    result = scripted_bot.play(run, log=factorio_progress)
     assert result["status"] == "finished", result
     assert result["score"] > 900, result
     assert result["anomalies"] == []
+    factorio_progress("replaying run and checking determinism")
     rep = replay_run(fsettings.runs_dir / run.id, fsettings)
     assert rep["match"], rep
 
@@ -96,7 +100,7 @@ def test_level3_delivery_chest_is_protected(fclient):
     assert result["score"] == 0 and result["metric"] == "delivered:iron-plate"
 
 
-def test_time_only_level_on_real_factorio_and_replay(fclient, fsettings):
+def test_time_only_level_on_real_factorio_and_replay(fclient, fsettings, factorio_progress):
     client, _ = fclient
     run = client.start_run("level3-delivery-timed", timeout=300)
     assert run.budgets["actions_left"] is None
@@ -112,6 +116,7 @@ def test_time_only_level_on_real_factorio_and_replay(fclient, fsettings):
     result = run.end_and_wait()
     assert result["status"] == "finished" and result["budgets_used"]["actions"] == 3
     assert result["budgets_used"]["ticks"] == 180
+    factorio_progress("replaying run and checking determinism")
     rep = replay_run(fsettings.runs_dir / run.id, fsettings)
     assert rep["match"], rep
 
@@ -166,19 +171,21 @@ def test_automation_level_rules_on_real_factorio(fclient):
     assert result["idle_tail"]["tick_after"] - result["idle_tail"]["tick_before"] == 36_000
 
 
-def test_automation_bot_reaches_tier1_and_replay_is_identical(fclient, fsettings):
+def test_automation_bot_reaches_tier1_and_replay_is_identical(fclient, fsettings, factorio_progress):
     client, _ = fclient
     run = client.start_run("automation", timeout=300)
-    result = automation_bot.play(run, log=lambda *a: None)
+    factorio_progress("running automation bot")
+    result = automation_bot.play(run, log=factorio_progress)
     assert result["status"] == "finished", result
     b = result["breakdown"]
     assert b["tier"] == 1 and result["score"] > 100_000, b
     assert b["tiers"][0]["per_minute"] >= 5 and b["tiers"][0]["chain_short"] == []
+    factorio_progress("replaying run and checking determinism")
     rep = replay_run(fsettings.runs_dir / run.id, fsettings)
     assert rep["match"], rep
 
 
-def test_realtime_clock_walking_rate_limit_and_replay(fclient, fsettings):
+def test_realtime_clock_walking_rate_limit_and_replay(fclient, fsettings, factorio_progress):
     """Realtime level: the world runs on its own, walking takes game time, actions are rate-limited,
     hands are busy during a job, and the run replays exactly from the logged ticks."""
     client, _ = fclient
@@ -209,23 +216,29 @@ def test_realtime_clock_walking_rate_limit_and_replay(fclient, fsettings):
     res = run.end_and_wait()
     assert res["status"] == "finished" and res["end_reason"] == "ended_by_team", res
     assert abs(res["idle_tail"]["tick_before"] - (t0 + 72_000)) <= 2   # the window still starts at minute 20
+    factorio_progress("replaying run and checking determinism")
     rep = replay_run(fsettings.runs_dir / run.id, fsettings)
     assert rep["match"], rep
 
 
-def test_crew_bot_builds_tier1_in_real_time_and_replay_is_identical(fclient, fsettings):
+def test_crew_bot_builds_tier1_in_real_time_and_replay_is_identical(fclient, fsettings, factorio_progress):
     """The crew bot with the free scripted director: plans, builds two red blocks in real time, keeps them fuelled."""
     client, _ = fclient
     run = client.start_run("automation-realtime", timeout=300)
     lines = []
-    result = crew_bot.play(run, crew_bot.ScriptedDirector(blocks=2), log=lines.append)
+    def log(line):
+        lines.append(line)
+        factorio_progress(line)
+
+    factorio_progress("running crew bot")
+    result = crew_bot.play(run, crew_bot.ScriptedDirector(blocks=2), log=log)
     assert result["status"] == "finished", (result, lines)
     b = result["breakdown"]
     assert b["tier"] == 1 and result["score"] > 100_000, (b, lines)
     assert result["bot"]["director_calls"] >= 2
-    print("\n".join(map(str, lines)))
     print("score", result["score"], "red/min", b["tiers"][0]["per_minute"], "build ticks", result["budgets_used"],
           "wall", result["wall_seconds"], "fuel fixes", result["bot"]["foreman_fuel_fixes"])
+    factorio_progress("replaying run and checking determinism")
     rep = replay_run(fsettings.runs_dir / run.id, fsettings)
     assert rep["match"], rep
 

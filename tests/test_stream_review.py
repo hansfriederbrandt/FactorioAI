@@ -758,7 +758,7 @@ def test_watchdog_reads_bounded_line_ranges_in_large_files(tmp_path):
             assert read({"path": "bots/large.py", "start_line": start, "end_line": end})["error"]
 
     real_read = w._copilot_tool_handlers(ROOT, False, {})["read_file"]
-    crew = real_read({"path": "bots/brain/crew.py", "start_line": 6430, "end_line": 6620})
+    crew = real_read({"path": "bots/brain/crew.py", "start_line": 6760, "end_line": 6840})
     assert "def hand_or_automate" in crew["content"] and "def ensure_packs" in crew["content"]
     assert not crew["truncated"]
     upkeep = real_read({"path": "bots/brain/upkeep.py", "start_line": 540, "end_line": 620})

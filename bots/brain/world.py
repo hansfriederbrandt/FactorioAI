@@ -813,6 +813,7 @@ class FreeWorld(ab.World):
                 raise BuildError(f"no {resource} tiles near {p['nearest']}")
         got = 0
         tries = 0
+        tried_room = False
         skip: set[Tile] = set()               # tiles this call could not get to (walled in, under buildings)
         last = ""
         while got < count and tries < 12:
@@ -839,6 +840,11 @@ class FreeWorld(ab.World):
                         break
                     continue
                 if r["code"] == "inventory_full":
+                    make_room = getattr(self, "make_room", None)
+                    if make_room is not None and not tried_room:
+                        tried_room = True
+                        if make_room():
+                            continue
                     raise BuildError("inventory full")
                 if r["code"] == "out_of_reach":   # the walk there failed: another tile, maybe from another side
                     skip.add(t)

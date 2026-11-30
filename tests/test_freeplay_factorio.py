@@ -16,18 +16,20 @@ from fastapi.testclient import TestClient
 from arena.controller import RunManager
 from arena.gateway import create_app
 
-pytestmark = [pytest.mark.factorio, factorio]
+pytestmark = [pytest.mark.factorio, factorio, pytest.mark.usefixtures("factorio_progress")]
 
 
 @pytest.fixture
-def fclient(tmp_path):
+def fclient(tmp_path, factorio_progress):
     s = make_settings(tmp_path, backend="factorio")
     token = s.add_team("alpha")
     manager = RunManager(s)
     with TestClient(create_app(s, manager, start_reaper=False)) as http:
         try:
+            factorio_progress("starting Factorio run and checking freeplay")
             yield ArenaClient(token=token, http=http), manager
         finally:
+            factorio_progress("stopping run and cleaning up")
             manager.stop()
 
 
@@ -50,7 +52,7 @@ def _mine(run, patch, n):
     return r
 
 
-def test_freeplay_verbs_from_nothing(fclient):
+def test_freeplay_verbs_from_nothing(fclient, factorio_progress):
     client, _ = fclient
     assert "lab" in client.catalog()["recipes"]
     run = RealtimeRun.wrap(client.start_run("freeplay-green", timeout=300))
@@ -79,6 +81,7 @@ def test_freeplay_verbs_from_nothing(fclient):
     assert not r["ok"] and r["code"] in ("cannot_research",), r
 
     # hand-mine stone, craft furnaces, place two in one batch
+    factorio_progress("mining resources and crafting furnaces")
     _mine(run, by["stone"], 10)
     r = run.craft("stone-furnace", 2)
     assert r["ok"], r
@@ -104,6 +107,7 @@ def test_freeplay_verbs_from_nothing(fclient):
     assert big["ok"] and big["data"]["ops_run"] == 50 and big["data"]["ops_ok"] == 0, big
 
     # 10 copper plates complete the electronics trigger tech; the milestone is recorded within 10 s
+    factorio_progress("waiting for copper smelting and electronics milestone")
     deadline = time.time() + 70
     st = None
     while time.time() < deadline:
