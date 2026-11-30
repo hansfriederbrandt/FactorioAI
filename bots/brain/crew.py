@@ -180,6 +180,7 @@ class Crew:
         world.checkpoint = self.checkpoint
         world.tend = lambda: self.foreman.patrol(force=True)   # while a layout is worked out in the background
         world.make_way = self.make_way                    # a build that needs a storage chest's tile moves it
+        world.make_room = lambda: self.ensure_space(12, force=True) > 0   # hand-mining with a full inventory
         world.obtainable = self.can_obtain                # can the crew get n of an item (a design asks first)
         world.on_dug = self.forget_dug                    # a dig-out took buildings: their sites forget them
 
@@ -407,16 +408,7 @@ class Crew:
                 return purge_cell(self, goal.get("site"), goal.get("item"))
             return purge(self, goal.get("site"), goal.get("item"))
         if do == "research":
-            tech = goal["tech"]
-            if tech not in self.kn.techs:
-                raise BuildError(f"unknown technology {tech}")
-            # a pick off the floorplan era's road is dropped by rule, not left for the overseer (run 4f7178)
-            from .era_research import drop_off_era
-            dropped = drop_off_era(self, tech)
-            if dropped:
-                return dropped
-            # research() decides: automate the packs it lacks, or (only when that is cheap or impossible) hand-feed
-            return self.research(tech, wait=False)
+            return self.research_goal(goal)
         if do == "act":
             return self.act(goal.get("steps") or [goal])
         if do == "stock":
@@ -1532,7 +1524,7 @@ class Crew:
         with self._margins_lifted(site, col):
             plan = om.grow_plan(self.w, site, min(add, room))
             if plan is None:
-                return None, 0, "no free ore at its upstream end"
+                return None, 0, "no free ore across its belt or at its upstream end"
             k, furn, why = len(plan["drills"]), 0, ""
             if k > spare:
                 unit = cm.ore_in(col, 1)
@@ -1548,7 +1540,7 @@ class Crew:
                         return None, 0, f"its column cannot smelt more ore: {colwhy or 'at its full size'}"
                     plan = om.grow_plan(self.w, site, fit)
                     if plan is None:
-                        return None, 0, "no free ore at its upstream end"
+                        return None, 0, "no free ore across its belt or at its upstream end"
                     k = len(plan["drills"])
                     furn = min(furn, math.ceil(max(0, k - spare) * per / unit))
         return plan, furn, why
@@ -2743,6 +2735,19 @@ class Crew:
                 time.sleep(max(0.5, 3 / self.w.speed))
         return f"waited {seconds:.0f} game seconds"
 
+    def research_goal(self, goal: dict) -> str:
+        """{"do": "research", "tech": t}. A pick off the floorplan era's road is dropped by rule (run 4f7178),
+        unless the overseer ordered it: it sees the whole run and has the final word."""
+        tech = goal["tech"]
+        if tech not in self.kn.techs:
+            raise BuildError(f"unknown technology {tech}")
+        from .era_research import drop_off_era
+        dropped = None if str(goal.get("reflex", "")).startswith("overseer") else drop_off_era(self, tech)
+        if dropped:
+            return dropped
+        # research() decides: automate the packs it lacks, or (only when that is cheap or impossible) hand-feed
+        return self.research(tech, wait=False)
+
     def auto_research(self, exclude: set = frozenset()) -> str | None:
         """Labs must never sit idle: queue the next technology toward the level's milestones that the packs we
         can supply allow, else the cheapest one they allow (`exclude`: already queued)."""
@@ -2772,13 +2777,23 @@ class Crew:
         # milestone path alone never picks it)
         if ELECTRIC_TECH in self.kn.techs and "chemical-science-pack" in made:
             order = [ELECTRIC_TECH] + order
-        pick = next((t for t in order if ready(t)), None)
-        if pick is None:
-            # else the cheapest tech on the way to the rocket, never one off it: packs went into radar, gun-turret
-            # and lamp while the milestone techs waited for green packs (run 20261120-023103)
-            useful = set(self.kn.tech_path("rocket-silo")) if "rocket-silo" in self.kn.techs else set(self.kn.techs)
-            avail = [t for t in useful if ready(t) and (self.kn.techs[t].get("unit_count") or 0) > 0]
-            pick = min(avail, key=lambda t: self.kn.techs[t].get("unit_count") or 1e9, default=None)
+        def choose() -> str | None:
+            pick = next((t for t in order if ready(t)), None)
+            if pick is None:
+                # else the cheapest tech on the way to the rocket, never one off it: packs went into radar, gun-turret
+                # and lamp while the milestone techs waited for green packs (run 20261120-023103)
+                useful = set(self.kn.tech_path("rocket-silo")) if "rocket-silo" in self.kn.techs else set(self.kn.techs)
+                avail = [t for t in useful if ready(t) and (self.kn.techs[t].get("unit_count") or 0) > 0]
+                pick = min(avail, key=lambda t: self.kn.techs[t].get("unit_count") or 1e9, default=None)
+            return pick
+
+        pick = choose()
+        if pick is None and held is not None:
+            # the era's road has nothing the packs we make can research: labs never sit idle for the rule's sake
+            # (run 20261130-103306, minute ~330: blue was not made yet, every red+green tech on the road was done,
+            # and the labs stood idle with red and green packs flowing)
+            held = None
+            pick = choose()
         if pick is None:
             return None
         r = self.w.act({"type": "research", "technologies": [pick], "mode": "append"})
@@ -3250,6 +3265,8 @@ class Crew:
             if need <= 0:
                 return 0
             plan, freed = self._stash_plan(need)
+            if not plan and force:
+                plan, freed = self._overflow_plan(need)
             if not plan:
                 self.foreman.note("inventory full of what the build in hand needs: build something with it")
                 return 0
@@ -3298,6 +3315,37 @@ class Crew:
                 before = math.ceil(left(i) / stack(i))
                 plan[i] = plan.get(i, 0) + over
                 freed += before - math.ceil(left(i) / stack(i))
+        return plan, freed
+
+    OVERFLOW_RAW = ("iron-plate", "copper-plate", "steel-plate", "stone-brick", "iron-ore", "copper-ore", "stone",
+                    "coal", "wood", "plastic-bar")
+    OVERFLOW_KEEP_STACKS = 4
+
+    def _overflow_plan(self, need: int) -> tuple[dict[str, int], int]:
+        """An action already failed for room and everything on hand counts as kept for the build in hand: the raw
+        materials over OVERFLOW_KEEP_STACKS stacks each go to storage anyway, the biggest first (crafts and kits
+        take them back out of storage as they need them; coal keeps its fuel reserve). Run 20261130-103306,
+        minute ~300: 4400 iron and 817 copper plates held for a circuit factory's kit filled 53 of 80 slots, the
+        crafts had no room for what they made, and the build failed "inventory full" after 22.9 minutes, then
+        the segment 2 bus and the circuit rework the same way."""
+        inv = {i: n for i, n in self.w.inventory.items() if n > 0 and i in self.OVERFLOW_RAW}
+        stack = lambda i: int((self.kn.items.get(i) or {}).get("stack_size") or 50)
+        plan: dict[str, int] = {}
+        freed = 0
+        for i in sorted(inv, key=lambda q: -math.ceil(inv[q] / stack(q))):
+            if freed >= need:
+                break
+            keep = self.OVERFLOW_KEEP_STACKS * stack(i)
+            if i in FUEL:
+                keep = max(keep, KEEP_ON_HAND.get(i, 100))
+            over = inv[i] - keep
+            if over <= 0:
+                continue
+            plan[i] = over
+            freed += math.ceil(inv[i] / stack(i)) - math.ceil(keep / stack(i))
+        if plan:
+            self.log(f"[crew] inventory full of the build's own materials: {plan} go to storage (taken back as "
+                     "its crafts need them)")
         return plan, freed
 
     def _stash(self, item: str, n: int, exclude=frozenset()) -> int:
@@ -7086,12 +7134,7 @@ class Crew:
             short -= self.from_mines(item, short)
         if short > 0:
             if item in ("coal", "stone", "iron-ore", "copper-ore"):
-                try:
-                    self.w.mine(item, short)
-                except BuildError as exc:
-                    if "inventory full" not in str(exc) or not self.ensure_space(12, force=True):
-                        raise
-                    self.w.mine(item, total - self.w.inventory.get(item, 0))
+                self.w.mine(item, short)               # it makes room itself when the inventory is full
             elif self.cell_rate(item):
                 raise BuildError(f"still {short} {item} short: our cells make {self.cell_rate(item):g}/min and the "
                                  f"chests hold less; wait, or build a workshop for more {item}")

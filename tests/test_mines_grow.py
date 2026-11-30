@@ -321,3 +321,30 @@ def test_the_deciders_read_the_grow_goal_and_a_full_patch_with_a_growable_mine_i
     look = outposts.outlook(crew)["iron-ore"]
     assert look["can_grow"] == [{"site": 7, "kind": "row", "drills": 5}]
     assert look["fix"] == {"do": "grow", "site": 7, "count": 5}
+
+
+def test_a_one_sided_field_fills_the_other_side_of_its_belt_before_it_grows_upstream():
+    """Run 20261130-103306: every field said "no free ore at its upstream end"; a one-sided band had ore across
+    its own belt, where a drill needs no belt."""
+    from types import SimpleNamespace
+    from brain.outposts import Outpost
+    from brain.modules import Site
+    o = Outpost()
+    ore = {(x, y) for x in range(0, 30) for y in range(-3, 10)}          # ore on both sides of the belt (y = 2)
+    used = set()
+    w = SimpleNamespace(resources={"iron-ore": ore}, used=used, ore_fields={}, ore_amount={},
+                        free=lambda tiles: not (set(tiles) & used))
+    sx, y = 10, 0
+    drills = [(o.drill_x(sx, k), y + 4) for k in range(2)]                # only the south row was built
+    for cx, cy in drills:
+        used |= o.drill_tiles(cx, cy)
+    used |= {(x, y + 2) for x in range(sx - 1, o.drill_x(sx, 1) + 2)}     # its belt
+    used |= {(x, y) for x in range(0, sx - 2) for y in range(-3, 10)}     # upstream is taken
+    site = Site("outpost", {"resource": "iron-ore", "dense": True, "head_dir": "east", "count": 2,
+                            "band": {"y": y, "sx": sx, "k0": 0, "k1": 1}, "head": [o.drill_x(sx, 1) + 2, y + 2]},
+                (12, 2))
+    site.poles = []
+    plan = o.grow_plan(w, site, 2)
+    assert plan is not None and not plan["belt"]
+    assert sorted((cx, cy) for cx, cy, _ in plan["drills"]) == [(o.drill_x(sx, 0), y), (o.drill_x(sx, 1), y)]
+    assert all(f == "south" for *_, f in plan["drills"])

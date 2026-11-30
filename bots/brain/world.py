@@ -815,6 +815,7 @@ class FreeWorld(ab.World):
         tries = 0
         skip: set[Tile] = set()               # tiles this call could not get to (walled in, under buildings)
         last = ""
+        tried_room = False
         while got < count and tries < 12:
             tries += 1
             # ore under our own buildings cannot be hand-mined, and the nearest free tile may be walled in:
@@ -839,6 +840,13 @@ class FreeWorld(ab.World):
                         break
                     continue
                 if r["code"] == "inventory_full":
+                    # room first (the crew's storage, its build's own surplus included), then the same tile again;
+                    # once per call (run 20261130-103306: three builds failed "inventory full" in a row)
+                    make_room = getattr(self, "make_room", None)
+                    if make_room is not None and not tried_room:
+                        tried_room = True
+                        if make_room():
+                            continue
                     raise BuildError("inventory full")
                 if r["code"] == "out_of_reach":   # the walk there failed: another tile, maybe from another side
                     skip.add(t)

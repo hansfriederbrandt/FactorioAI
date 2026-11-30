@@ -80,3 +80,26 @@ def test_an_off_era_pick_is_dropped_once_logged_and_idle_labs_get_an_era_tech(mo
     crew.w.research = {"current": "plastics"}
     assert drop_off_era(crew, "battery")
     assert len([m for m in logged if "dropped battery" in m]) == 1      # logged once
+
+
+def test_labs_never_idle_for_the_rule_when_the_eras_road_has_nothing_the_packs_can_do(monkeypatch):
+    """Run 20261130-103306, minute ~330: every red+green tech on the era's road was done, blue was not made, and
+    the labs stood idle."""
+    import brain.era_research as er
+    monkeypatch.setattr(er, "furnaces_short", lambda crew: False)
+    crew, asked, logged = _crew(made=(RED, GREEN))
+    crew.kn.researched |= {"logistics-2", "steel-processing", "plastics", "sulfur-processing", "advanced-circuit",
+                           "engine", "chemical-science-pack"}
+    assert hold(crew)("battery")                                       # off the road: held by the rule
+    pick = crew.auto_research()
+    assert pick == "battery" and asked[-1]["technologies"] == ["battery"]
+
+
+def test_research_the_overseer_orders_is_not_dropped_by_the_era_rule(monkeypatch):
+    import brain.era_research as er
+    monkeypatch.setattr(er, "furnaces_short", lambda crew: False)
+    crew, asked, logged = _crew(made=(RED, GREEN))
+    crew.research = lambda tech, wait=False: f"researching {tech}"
+    goal = {"do": "research", "tech": "battery", "reflex": "overseer: packs pile up"}
+    assert crew.research_goal(goal) == "researching battery"
+    assert crew.research_goal({**goal, "reflex": "assessor: x"}).startswith("dropped research battery")

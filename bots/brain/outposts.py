@@ -484,6 +484,15 @@ class Outpost(Module):
         k = k0 if flow > 0 else k1
         drills: list = []
         belt: list = []
+        # first the spots of its own columns that have no drill yet: a band laid on a strip only one side of its
+        # belt fitted (the leftovers of rows, _mine_or_field) often has ore across the belt by now (a row taken
+        # up, a building moved), and a drill there needs no belt at all. Run 20261130-103306, minutes 300-330:
+        # every iron and copper field said "no free ore at its upstream end" and new mines went up instead.
+        for kk in range(k0, k1 + 1):
+            cx = self.drill_x(sx, kk)
+            for cy, facing in ((y, "south"), (y + 4, "north")):
+                if len(drills) < add and self._dense_ok(w, ore, foreign, cx, cy, own):
+                    drills.append((cx, cy, facing))
         while len(drills) < add:
             k = k - 1 if flow > 0 else k + 1             # upstream: west of a field flowing east, and back
             cx = self.drill_x(sx, k)
@@ -525,7 +534,7 @@ class Outpost(Module):
         p["count"] = int(p.get("count") or 0) + len(plan["drills"])
         p["per_minute"] = DRILL_PER_MIN * p["count"]
         p["band"] = dict(plan["band"])
-        xs = [t[0] for t in plan["belt"]]
+        xs = [t[0] for t in plan["belt"]] or [cx for cx, _, _ in plan["drills"]]   # an infill lays no belt
         y = int(plan["band"]["y"])
         box = list(p.get("box") or [min(xs) - 2, y - 2, max(xs) + 2, y + 6])
         box[0], box[2] = min(box[0], min(xs) - 2), max(box[2], max(xs) + 2)
