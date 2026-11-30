@@ -915,9 +915,20 @@ class FreeWorld(ab.World):
             t = min(near, key=lambda q: math.dist(ab.centre(q), self.pos))
             pos = self.trees.pop(t)
             self.obstacles.remove(pos)
+            mine = self._ours_at(pos)
+            if mine is not None:
+                continue                  # a stale tree: one of our buildings stands there now (see below)
             self.near(*pos, dist=8)
             self.wait_hands()
             r = self.act({"type": "pickup", "x": pos[0], "y": pos[1]})
+            if r["ok"] and not r["data"].get("cleared"):
+                # the game's pickup takes a building at the point before any tree: the tree was long gone and
+                # this was one of ours. Run 20261130-150303: a stale tree record at (-87.6, 6.7) took the bus
+                # belt that turned the iron line up to the gear factory; gears, then red and green science,
+                # stopped for 100+ minutes and nothing saw the hole. Put it straight back
+                self.hands_free_tick = r["data"].get("hands_free_tick", self.now_tick())
+                self._put_back(pos, r["data"].get("picked_up") or {})
+                continue
             if r["ok"]:
                 g = (r["data"].get("picked_up") or {}).get("wood", 0)
                 got += g
@@ -925,6 +936,39 @@ class FreeWorld(ab.World):
                 self.hands_free_tick = r["data"].get("hands_free_tick", self.now_tick())
         self.wait_hands()
         return got
+
+    def _ours_at(self, pos) -> dict | None:
+        """One of our buildings known to cover this point (a tree remembered there is stale), or None."""
+        x, y = pos
+        for (ex, ey), e in self.entities.items():
+            if abs(ex - x) > 3 or abs(ey - y) > 3:
+                continue
+            w, h = self.kn.size(e.get("name", "")) if e.get("name") else (1, 1)
+            if e.get("direction") in ("east", "west"):
+                w, h = h, w
+            if abs(ex - x) <= w / 2 and abs(ey - y) <= h / 2:
+                return e
+        return None
+
+    def _put_back(self, pos, picked: dict) -> None:
+        """A building taken by a pickup meant for a tree goes back where it stood (its last known record)."""
+        for name, n in picked.items():
+            self.inventory[name] = self.inventory.get(name, 0) + n
+            rec = min(((k, e) for k, e in self.entities.items() if e.get("name") == name
+                       and math.dist(k, pos) <= 1.5), key=lambda ke: math.dist(ke[0], pos), default=None)
+            if rec is None:
+                self.log(f"[world] cutting a tree at ({pos[0]:.1f}, {pos[1]:.1f}) took up our {name} instead; "
+                         "where it stood is not known: the gap audits must find it")
+                continue
+            (ex, ey), e = rec
+            self.entities.pop((ex, ey), None)
+            try:
+                self.place(name, ex, ey, e.get("direction") or "north")
+                self.log(f"[world] cutting a tree at ({pos[0]:.1f}, {pos[1]:.1f}) took up our {name} instead: "
+                         "put back")
+            except BuildError as exc:
+                self.log(f"[world] cutting a tree took up our {name} at ({ex}, {ey}) and it could not go back: "
+                         f"{str(exc)[:100]}")
 
     def craft(self, recipe: str, times: int) -> None:
         left = times

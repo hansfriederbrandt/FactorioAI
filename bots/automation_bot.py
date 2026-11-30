@@ -212,6 +212,10 @@ class World:
             self.obstacles.remove(pos)
             if not r["ok"]:
                 self.log(f"could not clear {pos}: {r['code']}")
+            elif not (r.get("data") or {}).get("cleared") and hasattr(self, "_put_back"):
+                # the game's pickup takes a building at the point before any tree or rock: a stale obstacle
+                # record took one of ours (brain.world.FreeWorld._put_back puts it back)
+                self._put_back(pos, (r.get("data") or {}).get("picked_up") or {})
 
     def relook(self, tiles) -> None:
         """Look again at what stands on these tiles (a tree or rock the last look missed)."""
