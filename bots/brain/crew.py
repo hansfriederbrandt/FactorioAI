@@ -2085,8 +2085,12 @@ class Crew:
                 gone.append(s.id)
             except BuildError as e:
                 kept.append(f"site {s.id} ({s.kind}: {str(e)[:60]})")
-        if not sites:                                 # no site stands there: leftover pieces nobody owns
-            gone += self._clear_orphans(exc.tiles)
+        if not sites:                                 # no site stands there: leftover pieces nobody owns, on the
+            z = getattr(self, "zones", None)          # slot's own ground only (a link belt beside a port stays)
+            slot = z.slot_of(exc.slot) if z is not None and hasattr(z, "slot_of") else None
+            inside = set(exc.tiles) & set(getattr(slot, "tiles", ()) or ())
+            if inside:
+                gone += self._clear_orphans(inside)
         self.log(f"[zones] slot {exc.slot} for {exc.what}: cleared site(s) {gone or 'none'}"
                  + (f"; still on it: {', '.join(kept)} (the deciders' call)" if kept else ""))
         return gone
