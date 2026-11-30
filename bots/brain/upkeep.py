@@ -35,6 +35,7 @@ NEUTRAL_KINDS = {"poles", "storage"}           # nothing to sustain
 # frontier aging: the plan never waits longer than this behind fixes and the close-out (see next_goal)
 PLAN_STARVE_MIN = 8.0          # progress first: upkeep gets a few minutes, then the plan goes (was 20)
 OVERSEER_HOLD_MIN = 30.0       # the overseer's orders hold the plan back this long before aging lets it through
+AGED_PROTECT_MAX_MIN = 20.0    # an aged goal is safe from site-level pauses this long only (overseer.PROTECT_MAX_MIN)
 QUICK_FIX_DOS = ("feed", "connect")          # rule-floor fuel/power fixes (seconds each): still before an aged goal
 NO_RESET_DOS = ("wait", "research")            # plan goals that take no crew time: they do not end the wait
 # plan goals of a minute or less: they neither end the wait nor take an aged turn (run 20261125-214645: 5 of 11
@@ -413,6 +414,12 @@ def prerequisite_goals(crew) -> list[dict]:
     kn = crew.kn
     if "engine" not in (getattr(kn, "researched", None) or set()):
         return []
+    try:                                  # never a factory whose chain still waits on research: its build would
+        from .modules import MODULES      # research first and block the crew (Factory.locked)
+        if MODULES["factory"].locked(kn, "engine-unit"):
+            return field_goals(crew)
+    except Exception:  # noqa: BLE001 - stub crews in tests
+        pass
     made = any(s.params.get("item") == "engine-unit" for s in crew.base.sites)
     try:
         made = made or any("engine-unit" in (c.get("item_out") or {}) for _, c in crew.cells())
@@ -591,7 +598,15 @@ def may_interrupt(crew, alert_keys) -> bool:
         return True
     if any(str(k).startswith(BASE_WIDE) for k in alert_keys):
         return True
-    if cur.get("aged") or is_frontier(cur.get("goal")):
+    # an aged goal's protection lapses after AGED_PROTECT_MAX_MIN, as the overseer's does (PROTECT_MAX_MIN); past
+    # it the goal is paused like any other (and Crew._hard_capped ends it at GOAL_HARD_CAP_MIN whatever happens)
+    aged = bool(cur.get("aged"))
+    if aged and cur.get("tick") is not None:
+        try:
+            aged = crew._minute() - float(cur["tick"]) / 3600 < AGED_PROTECT_MAX_MIN
+        except Exception:  # noqa: BLE001 - stub crews: protected as before
+            pass
+    if aged or is_frontier(cur.get("goal")):
         return False
     last = crew.__dict__.get("last_interrupt", -1e9)
     return crew._minute() - last >= INTERRUPT_GAP_MIN

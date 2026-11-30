@@ -64,6 +64,9 @@ STALL_MIN = 15.0           # a goal that builds, crafts and moves nothing for th
 # its cells would have become an unfinished site nobody counts, and a rebuild would hit the same 40 minutes.
 BUILD_OVERRUN_MAX = 2.5
 PLACE_GRACE_MIN = 8.0
+# Whatever the budgets, feeders and overruns add up to, no goal runs past this many game minutes unless the overseer
+# ordered it with an override (Crew._hard_capped); a module whose own budget is longer keeps its own
+GOAL_HARD_CAP_MIN = 60.0
 # Game minutes a goal may take before it is stopped (at a moment nothing is half-placed) and recorded as a
 # failure with the step it was stuck in, so the planners and the overseer see it and decide again. Run
 # 20261119-202811: five goals took 86% of 114 game minutes (a pumpjack 34+, a mine replacement 28, a link pass 18).
@@ -321,6 +324,33 @@ class Crew:
     def clear_pause(self) -> None:
         self.preempt, self.preempt_for, self.preempt_force, self.drop_current = None, None, False, False
 
+    def safe_point(self, why: str = "") -> str | None:
+        """A moment inside a long goal where a save may be made: a feeder factory, a pack factory or the labs just
+        stood (recorded as a site), or a research wait. The bot's hook (bot.py: safe_point_hook) saves when its
+        autosave interval has passed, with the goal in hand put back first in the queue (persist.with_goal_in_hand),
+        so a resume does it again from here. Run 20261130: one goal ran 185 minutes without a save, and two crashes
+        replayed 163 game minutes each. Never while anything is half-placed or recorded (a build step, the
+        recorder on), inside a nested build or helper (the crew's own in-progress flags), or once the goal's own
+        buildings went down (a resume would build them twice). Returns the save's name, if one was made."""
+        hook = getattr(self, "safe_point_hook", None)
+        cur = getattr(self, "current", None)
+        if hook is None or not cur or cur.get("placed") or int(cur.get("builds") or 0) > 1:
+            return None
+        d = getattr(self, "__dict__", {})
+        if d.get("_intermediate_depth") or d.get("_replacing") is not None \
+                or any(k.startswith("_in_") and v for k, v in d.items()):
+            return None
+        w = getattr(self, "w", None)
+        pinned = getattr(self, "PINNED", ())
+        if w is not None and (getattr(w, "recorder", None) is not None
+                              or any(s in pinned for s in (getattr(w, "steps", None) or ()))):
+            return None
+        try:
+            return hook(why)
+        except Exception as exc:  # noqa: BLE001 - a save never fails a goal
+            self.log(f"[crew] safe-point save skipped: {type(exc).__name__}: {str(exc)[:120]}")
+            return None
+
     def _safe_now(self) -> bool:
         """Nothing is half-placed right now: the innermost step is crafting, gathering or waiting, not placing.
         The overseer's interrupts stop here (run 20261119-202811: its pauses waited out a 28-minute replace and
@@ -347,6 +377,9 @@ class Crew:
 
     def _over_budget(self) -> str | None:
         cur = self.current or {}
+        capped = self._hard_capped(cur)
+        if capped:
+            return capped
         budget = self.goal_budget(cur.get("goal") or {})
         if budget is None:
             return None
@@ -365,6 +398,24 @@ class Crew:
         step = "/".join(self.w.steps) or "-"
         return (f"over budget: ran {mins:.0f} game minutes (budget {budget:.0f}), stuck in step {step}: "
                 f"{self.w.activity[:120]}")
+
+    def _hard_capped(self, cur: dict) -> str | None:
+        """The absolute cap: past GOAL_HARD_CAP_MIN game minutes (feeders, overruns and protection included) any
+        goal ends at its next safe moment, unless the overseer ordered it with an override; the deciders see the
+        failure and may order it again (with an override to let it run long). Run 20261130: one advanced-circuit
+        goal ran ~185 minutes (30 + 30 a feeder, then 2.5 times that while still placing)."""
+        goal = cur.get("goal") or {}
+        if not goal or goal.get("override") or (goal.get("with") or {}).get("override"):
+            return None
+        mins = (self.w.now_tick() - cur.get("tick", self.w.now_tick())) / 3600
+        own = self.goal_budget({k: v for k, v in goal.items() if k != "reflex"}) or 0.0
+        cap = max(GOAL_HARD_CAP_MIN, own)
+        if mins <= cap:
+            return None
+        step = "/".join(self.w.steps) or "-"
+        return (f"over budget: ran {mins:.0f} game minutes, past the hard cap of {cap:.0f} for any goal (feeders "
+                f"included), in step {step}: ended so the deciders choose again (an overseer order with an "
+                f"override may run longer): {self.w.activity[:100]}")
 
     def _stalled(self) -> bool:
         goal = (self.current or {}).get("goal") or {}
@@ -2052,6 +2103,19 @@ class Crew:
     SLOT_CLEARABLE_STUBS = ("poles",)
 
     def build(self, goal: dict) -> str:
+        """Build a module (_build_slot_cleared). The goal in hand counts the builds open inside it, so a safe point
+        (safe_point) knows a nested build (a column inside an outpost) from the goal's own."""
+        cur = getattr(self, "current", None)
+        cur = cur if isinstance(cur, dict) else None
+        if cur is not None:
+            cur["builds"] = int(cur.get("builds") or 0) + 1
+        try:
+            return self._build_slot_cleared(goal)
+        finally:
+            if cur is not None:
+                cur["builds"] = max(0, int(cur.get("builds") or 1) - 1)
+
+    def _build_slot_cleared(self, goal: dict) -> str:
         """Build a module (_build_one); a floorplan slot it must go into that has buildings on it is cleared of what
         may safely come up, and the build tried once more (SlotBlocked)."""
         from .modules import SlotBlocked
@@ -2197,22 +2261,38 @@ class Crew:
             raw = goal.get("inputs") or []
             raw = [raw] if isinstance(raw, str) else list(raw)
             goal = {**goal, "inputs": raw + [q for q in planned if q not in raw]}
+            rec = (getattr(self, "_fab_memory", None) or {}).get(str(goal.get("item"))) or {}
+            if rec.get("stages"):             # it was built per stage (_to_stages): its stages are again
+                goal["stages"] = list(planned)
             split += planned
             self.log(f"[crew] planned ahead: the {goal.get('item')} factory takes {', '.join(planned)} by belt "
                      "from feeder factories, as it had to before")
+        fails = self.__dict__.setdefault("_fit_fails", {})
+        if int(fails.get(goal.get("item")) or 0) >= self.STAGE_AFTER_FAILS and not goal.get("stages"):
+            staged = self._to_stages(goal, split, int(fails[goal.get("item")]))
+            if staged is not None:
+                goal = staged
         try:
             while True:
                 # a big chain gets two tries as one block, then it is split (Modules.Factory.quick)
                 fac.quick = len(split) < self.SPLIT_MAX and (self._big_chain(goal) or any(split))
                 try:
                     out = self._build(goal)
+                    fails.pop(goal.get("item"), None)
                     if split:
-                        self._remember_split(goal, split)
+                        self._remember_split(goal, split, staged=bool(goal.get("stages")))
                     return out
                 except BuildError as exc:
                     item = goal.get("item")
                     no_fit = f"no {item} factory fits" in str(exc)
                     near = "beyond a link's reach of an input" not in str(exc)     # a split brings it no nearer
+                    if no_fit:                        # counted across goals: the third time it goes per stage
+                        fails[item] = int(fails.get(item) or 0) + 1
+                    if no_fit and near and fails[item] >= self.STAGE_AFTER_FAILS and not goal.get("stages"):
+                        staged = self._to_stages(goal, split, fails[item])
+                        if staged is not None:
+                            goal = staged
+                            continue
                     if not (no_fit and near) or len(split) >= self.SPLIT_MAX:
                         raise
                     part = self._split_candidate(goal)
@@ -2234,6 +2314,40 @@ class Crew:
             fac.quick = False
 
     QUICK_SPLIT_ASM = 10           # a chain this big gets two tries as one block before it is split
+    STAGE_AFTER_FAILS = 3          # "no <item> factory fits" this often (any goals): built per stage from then on
+
+    def _to_stages(self, goal: dict, split: list[str], fails: int) -> dict | None:
+        """A factory whose design failed to fit STAGE_AFTER_FAILS times is built per stage instead of trying the
+        monolith again: every intermediate it makes (advanced circuits: copper cable, electronic circuits) comes
+        by belt from a factory of its own, each stage taking the stages below it by belt too
+        (_intermediates_first). `split` gets the new inputs. Said in the log, the foreman's notes and the
+        agenda, so the deciders see the split. Returns the new goal, or None when there is nothing to split."""
+        item = goal.get("item")
+        stages = self._stage_items(goal)
+        new = [q for q in stages if q not in split]
+        if not new:
+            return None
+        split += new
+        raw = goal.get("inputs") or []
+        raw = [raw] if isinstance(raw, str) else list(raw)
+        allst = [q for q in split if q]
+        goal = {**goal, "inputs": raw + [q for q in new if q not in raw], "stages": allst}
+        why = (f"no {item} factory fit {fails} times: built per stage instead, {', '.join(allst)} from factories "
+               f"of their own feeding the {item} factory by belt")
+        self.log(f"[crew] {why}")
+        try:
+            self.foreman.note(why)
+        except Exception:  # noqa: BLE001 - stub crews
+            pass
+        try:
+            from .agenda import agenda_of
+            agenda_of(self).record(self._minute(), "rules", "split", goal, why)
+        except Exception:  # noqa: BLE001 - bookkeeping never fails a build
+            pass
+        if self.current is not None:          # the stages' time on top of the goal's budget (the hard cap holds)
+            self.current["extra_min"] = (float(self.current.get("extra_min") or 0.0)
+                                         + len(new) * MODULE_BUDGET_MIN.get("factory", GOAL_BUDGET_MIN["build"]))
+        return goal
 
     def _big_chain(self, goal: dict) -> bool:
         """Does this factory's own chain (what it makes itself) have QUICK_SPLIT_ASM assemblers or more, with
@@ -2273,10 +2387,12 @@ class Crew:
             return []
         if not rec or rate < 0.6 * float(rec.get("per_minute") or 0):
             return []
-        return [q for q in rec.get("split") or [] if q and q in makeable]
+        return [q for q in rec.get("split") or [] if q and q in makeable
+                and not MODULES["factory"].locked(self.kn, q)]       # a feeder never waits on research
 
-    def _remember_split(self, goal: dict, split: list[str]) -> None:
-        """A factory that had to be split: the next one at about this rate (any run) is split from the start."""
+    def _remember_split(self, goal: dict, split: list[str], staged: bool = False) -> None:
+        """A factory that had to be split: the next one at about this rate (any run) is split from the start
+        (per stage again when it was built per stage: _to_stages)."""
         import json
         parts = [q for q in split if q]
         if not parts:
@@ -2285,7 +2401,8 @@ class Crew:
         old = mem.get(str(goal.get("item"))) or {}
         rate = float(MODULES["factory"].rate(goal))
         mem[str(goal.get("item"))] = {"split": parts,
-                                      "per_minute": min(rate, float(old.get("per_minute") or rate))}
+                                      "per_minute": min(rate, float(old.get("per_minute") or rate)),
+                                      **({"stages": True} if staged else {})}
         self._fab_memory = mem
         p = self._memory_path()
         if p is None:
@@ -2309,8 +2426,32 @@ class Crew:
             return None
         item = goal.get("item")
         cands = [(n, k) for k, n in (getattr(pl, "machines", None) or {}).items()
-                 if k != item and k not in supplied and k in fr.RECIPES and k in makeable and k not in self.PLATE_ORE]
+                 if k != item and k not in supplied and k in fr.RECIPES and k in makeable and k not in self.PLATE_ORE
+                 and not fac.locked(self.kn, k)]           # its feeder would research first: never split off
         return max(cands)[1] if cands else None
+
+    def _stage_items(self, goal: dict) -> list[str]:
+        """Every intermediate a factory makes itself that an assembler makes (not a plate, not already an input,
+        unlocked), deepest first: what a per-stage build takes by belt from factories of their own."""
+        try:
+            fac = MODULES["factory"]
+            params = {k: v for k, v in goal.items() if k not in ("do", "module")}
+            supplied, pl = fac.supplied_for(self.kn, params)
+            from fab import recipes as fr
+            makeable = set(fac.can_make(self.kn))
+        except Exception:  # noqa: BLE001 - nothing to stage by
+            return []
+        item = goal.get("item")
+        out = [k for k in (getattr(pl, "machines", None) or {})
+               if k != item and k not in supplied and k in fr.RECIPES and k in makeable and k not in self.PLATE_ORE
+               and not fac.locked(self.kn, k)]
+        # fab's order walks the recipe table: sort by how many of the others each one's chain holds, fewest first
+        def depth(k):
+            try:
+                return sum(1 for q in fr.plan(k, 1.0).rate if q in out and q != k)
+            except Exception:  # noqa: BLE001
+                return 0
+        return sorted(out, key=lambda k: (depth(k), k))
 
     def _build(self, goal: dict) -> str:
         self._check_forbidden({"do": "build", **{k: v for k, v in goal.items() if k != "do"}})
@@ -2397,6 +2538,12 @@ class Crew:
                 self.make(kit)
             self.kit_hold = dict(kit)
             self.w.doing(f"building {mod.name}")
+            cur = getattr(self, "current", None)
+            # the goal's own buildings go down from here: no save puts it back in the queue (safe_point), or a
+            # resume would build them twice. A research goal's labs or pack factory are found again on a resume
+            if isinstance(cur, dict) and int(cur.get("builds") or 0) <= 1 \
+                    and (cur.get("goal") or {}).get("do") != "research":
+                cur["placed"] = True
             rec: list = []
             self.w.recorder = rec
             try:
@@ -2555,6 +2702,29 @@ class Crew:
             spare = self.spare_rate(it)
             if want - spare > 0.5:
                 todo.append((it, want, spare))
+        # a feeder whose chain is not unlocked yet would research first (unlock_recipes -> research(wait=True)):
+        # the build would block on research for as long as it takes. It fails now instead, naming the research,
+        # which is queued as a goal of its own (the labs work on it while the crew does other things)
+        for it, want, _ in todo:
+            locked = fac.locked(self.kn, it)
+            if locked:
+                find = getattr(self.kn, "unlocking_tech", None)
+                techs = sorted({t for t in (find(r) if find else None for r in locked) if t})
+                queued = ""
+                try:
+                    from .agenda import agenda_of
+                    for t in techs:
+                        ok, _why = agenda_of(self).propose(self, {"do": "research", "tech": t,
+                                                                  "reflex": f"rules: {it} for a {item} factory"},
+                                                           "rules")
+                        queued = queued or (" (research goal queued)" if ok else "")
+                except Exception:  # noqa: BLE001 - stub crews: the failure below still says what to research
+                    pass
+                self.log(f"[crew] intermediates first: {item} takes {want:.0f} {it}/min, but {', '.join(locked)} "
+                         f"is not unlocked: no feeder that waits on research")
+                raise BuildError(f"not building {item}: its {it} input needs {', '.join(locked)} unlocked first "
+                                 f"(research {', '.join(techs) or '?'}){queued}; build it once that is researched")
+        stages = [q for q in (params.get("stages") or ()) if q]
         notes = []
         for it, want, spare in todo:
             rate = round((want - spare) * self.FEEDER_HEADROOM, 1)
@@ -2563,16 +2733,28 @@ class Crew:
             if self.current is not None:      # the goal in hand gets the feeder's time on top of its own budget
                 self.current["extra_min"] = float(self.current.get("extra_min") or 0.0) + \
                     MODULE_BUDGET_MIN.get("factory", GOAL_BUDGET_MIN["build"])
+            # a per-stage build (Crew._build_one, STAGE_AFTER_FAILS): each stage's factory takes the stages below it
+            # by belt too, as long as their feeders can still be built (INTERMEDIATE_DEPTH)
+            sub = []
+            if stages and it in stages and depth + 1 < self.INTERMEDIATE_DEPTH:
+                try:
+                    from fab import recipes as fr
+                    chain = fr.plan(it, 1.0).rate
+                except Exception:  # noqa: BLE001
+                    chain = {}
+                sub = [q for q in stages if q != it and q in chain]
             self._intermediate_depth = depth + 1
             try:
                 others = sorted(q for q in supplied if q not in (it, item) and q not in self.PLATE_ORE)
                 notes.append(self.build({"do": "build", "module": "factory", "item": it, "per_minute": rate,
-                                         **({"for_inputs": others} if others else {})}))
+                                         **({"for_inputs": others} if others else {}),
+                                         **({"inputs": sub, "stages": sub} if sub else {})}))
             except BuildError as exc:
                 raise BuildError(f"not building {item}: its {it} input ({want:.0f}/min) has no supplier, and the "
                                  f"{rate}/min {it} factory it needs first failed: {str(exc)[:160]}") from None
             finally:
                 self._intermediate_depth = depth
+            Crew.safe_point(self, f"the {it} feeder of the {item} factory stands")    # (stub crews too)
         return "".join(f"first {n}; " for n in notes)
 
     def _plates_first(self, module: str, params: dict) -> str:
@@ -4926,6 +5108,7 @@ class Crew:
                 raise BuildError(f"research {tech} needs labs, and building them first failed: {str(exc)[:160]}")                     from None
             finally:
                 self._in_labs_first = False
+            self.safe_point("the labs stand")
         # every pack the path costs: made by a factory already, automated now, or (only if that is cheap or
         # impossible) hand-crafted within a budget; packs by hand mean the labs need the crew, so it waits
         notes = []
@@ -7655,6 +7838,8 @@ class Crew:
         module that makes it). Science gets the road's rate, so the factory serves the whole game."""
         if not self.base.powered_poles() or "automation" not in self.kn.researched:
             return None
+        if MODULES["factory"].locked(self.kn, item):   # its build would research first and block on it: an
+            return None                                # automation goal is only ever for what is unlocked
         from .roadmap import rate_targets
         rate = float(rate_targets(self).get(item, 10))
         if item in MODULES["factory"].can_make(self.kn):
@@ -7689,6 +7874,9 @@ class Crew:
         failed to build within the last AUTO_RETRY_MIN game minutes). The third value says why."""
         if self.makes(item):
             return "auto", None, f"{item} is made by our factories"
+        locked = MODULES["factory"].locked(self.kn, item)
+        if locked:                                    # neither hands nor a factory make it before its research
+            return "hand", None, f"{item} is not unlocked yet ({', '.join(locked)}): nothing makes it before its research"
         secs = self.hand_seconds(item, n)
         if secs is not None and secs <= HAND_LIMIT_S:
             return "hand", None, f"{n} {item} take {secs:.0f} s by hand: cheaper than a factory"
@@ -7710,6 +7898,12 @@ class Crew:
                 cost[k] = cost.get(k, 0) + v
         by_hand: dict[str, int] = {}
         for pack, n in cost.items():
+            locked = MODULES["factory"].locked(self.kn, pack) if not self.makes(pack) else []
+            if locked:
+                # a pack this very path unlocks (blue packs behind chemical-science-pack): no factory and no hand
+                # budget for it now, or its build would research the path first and wait on itself
+                notes.append(f"{pack} waits for its own research ({', '.join(locked)} not unlocked yet)")
+                continue
             choice, goal, why = self.hand_or_automate(pack, n)
             if choice == "automate":
                 self.log(f"[crew] automation first: {why}")
@@ -7718,6 +7912,7 @@ class Crew:
                     try:
                         notes.append(self.build(goal))
                         built = True
+                        self.safe_point(f"the {pack} factory stands")
                         break
                     except BuildError as exc:
                         why = f"its factory failed ({str(exc)[:80]}): by hand for now"
@@ -7752,6 +7947,7 @@ class Crew:
         topped: set = set()
         while time.monotonic() < deadline and self.w.minutes_left > 0.5:
             self.checkpoint()
+            self.safe_point(f"waiting for research: {tech}")     # saves only when the autosave interval is up
             rs = self.w.research or {}
             self.w.doing(f"waiting for research: {tech} ({rs.get('progress', 0):.0%})")
             self.foreman.patrol(force=True, feed_hard=True)

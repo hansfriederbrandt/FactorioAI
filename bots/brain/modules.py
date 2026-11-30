@@ -1397,6 +1397,46 @@ class Factory(Module):
             self.items = sorted(i for i in recipes.RECIPES if "wood" not in recipes.inputs_needed(i))
         return self.items
 
+    def locked(self, kn, item: str, supplied=()) -> list[str]:
+        """The recipes a belt factory for `item` would run itself that are not unlocked yet (its own and its
+        chain's, not what comes in from outside). can_make lists every catalog recipe, unlocked or not: building
+        one of those researches first (Crew.unlock_recipes, research(wait=True)), which is right for a goal that
+        asks for it and wrong for a feeder or an automation goal picked on the way (a build blocked on research).
+        Empty for a knowledge without an unlock list or the game's recipes (stub crews)."""
+        unlocked = getattr(kn, "unlocked", None)
+        known = getattr(kn, "recipes", None)
+        if unlocked is None or not isinstance(known, dict) or not known:
+            return []
+        from fab import recipes as fr
+        try:
+            self.can_make(kn)                    # the catalog's recipes into fab's table
+        except Exception:  # noqa: BLE001 - a stub knowledge: fab's own table
+            pass
+        if item not in fr.RECIPES:               # a workshop item (or a furnace's): its own recipe
+            find = getattr(kn, "recipe_for", None)
+            if find is None or find(item) is not None:
+                return []
+            rec = find(item, unlocked_only=False)
+            return [rec] if rec else []
+        sup = set(supplied)
+        try:
+            chain = fr.plan(item, 1.0, supplied=sup).rate
+        except Exception:  # noqa: BLE001 - an odd chain: its own recipe decides
+            chain = {item: 1.0}
+        return sorted(k for k in chain if k in fr.RECIPES and (k == item or k not in sup) and k not in unlocked
+                      and k in known and not self._craft_unlocks(kn, k))
+
+    @staticmethod
+    def _craft_unlocks(kn, recipe: str) -> bool:
+        """Is `recipe` unlocked by crafting alone: every tech still missing on its way is a craft-item trigger
+        (electronics: craft copper cable), done in seconds by Crew.complete_tech, no labs and no research wait."""
+        try:
+            tech = kn.unlocking_tech(recipe)
+            path = kn.tech_path(tech) if tech else []
+            return bool(path) and all((kn.techs[t].get("trigger") or {}).get("type") == "craft-item" for t in path)
+        except Exception:  # noqa: BLE001 - a stub knowledge: locked as it says
+            return False
+
     PLATES = ("iron-plate", "copper-plate")
 
     @staticmethod
