@@ -92,6 +92,9 @@ GOAL_HELP = """Goals you may give (JSON objects, done in order by the crew):
                                                     boilers on its own pump, coal feed and poles ("power_room" in
                                                     its site: can_grow_engines; a steam_power build grows the
                                                     nearest station first by itself)
+- {"do": "expand_slots", "count": n}                  the floorplan's spine grows past its end for n (up to 6) more
+                                                    reserve slots, nothing built moves: room for factories no era
+                                                    plans ("spare_slots_free" in zones says how many are left)
 - {"do": "repair", "site": <id>}                     place the pipes and buildings a build could not, and close
                                                     holes in a site's belt lines (the pipe-gap and gap alerts
                                                     name them): fluid and items stop at a gap
@@ -744,7 +747,7 @@ class LLMStrategist:
             out = {}
         goals = [g for g in out.get("goals") or [] if isinstance(g, dict) and g.get("do") in
                  ("build", "research", "stock", "remove", "replace", "connect", "design", "wait", "feed",
-                  "priority", "link", "link_science", "relink", "upgrade", "grow", "scout", "repair", "repipe", "purge", "trunk",
+                  "priority", "link", "link_science", "relink", "upgrade", "grow", "scout", "repair", "repipe", "purge", "trunk", "expand_slots",
                   "modules", "act")][:6]
         if out.get("doctrine"):
             self.doctrine = str(out["doctrine"])[:800]

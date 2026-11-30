@@ -174,6 +174,9 @@ When to act at all:
   column grows with it). Power the same way: a steam station whose "power_room" shows "can_grow_engines" > 0
   takes {{"do": "grow", "site": id, "count": engines}} (more boilers and engines on its own pump, coal feed and
   poles) before another station; a build of steam_power already tries that first.
+- The floorplan grows, it is never torn down: an era change keeps every built slot block and grows it toward the
+  new rate by itself. When a factory needs a slot and "spare_slots_free" in zones is 0, {{"do": "expand_slots",
+  "count": n}} grows the spine for n more reserve slots (nothing built moves).
 
 How to act (only for a problem named above):
 - orders: at most 5 concrete goals in the order they must run, done before the planners' work. Undo mistakes
