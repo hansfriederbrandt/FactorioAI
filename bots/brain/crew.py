@@ -1023,7 +1023,9 @@ class Crew:
             return False
         import re
         m = re.search(r'"count": (\d+)', msg)
-        k = max(1, min(4, int(m.group(1)) if m else 2))
+        # the count comes sized from the wells' real yield (workshop: world.pumpjacks_for); up to Pumpjack.MAX
+        from .modules import Pumpjack
+        k = max(1, min(getattr(Pumpjack, "MAX", 12), int(m.group(1)) if m else 2))
         self.log(f"[crew] the workshop needs crude oil nobody pumps for it: {k} pumpjack(s) first")
         self.build({"do": "build", "module": "pumpjack", "count": k})
         return True
