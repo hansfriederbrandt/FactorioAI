@@ -51,7 +51,91 @@ def milestone_rate(crew, item: str) -> float | None:
     return None
 SILO_PARTS_PER_MIN = 0.5                         # 100 parts in ~3.5 game hours, gentle on the courier
 SILO_KIT = {"steel-plate": 1000, "concrete": 1000, "processing-unit": 200, "electric-engine-unit": 200, "pipe": 100}
-CRUDE_PER_PUMPJACK = 300.0                       # a careful guess: fresh wells give 300-600 a minute
+CRUDE_HEADROOM = 1.2                             # pumpjacks for 20% more crude than the plan draws (wells slow down)
+
+
+def crude_demand(crew, items: dict[str, float]) -> float:
+    """Crude oil a minute the production planner says these items take at these rates (each planned alone, the
+    largest counts: they share refineries). 0 when nothing of it needs crude or the planner cannot say."""
+    from .production import Planner
+    out = 0.0
+    for item, rate in items.items():
+        if rate <= 0:
+            continue
+        try:
+            out = max(out, float(Planner(crew.kn).plan(item, rate).fluids.get("crude-oil", 0.0)))
+        except Exception:  # noqa: BLE001 - stub knowledge in tests
+            continue
+    return round(out, 1)
+
+
+def crude_burn(crew) -> float:
+    """Crude a minute the cells built take (refineries), as planned."""
+    return round(sum(float((c.get("fluid_in") or {}).get("crude-oil", 0.0)) for _, c in crew.cells()), 1)
+
+
+def pumpjack_goal(crew, item: str | None = None, rate: float = 0.0) -> dict:
+    """The first pumpjacks, sized from the crude the road needs: blue science at its target rate (and `item` at
+    `rate` if that takes more), with CRUDE_HEADROOM, on the wells' real yields (world.pumpjacks_for). Run
+    20261130: always 4, whatever the wells gave."""
+    from .modules import MODULES
+    from .world import pumpjacks_for
+    want = {"chemical-science-pack": rate_targets(crew).get("chemical-science-pack",
+                                                            SCIENCE_RATE["chemical-science-pack"])}
+    if item and item != "chemical-science-pack" and rate > 0:
+        want[item] = rate
+    crude = crude_demand(crew, want) * CRUDE_HEADROOM
+    n = pumpjacks_for(crew.w, crew.base, crude, getattr(crew.base, "centre", None)) if crude > 0 else 4
+    top = getattr(MODULES.get("pumpjack"), "MAX", 8)
+    return {"do": "build", "module": "pumpjack", "count": max(1, min(top, n))}
+
+
+def more_pumpjacks(crew) -> dict | None:
+    """Pumpjacks on unused wells when the refineries built take more crude than the pumpjacks give (each well at
+    its own yield): a crude-starved floor. None when they cover it or no free well is known (the scout's job)."""
+    from .modules import MODULES
+    from .world import crude_per_min, free_wells, pumped_wells, pumpjacks_for
+    jacks = pumped_wells(crew.base)
+    burn = crude_burn(crew)
+    if not jacks or burn <= 0:
+        return None
+    have = crude_per_min(crew.w, jacks)
+    if burn <= have:
+        return None
+    free = free_wells(crew.w, crew.base, getattr(crew.base, "centre", None))
+    foot, blocked = getattr(crew.w, "footprint", None), getattr(crew.w, "blocked", None)
+    if foot is not None and blocked is not None:      # a well built over takes no pumpjack: not a goal that fails
+        free = [q for q in free if not any(blocked(t) for t in foot("pumpjack", *q))]
+    if not free:
+        return None
+    try:
+        if crew._minute() - crew.failed_suppliers.get("crude-oil", -1e9) < 15:
+            return None                               # it just failed: not in a loop
+    except AttributeError:                            # stub crews
+        pass
+    n = pumpjacks_for(crew.w, crew.base, burn * CRUDE_HEADROOM - have, getattr(crew.base, "centre", None))
+    top = getattr(MODULES.get("pumpjack"), "MAX", 8)
+    return {"do": "build", "module": "pumpjack", "count": max(1, min(top, len(free), n))}
+
+
+def steel_demand(crew) -> float:
+    """Steel a minute the base wants: workshop cells and the silo (their item_in), plus every input port that
+    wants steel-plate — belt factories' input cells and the floorplan's slot blocks. A slot block's port on a
+    laid bus line (bus_tap) is fed through the bus head, so the head port counts for it, at what the whole era's
+    blocks take (zones.head_want: the larger of per_minute and planned_per_minute). Sites with cells count by
+    their cells (a workshop cell's belt port is the same steel)."""
+    want = sum(float(c.get("item_in", {}).get("steel-plate", 0.0)) for _, c in crew.cells())
+    for s in crew.base.sites:
+        if getattr(s, "cells", None):
+            continue
+        for pt in s.params.get("ports", []) or []:
+            if pt.get("item") != "steel-plate" or pt.get("trunk") or pt.get("bus_tap"):
+                continue
+            if pt.get("bus_head"):
+                want += max(float(pt.get("per_minute") or 0), float(pt.get("planned_per_minute") or 0))
+            else:
+                want += float(pt.get("per_minute") or 0)
+    return round(want, 1)
 
 
 PACK_COLOUR = {"automation-science-pack": "Red", "logistic-science-pack": "Green", "chemical-science-pack": "Blue",
@@ -347,15 +431,20 @@ def next_step(crew, science: dict, power: dict, path: list[str]) -> dict | None:
                 g = supply_goal(crew, item, need - supply.get(item, 0.0), headroom=1.0)
                 if g is not None:
                     return g
-    # steel the workshop takes (and the silo's 1000) from a belt-fed column, not furnaces fed by hand
+    # steel the workshop takes (and the silo's 1000) from a belt-fed column, not furnaces fed by hand; belt
+    # factories and the floorplan's slot blocks (their bus head) want steel too (steel_demand)
     if "steel-processing" in researched:
-        want = sum(c.get("item_in", {}).get("steel-plate", 0.0) for _, c in crew.cells())
-        have = plate_supply(crew).get("steel-plate", 0.0) + crew.cell_rate("steel-plate")
+        want = steel_demand(crew)
+        have = plate_supply(crew).get("steel-plate", 0.0) + planned_rate(crew, "steel-plate")
         if want > have * 1.1 + 0.5 and crew._minute() - crew.failed_suppliers.get("steel-plate", -1e9) > 15:
             from .supply import supply_goal
             g = supply_goal(crew, "steel-plate", want - have, headroom=1.1)
             if g is not None:
                 return g
+    # refineries the pumpjacks cannot keep in crude (each well at its own yield): pumpjacks on the free wells
+    crude = more_pumpjacks(crew)
+    if crude is not None:
+        return crude
     # factories feed factories: belt every output to the input ports that want it (science to the stations)
     if crew.linkable():
         return {"do": "link"}
@@ -391,7 +480,7 @@ def next_step(crew, science: dict, power: dict, path: list[str]) -> dict | None:
         if pack in FLUID_ITEMS and not base.of("pumpjack"):
             if getattr(crew.w, "oil_rings", 0) >= getattr(crew.w, "OIL_MAX_RINGS", 99):
                 continue                              # searched as far as it goes: no oil on this map in reach
-            return {"do": "build", "module": "pumpjack", "count": 4}
+            return pumpjack_goal(crew, pack, info["target"] - built)
         # red and green come from belt factories (drills, furnaces, belts: real automation); a workshop is
         # courier-fed, so it is only for what belts cannot make yet (fluids: blue, purple, yellow)
         from .modules import MODULES

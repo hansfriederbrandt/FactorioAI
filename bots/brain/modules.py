@@ -2800,10 +2800,12 @@ class Pumpjack(Module):
     describe = ("pumpjacks on the nearest crude-oil wells, each with a pole, wired to the power network. Pumping "
                 "crude oil completes the oil-processing trigger technology (refinery, chemical plant). The oil "
                 "stays in the pumpjacks: no module pipes it to a refinery yet. Needs oil-gathering researched "
-                "(red + green; the crew queues it) and 5 steel per pumpjack (the crew smelts it). args: {count: 1-8}")
+                "(red + green; the crew queues it) and 5 steel per pumpjack (the crew smelts it). Each well gives its own yield "
+                "(amount / 30000 crude a second): size the count from the crude needed. args: {count: 1-12}")
 
     WELLS_MIN = 3                # crude wells known before the pumpjacks settle on fewer (assess.OIL_WELLS_MIN)
-    MAX = 8                      # pumpjacks one goal places at most (more wells found: more of them pumped)
+    MAX = 12                     # pumpjacks one goal places at most (sized from crude demand on the wells' yields:
+                                 # blue science at 10/min draws ~800 crude, which poor wells give only 6+ of)
 
     def kit(self, w, base, p):
         n = max(1, min(self.MAX, int(p.get("count", 1))))
@@ -2856,14 +2858,19 @@ class Pumpjack(Module):
             if any(w.blocked(t) for t in tiles):
                 last = f"well at ({x}, {y}) is covered"
                 continue
+            facing = self._facing(w, (x, y), home)
             try:
-                w.place("pumpjack", x, y, "north", tiles)
+                w.place("pumpjack", x, y, facing, tiles)
             except BuildError as exc:                   # wells too close to each other, cliffs: the next one
                 last = str(exc)
                 continue
             site.params["count"] += 1
             placed.append((x, y))
-            pole = next((t for t in self._beside(tiles) if w.free({t})), None)
+            try:                                        # the pole keeps off the crude output's pipe tile
+                out = {tuple(pt["target"]) for pt in w.kn.ports("pumpjack", x, y, facing)}
+            except Exception:  # noqa: BLE001 - no catalog
+                out = set()
+            pole = next((t for t in self._beside(tiles) if t not in out and w.free({t})), None)
             if pole is not None:
                 w.place("small-electric-pole", pole[0] + 0.5, pole[1] + 0.5, "north", {pole})
                 site.poles.append(pole)
@@ -2871,6 +2878,27 @@ class Pumpjack(Module):
             raise BuildError(f"no pumpjack could be placed on {len(wells)} known crude-oil wells (last: {last[:160]})")
         site.centre = (sum(q[0] for q in placed) / len(placed), sum(q[1] for q in placed) / len(placed))
         return site                      # the crew wires it to the network and checks it has power
+
+    @staticmethod
+    def _facing(w, at, home) -> str:
+        """The direction whose crude output a pipe can take: its tile free for a pipe (no building, lane or
+        reserved land; the zones' oil corridor is fine), the side toward the base first. Run 20261130-150303: every
+        pumpjack faced north, one output tile lay on the floorplan's spine, and no crude pipe could ever start."""
+        from .world import pipe_free_fn
+        kn = getattr(w, "kn", None)
+        if kn is None or not hasattr(kn, "ports"):
+            return "north"
+        ok = pipe_free_fn(w, "crude-oil")
+        dirs = ("north", "east", "south", "west")
+        try:
+            ports = {d: [pt["target"] for pt in kn.ports("pumpjack", at[0], at[1], d)] for d in dirs}
+        except Exception:  # noqa: BLE001 - no catalog: as before
+            return "north"
+        good = [d for d in dirs if ports[d] and all(ok(t) for t in ports[d])]
+        if not good:
+            return "north"
+        hub = home or at
+        return min(good, key=lambda d: min(math.dist((t[0] + 0.5, t[1] + 0.5), hub) for t in ports[d]))
 
     @staticmethod
     def _beside(tiles: set) -> list[Tile]:
