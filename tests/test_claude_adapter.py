@@ -44,9 +44,11 @@ def test_a_json_decision_round_trip():
                                            {"role": "user", "content": "{}"}],
         response_format={"type": "json_object"}, reasoning_effort="high")
     assert json.loads(r.choices[0].message.content) == {"orders": []}       # fences stripped
-    assert seen["system"].startswith("You oversee.") and JSON_ONLY in seen["system"]
+    sys_block = seen["system"][0]
+    assert sys_block["text"].startswith("You oversee.") and JSON_ONLY in sys_block["text"]
+    assert sys_block["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
     assert seen["output_config"] == {"effort": "high"} and seen["fallbacks"] == "default"
-    assert seen["cache_control"] == {"type": "ephemeral"} and "thinking" not in seen
+    assert "cache_control" not in seen and "thinking" not in seen
     u = r.usage
     assert (u.prompt_tokens, u.prompt_tokens_details.cached_tokens, u.completion_tokens) == (1000, 900, 50)
 

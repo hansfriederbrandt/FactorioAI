@@ -290,7 +290,7 @@ def _short_supply(crew) -> list[str]:
     return out
 
 
-LOG_LINES = 120                # the run's own recent log lines in its report
+LOG_LINES = 60                 # the run's own recent log lines in its report (120 cost ~10k tokens a look)
 RATE_KEEP = 16                 # production snapshots kept, one per look
 RATE_ITEMS = ("coal", "iron-ore", "copper-ore", "stone", "iron-plate", "copper-plate", "steel-plate", "stone-brick",
               "iron-gear-wheel", "copper-cable", "electronic-circuit", "advanced-circuit", "plastic-bar", "sulfur",

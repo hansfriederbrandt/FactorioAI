@@ -28,6 +28,7 @@ from typing import Any
 DEFAULT_MODEL = "claude-opus-5-5"
 MAX_TOKENS = 32000                 # adaptive thinking counts toward it; streamed, so no HTTP timeout
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+CACHE_TTL = "1h"                   # the system prompt's cache: longer than any decider's gap between calls
 EFFORT = {"none": "low", "minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
           "max": "max"}
 JSON_ONLY = "Reply with exactly one JSON object and nothing else: no prose before or after it, no code fences."
@@ -96,10 +97,13 @@ class ClaudeAdapter:
             system = f"{system}\n\n{JSON_ONLY}" if system else JSON_ONLY
         effort = EFFORT.get(str(extra.pop("reasoning_effort", None) or self.default_effort or ""), None)
         kw: dict[str, Any] = {"model": model or DEFAULT_MODEL, "max_tokens": MAX_TOKENS, "messages": msgs,
-                              "betas": [FALLBACK_BETA], "fallbacks": "default",
-                              "cache_control": {"type": "ephemeral"}}
+                              "betas": [FALLBACK_BETA], "fallbacks": "default"}
         if system:
-            kw["system"] = system
+            # the cache breakpoint on the system prompt, the part that is the same on every call: later calls read
+            # it at a tenth of the price. Not top-level automatic caching: that marks the end of each request,
+            # whose report is new every time, so every call paid the 1.25x write on its whole input and none ever
+            # read (run 20261130-150303). 1 hour: the overseer looks every 10 real minutes
+            kw["system"] = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral", "ttl": CACHE_TTL}}]
         if effort:
             kw["output_config"] = {"effort": effort}
         if tools:
