@@ -200,6 +200,11 @@ class Crew:
         20261119-202811: 66 game minutes of walking between coal chests with a full inventory)."""
         if getattr(self, "supervisor", None) is not None:
             self.supervisor.tick(self)
+        try:                                            # filler research gives way to the roadmap (once a minute)
+            self.research_road_check()
+        except Exception as exc:  # noqa: BLE001 - research never fails a goal
+            self.__dict__["_filler_research"] = None
+            self.log(f"[crew] research road check skipped: {type(exc).__name__}: {str(exc)[:100]}")
         if getattr(self, "_in_lane", False):            # an upkeep job inside a goal: no pause, no lane in a lane
             return
         if not getattr(self, "current", None):          # between goals (or a bare crew in a test): no pause
@@ -3072,7 +3077,7 @@ class Crew:
         # research() decides: automate the packs it lacks, or (only when that is cheap or impossible) hand-feed
         return self.research(tech, wait=False)
 
-    def auto_research(self, exclude: set = frozenset()) -> str | None:
+    def auto_research(self, exclude: set = frozenset(), road_only: bool = False) -> str | None:
         """Labs must never sit idle: queue the next technology toward the level's milestones that the packs we
         can supply allow, else the cheapest one they allow (`exclude`: already queued)."""
         if not self.base.of("labs"):
@@ -3111,6 +3116,8 @@ class Crew:
                 pick = min(avail, key=lambda t: self.kn.techs[t].get("unit_count") or 1e9, default=None)
             return pick
 
+        if road_only:                                  # research_road_check: is a roadmap tech ready now?
+            return next((t for t in order if ready(t)), None)
         pick = choose()
         if pick is None and held is not None:
             # the era's road has nothing the packs we make can research: labs never sit idle for the rule's sake
@@ -3123,8 +3130,40 @@ class Crew:
         r = self.w.act({"type": "research", "technologies": [pick], "mode": "append"})
         if r.get("ok"):
             self.w.research = r.get("data") or {"current": pick}
+            # filler: off the roadmap's targets, only so the labs work; research_road_check switches back to the
+            # road the moment a roadmap tech can be researched
+            self.__dict__["_filler_research"] = pick if pick not in order else None
             return pick
         return None
+
+    ROAD_CHECK_MIN = 1.0
+
+    def research_road_check(self) -> str | None:
+        """The labs run a filler tech (auto_research picked it only so they would not idle) while a roadmap tech has
+        become researchable: research switches to the roadmap now (the game keeps the filler's progress). Research
+        the overseer or a planner ordered is never filler, so it is left alone. Run 20261130-150303: the labs spent
+        their packs on concrete and electric-energy-distribution while the road to blue science waited."""
+        filler = self.__dict__.get("_filler_research")
+        if not filler:
+            return None
+        now = self._minute()
+        if now - self.__dict__.get("_road_checked", -1e9) < self.ROAD_CHECK_MIN:
+            return None
+        self._road_checked = now
+        if (self.w.research or {}).get("current") != filler or filler in self.kn.researched:
+            self._filler_research = None              # done, or something else took the labs
+            return None
+        road = self.auto_research(road_only=True)
+        if not road:
+            return None
+        r = self.w.act({"type": "research", "technologies": [road, filler], "mode": "replace"})
+        if not r.get("ok"):
+            return None
+        self.w.research = r.get("data") or {"current": road}
+        self._filler_research = None
+        self.log(f"[crew] research back on the roadmap: {road} now ({filler} was filler for idle labs; its progress "
+                 "is kept)")
+        return road
 
     def design(self, goal: dict) -> str:
         """Preview a chiplet without building it: does it fit here, what does it cost, what must be unlocked."""

@@ -103,3 +103,31 @@ def test_research_the_overseer_orders_is_not_dropped_by_the_era_rule(monkeypatch
     goal = {"do": "research", "tech": "battery", "reflex": "overseer: packs pile up"}
     assert crew.research_goal(goal) == "researching battery"
     assert crew.research_goal({**goal, "reflex": "assessor: x"}).startswith("dropped research battery")
+
+
+def test_filler_research_gives_way_to_the_roadmap_once_a_road_tech_is_ready(monkeypatch):
+    """Run 20261130-150303: the labs spent packs on concrete while the road to blue science waited."""
+    import brain.era_research as er
+    monkeypatch.setattr(er, "furnaces_short", lambda crew: False)
+    crew, asked, logged = _crew(made=(RED, GREEN))
+    crew._minute = lambda: 100.0
+    crew.target_techs = ["chemical-science-pack"]
+    crew.kn.researched |= {"logistics-2", "steel-processing", "plastics", "sulfur-processing", "engine"}
+    crew.kn.researched -= {"advanced-circuit"}
+    crew.kn.techs["advanced-circuit"]["prerequisites"] = ["not-yet"]          # not researchable yet
+    pick = crew.auto_research()
+    assert pick and pick != "advanced-circuit" and crew._filler_research == pick      # filler so labs work
+    crew.w.research = {"current": pick}
+    assert crew.research_road_check() is None                                 # nothing on the road yet
+    crew.kn.techs["advanced-circuit"]["prerequisites"] = []                   # now it can be researched
+    crew._road_checked = -1e9
+    assert crew.research_road_check() == "advanced-circuit"
+    assert asked[-1] == {"type": "research", "technologies": ["advanced-circuit", pick], "mode": "replace"}
+    assert crew._filler_research is None and any("back on the roadmap" in m for m in logged)
+
+
+def test_ordered_research_is_never_switched():
+    crew, asked, logged = _crew(made=(RED, GREEN))
+    crew._minute = lambda: 100.0
+    crew.w.research = {"current": "battery"}                                  # ordered, not filler
+    assert crew.research_road_check() is None and not asked
