@@ -834,7 +834,8 @@ def plan_trunk(crew, start: tuple, port: dict, block: set = frozenset(), ug_reac
                                     and t not in block and _near_line(t, start, appr, wd))
         steps = belts.route_belt(free, start, appr, end, avoid=others - mine, underground=ug, margin=width,
                                  limit=600_000, ug_block=crew.ug_cover() if ug and hasattr(crew, "ug_cover") else None,
-                                 ug_reach=ug_reach or belts.UG_REACH)
+                                 ug_reach=ug_reach or belts.UG_REACH,
+                                 ground=belts.ore_ground(crew.w) if hasattr(crew, "w") else None)
         if steps:
             return steps
     return None

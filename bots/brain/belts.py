@@ -54,6 +54,20 @@ AXIS = {"north": "ns", "south": "ns", "east": "ew", "west": "ew"}
 # reach alone now gets its trunk goal queued by itself (assess: far-link alerts), with no length cap of its own.
 LINK_REACH = 220
 LINK_ROUTE_MAX = 300
+# Ore patches are for drills. A belt on an ore tile costs this many tiles more, so a route goes round a patch's
+# edge unless the way round is over ORE_BELT_COST times longer than the stretch it saves, and where it must cross,
+# it does so underground (only the two ends on ore). Run 20261130-103306: links ran straight through the iron
+# patch near the base and cut its free ground into pieces no mine fits.
+ORE_BELT_COST = 2.0
+
+
+def ore_ground(w, keep: set = frozenset()) -> set:
+    """The ore tiles a belt should keep off: every known ore tile but `keep` (a mine's own ground: its collector
+    and the first steps off its patch cost nothing extra)."""
+    out: set = set()
+    for tiles in (getattr(w, "resources", None) or {}).values():
+        out |= {(int(t[0]), int(t[1])) for t in tiles}
+    return out - set(keep) if keep else out
 
 
 def route_len(steps: list[tuple]) -> int:
@@ -90,14 +104,27 @@ def _add(t: Tile, d: str, k: int = 1) -> Tile:
 
 def route_belt(free, start, approach: Tile, end: Tile, avoid: set[Tile] = frozenset(),
                underground: bool = True, margin: int = 30, limit: int = 300_000,
-               soft: dict | None = None, ug_block: dict | None = None, ug_reach: int = UG_REACH) -> list[tuple] | None:
+               soft: dict | None = None, ug_block: dict | None = None, ug_reach: int = UG_REACH,
+               ground: set | None = None) -> list[tuple] | None:
     """Belts from `start` to `approach`, arriving headed for `end`, then the end tile. free(t): may a belt go on t.
     None when no route exists inside the search box.
 
     start: one tile, or {tile: cost} for several possible starts (the route begins at whichever is cheapest
     overall; its first step's tile says which). soft: {tile: extra cost} for tiles that are taken but may be
     cleared for this belt (another link's belts the caller is willing to rip up and lay again elsewhere).
-    ug_block: ug_cover() of the undergrounds already standing: no new pair spans or touches one on its axis."""
+    ug_block: ug_cover() of the undergrounds already standing: no new pair spans or touches one on its axis.
+    ground: ore tiles (ore_ground): a belt on one costs ORE_BELT_COST more, so a route goes round a patch unless the
+    way round is that many times longer, and crosses it underground where it must (the ground an underground pair
+    spans costs nothing). No route that way: the same search without the extra cost."""
+    if ground:
+        steps = _route(free, start, approach, end, avoid, underground, margin, limit, soft, ug_block, ug_reach,
+                       ground)
+        if steps is not None:
+            return steps
+    return _route(free, start, approach, end, avoid, underground, margin, limit, soft, ug_block, ug_reach, None)
+
+
+def _route(free, start, approach, end, avoid, underground, margin, limit, soft, ug_block, ug_reach, ground):
     goal_dir = next((d for d, v in VEC.items() if v == (end[0] - approach[0], end[1] - approach[1])), None)
     soft = soft or {}
     starts = {start: 0.0} if isinstance(start, tuple) else dict(start)
@@ -109,7 +136,8 @@ def route_belt(free, start, approach: Tile, end: Tile, avoid: set[Tile] = frozen
     x0, x1 = min(xs) - margin, max(xs) + margin
     y0, y1 = min(ys) - margin, max(ys) + margin
     inside = lambda t: x0 <= t[0] <= x1 and y0 <= t[1] <= y1
-    extra = lambda t: soft.get(t, 0.0)
+    ground = ground or frozenset()
+    extra = lambda t: soft.get(t, 0.0) + (ORE_BELT_COST if t in ground else 0.0)
 
     def h(t: Tile) -> float:
         return abs(t[0] - approach[0]) + abs(t[1] - approach[1])

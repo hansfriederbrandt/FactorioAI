@@ -5656,7 +5656,8 @@ class Crew:
             if not opts:
                 return None
             steps = belts.route_belt(free, opts, appr, end, avoid=others, underground=ug, margin=margin, soft=soft,
-                                     ug_block=self.ug_cover() if ug else None)
+                                     ug_block=self.ug_cover() if ug else None,
+                                     ground=belts.ore_ground(self.w))   # round the ore patches where it can
             if not steps:
                 return None
             if reach and belts.route_len(steps) > belts.LINK_ROUTE_MAX:

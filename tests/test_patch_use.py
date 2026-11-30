@@ -86,3 +86,24 @@ def test_raw_ore_into_chests_and_other_errors_get_no_field():
         c.build({"do": "build", "module": "electric_mine", "resource": "iron-ore", "count": 4})
     except BuildError as exc:
         assert "dense field" not in str(exc)
+
+
+def test_a_belt_goes_round_an_ore_patch_unless_the_way_round_is_much_longer():
+    from brain import belts
+    patch = {(x, y) for x in range(10, 20) for y in range(-3, 4)}          # 10 wide, 7 tall, across the way
+    free = lambda t: True
+    straight = belts.route_belt(free, (0, 0), (29, 0), (30, 0), underground=False)
+    assert set(belts.tiles_of(straight)) & patch                            # no ore cost: straight through
+    round_ = belts.route_belt(free, (0, 0), (29, 0), (30, 0), underground=False, ground=patch)
+    assert not set(belts.tiles_of(round_)) & patch                          # 8 tiles more beats 10 on ore
+    wide = {(x, y) for x in range(10, 20) for y in range(-60, 61)}         # the way round: 120+ tiles more
+    across = belts.route_belt(free, (0, 0), (29, 0), (30, 0), underground=True, margin=80, ground=wide)
+    on_ore = [t for t in belts.tiles_of(across) if t in wide]
+    assert across and len(on_ore) <= 4                                      # across it, underground: ends only
+
+
+def test_no_route_off_the_ore_falls_back_to_the_plain_search():
+    from brain import belts
+    patch = {(x, y) for x in range(-5, 40) for y in range(-5, 6)}           # everything around is ore
+    steps = belts.route_belt(lambda t: abs(t[1]) <= 1, (0, 0), (29, 0), (30, 0), underground=False, ground=patch)
+    assert steps is not None
