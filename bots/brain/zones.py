@@ -1617,9 +1617,52 @@ def labs_slot_design(w) -> SlotBuild | None:
         return None
     taken = {t for t in d.tiles() if w.blocked(t) and t not in w.movable}
     if taken:
-        w.log(f"[zones] labs slot {block.slot.id} lost {len(taken)} tiles: free-form instead")
+        # never free-form: the slot is cleared (ResearchStation.build raises SlotBlocked, the crew takes up what it
+        # safely can and builds again; the deciders see the rest). Run 20261130-103306: "labs slot science-0 lost 6
+        # tiles: free-form instead", eight times, and the labs stood outside the zone
+        w.labs_blocked = (block.slot.id, taken)
         return None
+    w.labs_blocked = None
     return d
+
+
+def planned_labs_slot(base) -> str | None:
+    """The slot an open segment plans its labs in, built or not, reworked or not (None: no floorplan labs)."""
+    z = getattr(base, "zones", None)
+    if z is None:
+        try:
+            from .modules import MODULES
+            z = MODULES["factory"].zones           # attach() sets it for the live crew
+        except Exception:  # noqa: BLE001
+            z = None
+    if z is None:
+        return None
+    try:
+        if not ENABLED or not z.reserved or not z.opened:
+            return None
+        for n in z.live():
+            for b in z.segment(n).blocks:
+                if b.spec.kind == "labs" and b.ok and not b.growth:
+                    return b.slot.id
+    except Exception:  # noqa: BLE001 - no plan at hand: no refusal
+        return None
+    return None
+
+
+def slot_blockers(w, base, tiles) -> list:
+    """The sites standing on a slot's tiles (what took them), for clearing it instead of building elsewhere."""
+    tiles = set(tiles)
+    out = []
+    for s in getattr(base, "sites", []):
+        for name, x, y, d in s.entities:
+            try:
+                fp = set(w.footprint(name, x, y, d))
+            except Exception:  # noqa: BLE001
+                fp = {(math.floor(x), math.floor(y))}
+            if fp & tiles:
+                out.append(s)
+                break
+    return out
 
 
 def labs_slot_site(base):

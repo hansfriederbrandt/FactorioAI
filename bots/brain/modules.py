@@ -27,6 +27,17 @@ from fab.grid import Grid
 from . import design_memory
 from .world import BuildError, FreeWorld
 
+
+class SlotBlocked(BuildError):
+    """A floorplan slot that must hold this build has buildings on its ground. Labs and science never go
+    free-form for it: the crew takes up what it safely can there and builds again (Crew._clear_slot), and the
+    deciders see the rest in the error."""
+
+    def __init__(self, slot: str, tiles, what: str):
+        self.slot, self.tiles, self.what = slot, set(tiles), what
+        super().__init__(f"{what} must go into floorplan slot {slot}, and {len(self.tiles)} of its tiles are taken: "
+                         "clear what stands there (it stands on reserved floorplan ground)")
+
 Tile = tuple[int, int]
 
 
@@ -867,7 +878,14 @@ class ResearchStation(Module):
         from . import zones as zmod
         site = zmod.labs_slot_site(base)
         if site is None:
-            return None
+            # the floorplan plans its labs (unbuilt, or being reworked for a new era): they go into its slot, never
+            # elsewhere meanwhile. Run 20261130-103306, minute ~320: segment 2 reworked labs#0, the slot's rebuild
+            # stopped half-way, and labs went up outside the zone over and over
+            slot = zmod.planned_labs_slot(base)
+            if slot is None:
+                return None
+            return (f"the floorplan's labs go into slot {slot} (a research_station goal builds them there, fed by "
+                    "the bus): no labs elsewhere. If that slot is blocked, clear what stands on it")
         # what really holds research back: a science factory that makes nothing (run 20261127-101219: green at
         # 0/min behind a jammed circuit slot, and the deciders answered with research stations over and over)
         idle = [f"site {s.id} ({s.params.get('item')})" for s in base.of("factory")
@@ -909,6 +927,10 @@ class ResearchStation(Module):
         d = zmod.labs_slot_design(w)
         if d is not None:                     # an open segment's science slot: Atlas's labs block, fed by the bus
             return zmod.build_labs_slot(w, d)
+        blocked = getattr(w, "labs_blocked", None)
+        if blocked:
+            slot, taken = blocked
+            raise SlotBlocked(slot, taken, "the labs")
         why = self.slot_labs_refusal(base)
         if why:
             raise BuildError(why)
@@ -1049,6 +1071,10 @@ class Factory(Module):
             return None
         taken = {t for t in d.tiles() if w.blocked(t) and t not in w.movable}
         if taken:
+            if str(p["item"]).endswith("science-pack"):
+                # science goes into its slot, onto the bus the labs take from: the slot is cleared, never left
+                # (run 20261130-103306: science and labs ended up outside the zone)
+                raise SlotBlocked(block.slot.id, taken, p["item"])
             w.log(f"[zones] slot {block.slot.id} for {p['item']} lost {len(taken)} tiles: free-form instead")
             return None
         w.log(f"[zones] {p['item']} goes into segment slot {block.slot.id} ({block.key}, "

@@ -1712,7 +1712,43 @@ class Crew:
             finally:
                 self._in_row_field = False
 
+    SLOT_CLEARABLE = ("labs", "research_station")   # storage chests are movable already (make_way)
+
     def build(self, goal: dict) -> str:
+        """Build a module (_build_one); a floorplan slot it must go into that has buildings on it is cleared of what
+        may safely come up, and the build tried once more (SlotBlocked)."""
+        from .modules import SlotBlocked
+        try:
+            return self._build_one(goal)
+        except SlotBlocked as exc:
+            if not self._clear_slot(exc):
+                raise
+            return self._build_one(goal)
+
+    def _clear_slot(self, exc) -> list:
+        """Take up what stands on a slot's tiles when it is a leftover there: the remains of a build that stopped
+        half-way, labs outside the floorplan's own. Anything else is
+        left for the deciders, named in the log. Returns the removed site ids. Run 20261130-103306: the labs slot's
+        rebuild stopped half-way (site 66) and every retry found its ground taken and built the labs elsewhere."""
+        from . import zones as zmod
+        sites = zmod.slot_blockers(self.w, self.base, exc.tiles)
+        gone, kept = [], []
+        for s in sites:
+            ok = s.kind.startswith("unfinished") or (s.kind in self.SLOT_CLEARABLE
+                                                     and not (s.params or {}).get("segment_block"))
+            if not ok:
+                kept.append(f"site {s.id} ({s.kind})")
+                continue
+            try:
+                self.remove(s.id, force=True, keep_poles=False)
+                gone.append(s.id)
+            except BuildError as e:
+                kept.append(f"site {s.id} ({s.kind}: {str(e)[:60]})")
+        self.log(f"[zones] slot {exc.slot} for {exc.what}: cleared site(s) {gone or 'none'}"
+                 + (f"; still on it: {', '.join(kept)} (the deciders' call)" if kept else ""))
+        return gone
+
+    def _build_one(self, goal: dict) -> str:
         """Build a module. A belt factory whose layout fits nowhere as one block is split: its biggest made-here
         intermediate gets a factory of its own (built first by _intermediates_first) and this one takes it by
         belt, up to SPLIT_MAX times. Run 20261124-120854: advanced circuits from plates (4 circuit and 6
