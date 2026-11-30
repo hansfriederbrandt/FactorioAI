@@ -34,7 +34,8 @@ FRONTIER_MODULES = {"pumpjack", "workshop", "silo", "factory", "research_station
 NEUTRAL_KINDS = {"poles", "storage"}           # nothing to sustain
 # frontier aging: the plan never waits longer than this behind fixes and the close-out (see next_goal)
 PLAN_STARVE_MIN = 8.0          # progress first: upkeep gets a few minutes, then the plan goes (was 20)
-QUICK_FIX_DOS = ("feed", "connect")            # rule-floor fuel/power fixes (seconds each): still before an aged goal
+OVERSEER_HOLD_MIN = 30.0       # the overseer's orders hold the plan back this long before aging lets it through
+QUICK_FIX_DOS = ("feed", "connect")          # rule-floor fuel/power fixes (seconds each): still before an aged goal
 NO_RESET_DOS = ("wait", "research")            # plan goals that take no crew time: they do not end the wait
 # plan goals of a minute or less: they neither end the wait nor take an aged turn (run 20261125-214645: 5 of 11
 # aged turns went to feeds, removes and links, and the plan's real next build waited 13 minutes each time)
@@ -551,7 +552,12 @@ def next_goal(crew, goals: list[dict], now: float) -> tuple[dict, str, float]:
     if crew.urgent or crew.closeout_queue:
         if real and getattr(crew, "plan_starved_since", None) is None:
             crew.plan_starved_since = now
-        if real and waited >= PLAN_STARVE_MIN:
+        # the overseer's own orders are not aged out by the plan it put them in front of: they go first up to
+        # OVERSEER_HOLD_MIN (run 20261130-150303: it paused the AMP-2 research goal for its gear-block rebuild,
+        # and aging put the paused goal straight back in front, building the blue chain while red and green
+        # stood dead for 25 more minutes)
+        held = any(str(g.get("reflex", "")).startswith("overseer:") for g in crew.urgent)
+        if real and waited >= (OVERSEER_HOLD_MIN if held else PLAN_STARVE_MIN):
             quick = next((i for i, g in enumerate(crew.urgent) if str(g.get("reflex", "")).startswith("rules:")
                           and g.get("do") in QUICK_FIX_DOS), None)
             if quick is not None:

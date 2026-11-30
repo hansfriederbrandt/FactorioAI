@@ -922,6 +922,7 @@ def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> l
             drop = False                                # its work is kept: paused and resumed after the orders
             changed.append(f"not dropped ({ran:.1f} min of work in it): paused instead")
         crew.request_pause(tag, force=True, drop=drop)
+        crew.plan_starved_since = None                  # its orders first: the plan's wait starts over after them
         changed.append("drop the goal in hand" if crew.drop_current else "pause the goal in hand")
         if crew.drop_current:                           # no other decider queues it again for a while
             from .agenda import agenda_of
