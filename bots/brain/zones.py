@@ -2587,8 +2587,11 @@ def bus_audit(crew) -> list[str]:
                 if (p.get("io") == "in") != starving and not (starving and backed):
                     continue                             # starving: its inputs; backed up: its output
                 c = tuple(p["tile"])
-                near = [st for nm, job in jobs.items() if nm == "bus:poles" or nm.split(":", 1)[1] in laid
-                        for st in job if math.dist((st.x, st.y), c) <= BUS_AUDIT_REACH]
+                # the port item's whole line (the hole that starved gear block 23 stood 17 tiles upstream of
+                # its port, just past the old 16-tile look), the poles near the port
+                near = [st for nm, job in jobs.items()
+                        if (nm == f"bus:{p['item']}" and p["item"] in laid) or nm == "bus:poles"
+                        for st in job if nm != "bus:poles" or math.dist((st.x, st.y), c) <= BUS_AUDIT_REACH]
                 if not near:
                     continue
                 try:
