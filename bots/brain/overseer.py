@@ -109,7 +109,9 @@ fed and running at the rate the research wants; each of its inputs needs the sam
 to ore, coal, water and power. Walk those steps in order and check each one against the report. The first step
 that is broken while what it needs arrives is what you fix; a step that only waits for the one before it is not.
 "bottleneck" is one computed view of that walk (each pack's most short ingredient followed down); check it
-against the rest yourself.
+against the rest yourself. "science_frontier" is the next science pack no machine makes at its rate, every stage
+under it listed from the raw resources (crude oil, petroleum, plates) up to the pack, with what the era wants, what
+is made, which sites make it and what is short: the first short stage holds back everything after it.
 Look hard at, among others:
 - machines that stand still, and the real cause behind them. "machines" gives every site's buildings by name and
   state: electric drills "waiting_for_space_in_destination" behind stone furnaces with "no_fuel" are a coal
@@ -401,6 +403,90 @@ def bottleneck_chain(crew) -> dict:
                                            "nothing while it is short"} if root else {})}
 
 
+# ------------------------------------------------------------------ the science frontier, stage by stage
+# Every run stalled at blue science with three deciders each guessing from a large report (docs/blue-science-
+# stall-analysis.md, bottleneck 6). The frontier chain is one shared picture: the first science pack whose recipe
+# is in but which no machine makes at its rate, and every stage under it from the raw resources up (fluids
+# included: crude oil, petroleum, sulfur, plastic...), each with what the era wants, what is made, who makes it and
+# what is short. Information only: the deciders choose what to do about it.
+FRONTIER_PACKS = ("automation-science-pack", "logistic-science-pack", "chemical-science-pack",
+                  "production-science-pack", "utility-science-pack")
+PACK_ERA = {"automation-science-pack": 1, "logistic-science-pack": 1, "chemical-science-pack": 2,
+            "production-science-pack": 3, "utility-science-pack": 4}
+FRONTIER_STAGES = 14
+
+
+def science_frontier(crew) -> dict | None:
+    """The frontier pack and its stages, raw resources first (None: every unlocked pack is made at its rate)."""
+    from .roadmap import SCIENCE_RATE
+    kn = crew.kn
+    stats = getattr(crew.w, "stats", None) or {}
+    items = dict(stats.get("items") or {})
+    items.update(stats.get("fluids") or {})
+    unlocked = set(getattr(kn, "unlocked", ()) or ())
+
+    def made(item: str) -> float:
+        return float((items.get(item) or {}).get("made_per_min") or 0.0)
+
+    pack = next((p for p in FRONTIER_PACKS if p in unlocked and made(p) < 0.9 * SCIENCE_RATE.get(p, 10)), None)
+    if pack is None:
+        return None
+    try:
+        from . import zones
+        flows, _ = zones.era_blocks(PACK_ERA[pack], zones.kit_for(crew.w))
+        want = {i: f.per_s * 60 for i, f in flows.items() if not str(i).startswith("oil:")}
+    except Exception:  # noqa: BLE001 - no plan for the era: stages without targets
+        want = {}
+
+    def ingredients(item: str) -> list[str]:
+        if item in RAW_OF:
+            return [RAW_OF[item]]
+        r = kn.recipe_for(item, unlocked_only=False)
+        rec = kn.recipes.get(r) if r else None
+        return [i["name"] for i in (rec or {}).get("ingredients", [])]
+
+    depth: dict[str, int] = {pack: 0}
+    todo = [pack]
+    while todo:
+        item = todo.pop(0)
+        if depth[item] >= CHAIN_DEPTH + 2:
+            continue
+        for i in ingredients(item):
+            if i not in depth and i != "water":
+                depth[i] = depth[item] + 1
+                todo.append(i)
+    makers: dict[str, list] = {}
+    for s in getattr(crew.base, "sites", []):
+        p = s.params or {}
+        for it in [p.get("item")] + list(p.get("items") or []):
+            if it:
+                makers.setdefault(it, []).append(s.id)
+    stages = []
+    for item in sorted(depth, key=lambda i: (-depth[i], i)):
+        target = round(want.get(item, 0.0), 1)
+        got = round(made(item), 1)
+        row = {"item": item, "made_per_min": got}
+        if target:
+            row["era_wants_per_min"] = target
+        if makers.get(item):
+            row["made_by_sites"] = makers[item][:4]
+        why = short_of(crew, item)
+        if not why and target and got < 0.9 * target:
+            why = f"made {got:.0f}/min of {target:.0f}" if got else "nothing makes it yet"
+        if why:
+            row["short"] = why
+        stages.append(row)
+    first = next((s for s in stages if s.get("short")), None)
+    shown = stages[-FRONTIER_STAGES:]
+    if first is not None and first not in shown:
+        shown = [first] + shown[1:]          # the list is cut from the raw end: the first short stage stays in it
+    return {"pack": pack, "pack_per_min": round(made(pack), 1), "target_per_min": SCIENCE_RATE.get(pack, 10),
+            "stages": shown,
+            **({"first_short_stage": first["item"],
+                "hint": "the chain runs from the top of this list down to the pack: the first short stage holds "
+                        "back every stage after it"} if first else {})}
+
+
 def full_report(crew, base_report: dict, results: list[dict], previous: list[dict], extra: dict | None = None) -> dict:
     """Everything the bot knows, for the overseer. base_report: the strategist's own report."""
     w = crew.w
@@ -426,6 +512,10 @@ def full_report(crew, base_report: dict, results: list[dict], previous: list[dic
     except Exception as exc:  # noqa: BLE001
         neck = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
     try:
+        frontier = science_frontier(crew)
+    except Exception as exc:  # noqa: BLE001
+        frontier = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+    try:
         from .supply import mine_upgrades
         upgrades = mine_upgrades(crew)[:6]
     except Exception:  # noqa: BLE001
@@ -435,6 +525,7 @@ def full_report(crew, base_report: dict, results: list[dict], previous: list[dic
         "log_tail": list(getattr(crew, "log_tail", None) or [])[-LOG_LINES:],
         "rate_history": _rate_history(crew),
         "bottleneck": neck,
+        **({"science_frontier": frontier} if frontier else {}),
         "now": {"game_minute": round(w.now_tick() / 3600, 1), "doing": w.activity[:120],
                 "current_goal": ({"goal": _short(cur["goal"]), "minutes": round((w.now_tick() - cur["tick"]) / 3600, 1),
                                   "urgent": bool(cur.get("urgent")), "protected": bool(cur.get("aged")),

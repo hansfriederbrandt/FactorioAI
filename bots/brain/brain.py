@@ -197,6 +197,11 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
         neck = bottleneck_chain(crew)
     except Exception:  # noqa: BLE001 - stub crews in tests
         neck = None
+    try:                                         # the next science pack, stage by stage (overseer.science_frontier)
+        from .overseer import science_frontier
+        frontier = science_frontier(crew)
+    except Exception:  # noqa: BLE001 - stub crews in tests
+        frontier = None
     try:                                         # opening mines a dense field would beat (supply.mine_upgrades)
         from .supply import mine_upgrades
         upgrades = mine_upgrades(crew)[:4]
@@ -205,6 +210,7 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
     return {
         "agenda": shared,
         "bottleneck": neck,
+        **({"science_frontier": frontier} if frontier else {}),
         "mine_upgrades": upgrades,
         "zones": report_of(crew),
         **mall_view(crew),               # hand_crafted, mall, mall_wanted: construction items by hand or by mall
@@ -470,6 +476,9 @@ You never act yourself. A scripted crew carries out your goals at full speed: it
 and research), and builds the module. A foreman keeps everything fuelled and feeds the labs. The game keeps
 running while you think, so plan several steps ahead.
 
+"science_frontier": the next science pack no machine makes at its rate, every stage under it from the raw
+resources (crude oil, petroleum, plates) up to the pack, each with what the era wants, what is made, which sites
+make it and what is short. The first short stage holds back every stage after it: work on that one first.
 The floorplan (when the report has "zones"): the base grows along a main bus. A bus site carries plates from its
 head past reserved slots, and slot factories (sites with a "slot") take their inputs from the bus. When the bus
 runs short, the fix is plates into its head: a "trunk" into the bus site (always allowed) or a bigger smelter

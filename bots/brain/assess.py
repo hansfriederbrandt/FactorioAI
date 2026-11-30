@@ -1087,7 +1087,13 @@ def situation(crew, alerts: list[dict], doctrine: str = "") -> dict:
     rs = w.research or {}
     from .zones import report_of
     from .brain import mall_view
+    try:                                     # the next science pack, stage by stage (overseer.science_frontier)
+        from .overseer import science_frontier
+        frontier = science_frontier(crew)
+    except Exception:  # noqa: BLE001 - stub crews in tests
+        frontier = None
     return {
+        **({"science_frontier": frontier} if frontier else {}),
         "zones": report_of(crew),
         **mall_view(crew),               # hand_crafted, mall, mall_wanted (mall.report)
         "game_minute": round(w.now_tick() / 3600, 1),
@@ -1176,6 +1182,9 @@ build order; a scripted crew carries out one goal at a time, and goals can take 
 every minute or two, and at once when something new goes wrong. Your job is to keep the base running and moving
 at full speed: amend the plan as soon as a problem appears, not when the current goal happens to end.
 
+"science_frontier": the next science pack no machine makes at its rate, every stage under it from the raw
+resources (crude oil, petroleum, plates) up to the pack, each with what the era wants, what is made, which sites
+make it and what is short. The first short stage holds back every stage after it: work on that one first.
 The floorplan (when the report has "zones"): the base grows along a main bus. A bus site carries plates from its
 head past reserved slots, and slot factories (sites with a "slot") take their inputs from the bus. When the bus
 runs short, the fix is plates into its head: a "trunk" into the bus site (always allowed) or a bigger smelter
