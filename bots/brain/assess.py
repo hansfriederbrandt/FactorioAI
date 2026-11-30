@@ -984,6 +984,12 @@ def detect(crew) -> list[dict]:
         from . import gaps
         for note in gaps.audit(crew):
             crew.w.log(f"[gaps] {note}")
+        try:                                     # holes in the floorplan's bus (zones.bus_audit), from the plan
+            from .zones import bus_audit
+            for note in bus_audit(crew):
+                crew.w.log(f"[gaps] {note}")
+        except Exception as exc:  # noqa: BLE001
+            crew.w.log(f"[gaps] bus audit skipped: {type(exc).__name__}: {str(exc)[:100]}")
         out.extend(gaps.alerts(crew))
     except Exception:  # noqa: BLE001 - a stub crew in a test, or a failed look: no verdict this time
         pass

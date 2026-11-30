@@ -2542,6 +2542,77 @@ def grow_slot(crew, z, item: str, why: str = "") -> str | None:
     raise BuildError(f"every {item} slot factory has its slot full and the fastest machines unlocked")
 
 
+BUS_AUDIT_MIN = 10.0      # game minutes between two looks at the bus around the same slot factory
+BUS_AUDIT_REACH = 16      # tiles round a slot block's port whose planned bus pieces one look checks
+
+
+def bus_audit(crew) -> list[str]:
+    """A slot factory that starves (or whose output backs up) while its ports count as fed: one look at the ground
+    round its ports, and every bus piece the plan puts there that is not on the ground is a gap (gaps.record on the
+    bus site; the rule floor's gap alert orders the repair). The plan says exactly which piece goes on which tile,
+    so nothing is guessed (the general belt-hole audit skips the floorplan: a guessed bridge once joined iron into
+    cable). Run 20261130-150303: viewers saw a hole in the bus's iron line to the gear factory; its port counted as
+    fed, red science starved for gears, and no part of the bot saw it."""
+    z = getattr(crew, "zones", None)
+    if not ENABLED or z is None or not getattr(z, "opened", None):
+        return []
+    from .gaps import WAITING, _look, record
+    now = crew._minute() if hasattr(crew, "_minute") else 0.0
+    seen = z.__dict__.setdefault("bus_audit_at", {})
+    notes = []
+    for s in list(crew.base.sites):
+        key = (s.params or {}).get("segment_block")
+        h = s.health or {}
+        total = sum(h.values())
+        if not key or not total:
+            continue
+        starving = sum(h.get(k, 0) for k in WAITING) >= 0.5 * total
+        backed = (h.get("full_output", 0) + h.get("waiting_for_space_in_destination", 0)) >= 0.5 * total
+        ports = [pt for pt in s.params.get("ports", []) if pt.get("item")]
+        if not (starving or backed) or (starving and not all(pt.get("fed") for pt in ports)):
+            continue                                     # an unfed port: the link step's job, not a hole
+        if now - seen.get(s.id, -1e9) < BUS_AUDIT_MIN:
+            continue
+        seen[s.id] = now
+        blk = z.block_by_key(key)
+        if blk is None:
+            continue
+        for n in z.live():
+            bsite = bus_site(crew, n)
+            if bsite is None:
+                continue
+            laid = set(bsite.params.get("laid") or [])
+            jobs = z.segment(n).jobs()
+            for p in blk.ports or []:
+                if (p.get("io") == "in") != starving and not (starving and backed):
+                    continue                             # starving: its inputs; backed up: its output
+                c = tuple(p["tile"])
+                near = [st for nm, job in jobs.items() if nm == "bus:poles" or nm.split(":", 1)[1] in laid
+                        for st in job if math.dist((st.x, st.y), c) <= BUS_AUDIT_REACH]
+                if not near:
+                    continue
+                try:
+                    ents = _look(crew, [(math.floor(st.x), math.floor(st.y)) for st in near])
+                except Exception:  # noqa: BLE001 - out of sight from here: the next pass looks again
+                    seen.pop(s.id, None)
+                    continue
+                have = {(e.get("name"), round(float(e["x"]) * 2) / 2, round(float(e["y"]) * 2) / 2)
+                        for e in ents if "x" in e and "y" in e}
+                missing = [st for st in near if (st.name, round(st.x * 2) / 2, round(st.y * 2) / 2) not in have]
+                if not missing:
+                    continue
+                gaps = [{"name": st.name, "x": st.x, "y": st.y, "dir": st.direction, "tries": 0,
+                         "why": f"missing on the ground near {key}'s {p['item']} port (bus audit)",
+                         **({"type": st.belt_type} if getattr(st, "belt_type", None) else {}),
+                         **({"recipe": st.recipe} if getattr(st, "recipe", None) else {})} for st in missing]
+                new = record(bsite, gaps)
+                if new:
+                    notes.append(f"segment {n}'s bus: {new} planned piece(s) missing near site {s.id}'s "
+                                 f"{p['item']} port ({'starving' if starving else 'output backed up'}): queued "
+                                 "for repair")
+    return notes
+
+
 def replan_breaks(crew, z, old: int, seg) -> list[str]:
     """What taking segment `old` over with `seg` would tear up: built blocks whose design or slot changes (or that
     it drops) and laid bus pieces its plan no longer has. [] when it only adds beside what stands."""
