@@ -48,6 +48,14 @@ To run with the scripted strategist instead of an AI strategist:
 python .\start_bot_no_ai.py --game-minutes 90 --watchdog-check-minutes 10
 ```
 
+All three launchers (`start_bot.py`, `start_bot_no_ai.py`, and `start_bot_atlas.py`) accept
+`--specwaittime SECONDS` (default `120`; use `0` to start without waiting for a spectator) and
+`--gamespeed SPEED` (default `2`; allowed range `0.25` to `8`). For example:
+
+```powershell
+python .\start_bot_no_ai.py --specwaittime 0 --gamespeed 3
+```
+
 The watchdog uses Copilot reviews when its interval is positive. Set `--watchdog-check-minutes 0` to disable and
 stop the watchdog as well, so no Copilot reviews run.
 

@@ -29,6 +29,9 @@ packages = ["arena"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+log_file = "tests/test.log"
+log_file_level = "DEBUG"
+log_file_format = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 markers = [
     "factorio: needs a real Factorio server in Docker (run with ARENA_FACTORIO=1)",
 ]

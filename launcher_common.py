@@ -53,15 +53,17 @@ def reexec_with_system_python() -> str:
     return executable
 
 
-def require_python_dependencies(executable: str) -> None:
+def require_python_dependencies(executable: str, require_copilot: bool = True) -> None:
+    imports = "import fastapi, yaml, httpx" + (", copilot" if require_copilot else "")
     result = subprocess.run(
-        [executable, "-c", "import fastapi, yaml, httpx, copilot"],
+        [executable, "-c", imports],
         capture_output=True,
         text=True,
         check=False,
     )
     if result.returncode:
-        fail('Python dependencies are missing. Install them with: python -m pip install --user -e ".[copilot]"')
+        extra = '.[copilot]' if require_copilot else '.'
+        fail(f'Python dependencies are missing. Install them with: python -m pip install --user -e "{extra}"')
 
 
 def _copilot_auth_check(executable: str) -> None:
@@ -110,13 +112,12 @@ def _run_docker(docker: str, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run([docker, *args], cwd=ROOT, capture_output=True, text=True, check=False)
 
 
-def check_launch_requirements(atlas: bool = False) -> tuple[str, str]:
+def check_launch_requirements(atlas: bool = False, require_copilot: bool = True) -> tuple[str, str]:
     issues: list[str] = []
     docker = shutil.which("docker")
-    copilot = shutil.which("copilot")
     if not docker:
         issues.append("Docker CLI not found. Start Docker Desktop and open a new terminal.")
-    if not copilot:
+    if require_copilot and not shutil.which("copilot"):
         issues.append("GitHub Copilot CLI not found. Install it, sign in with 'copilot', and retry.")
 
     whitelist_path = ROOT / "docker" / "config" / "server-whitelist.json"
@@ -149,7 +150,7 @@ def check_launch_requirements(atlas: bool = False) -> tuple[str, str]:
     executable = system_python_executable()
     print(f"System Python: {executable}")
     print("Checking global Python dependencies...")
-    require_python_dependencies(executable)
+    require_python_dependencies(executable, require_copilot=require_copilot)
 
     print("Checking the Factorio image...")
     inspected = _run_docker(docker, "image", "inspect", FACTORIO_IMAGE, "--format", "{{.Id}}")
@@ -159,8 +160,9 @@ def check_launch_requirements(atlas: bool = False) -> tuple[str, str]:
         if pulled.returncode:
             fail("Could not download the Factorio Docker image.\n" + (pulled.stdout + pulled.stderr).strip())
 
-    print("Checking GitHub Copilot authentication...")
-    _copilot_auth_check(executable)
+    if require_copilot:
+        print("Checking GitHub Copilot authentication...")
+        _copilot_auth_check(executable)
     return executable, docker
 
 

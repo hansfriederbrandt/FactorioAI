@@ -1,4 +1,9 @@
 """Launch the hosted Factorio Atlas bot and its persistent watchdog."""
+# Options:
+#   --specwaittime SECONDS (default 120; 0 skips spectator wait)
+#   --gamespeed SPEED (default 2; valid range 0.25-8)
+#   --game-minutes MINUTES / --game-length-minutes (default 60; range 1-10080)
+#   --watchdog-check-minutes MINUTES / --watchdog-interval-minutes (default 20; range 1-1440)
 from __future__ import annotations
 
 import argparse
@@ -33,8 +38,35 @@ def _bounded_float(label: str, minimum: float, maximum: float):
     return parse
 
 
+def _non_negative_int(label: str):
+    def parse(value: str) -> int:
+        try:
+            result = int(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"{label} must be an integer") from exc
+        if result < 0:
+            raise argparse.ArgumentTypeError(f"{label} must be non-negative")
+        return result
+
+    return parse
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--specwaittime",
+        type=_non_negative_int("Spectator wait time"),
+        default=SPECTATOR_WAIT_SECONDS,
+        metavar="SECONDS",
+        help=f"seconds to wait for a spectator before the bot plays (default: {SPECTATOR_WAIT_SECONDS}; 0 disables waiting)",
+    )
+    parser.add_argument(
+        "--gamespeed",
+        type=_bounded_float("Game speed", 0.25, 8),
+        default=CLOCK_SPEED,
+        metavar="SPEED",
+        help=f"Factorio game speed from 0.25 to 8 (default: {CLOCK_SPEED})",
+    )
     parser.add_argument(
         "--game-minutes",
         "--game-length-minutes",
@@ -52,14 +84,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run_arguments(game_minutes: float) -> list[str]:
+def run_arguments(
+    game_minutes: float,
+    specwaittime: int = SPECTATOR_WAIT_SECONDS,
+    gamespeed: float = CLOCK_SPEED,
+) -> list[str]:
     return [
         "-m", "arena.cli", "local-run",
         "--backend", "factorio",
         "--task", TASK,
-        "--clock-speed", str(CLOCK_SPEED),
+        "--clock-speed", format(gamespeed, "g"),
         "--bot", "atlas",
-        "--watch", str(SPECTATOR_WAIT_SECONDS),
+        "--watch", str(specwaittime),
         "--game-minutes", format(game_minutes, "g"),
         "--monitor", str(MONITOR_PORT),
     ]
@@ -70,8 +106,8 @@ def main(argv: list[str] | None = None) -> int:
     reexec_with_system_python()
     executable, _ = check_launch_requirements(atlas=True)
     print("Starting the Factorio server and standalone Atlas bot.")
-    print(f"The game will wait up to {SPECTATOR_WAIT_SECONDS} seconds for a spectator.")
-    print(f"Game speed: {CLOCK_SPEED}x")
+    print(f"The game will wait up to {args.specwaittime} seconds for a spectator.")
+    print(f"Game speed: {args.gamespeed:g}x")
     print(f"Game length: {args.game_minutes:g} game minutes")
     print(f"Watchdog review interval: {args.watchdog_check_minutes} minutes")
     print("Connect in Factorio 2.1.24: Multiplayer > Connect > 127.0.0.1:34300")
@@ -83,7 +119,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     monitor_url = f"http://127.0.0.1:{MONITOR_PORT}"
-    process = make_run_process(executable, run_arguments(args.game_minutes))
+    process = make_run_process(
+        executable,
+        run_arguments(args.game_minutes, args.specwaittime, args.gamespeed),
+    )
     try:
         wait_for_monitor(process, monitor_url)
         exit_code = process.wait()

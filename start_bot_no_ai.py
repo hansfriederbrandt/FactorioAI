@@ -1,0 +1,154 @@
+"""Launch the hosted Factorio brain with its scripted strategist."""
+# Options:
+#   --specwaittime SECONDS (default 120; 0 skips spectator wait)
+#   --gamespeed SPEED (default 2; valid range 0.25-8)
+#   --game-minutes MINUTES / --game-length-minutes (default 60; range 1-10080)
+#   --watchdog-check-minutes MINUTES / --watchdog-interval-minutes (default 20; range 0-1440; 0 disables watchdog)
+from __future__ import annotations
+
+import argparse
+import math
+import subprocess
+import sys
+
+from launcher_common import (
+    check_launch_requirements,
+    make_run_process,
+    reexec_with_system_python,
+    start_watchdog,
+    wait_for_monitor,
+)
+from stop_watchdog import stop_watchdog
+
+MONITOR_PORT = 8730
+TASK = "freeplay-open"
+CLOCK_SPEED = 2
+SPECTATOR_WAIT_SECONDS = 120
+
+
+def _bounded_float(label: str, minimum: float, maximum: float):
+    def parse(value: str) -> float:
+        try:
+            result = float(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"{label} must be a number") from exc
+        if not math.isfinite(result) or not minimum <= result <= maximum:
+            raise argparse.ArgumentTypeError(f"{label} must be between {minimum:g} and {maximum:g}")
+        return result
+
+    return parse
+
+
+def _non_negative_int(label: str):
+    def parse(value: str) -> int:
+        try:
+            result = int(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"{label} must be an integer") from exc
+        if result < 0:
+            raise argparse.ArgumentTypeError(f"{label} must be non-negative")
+        return result
+
+    return parse
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--specwaittime",
+        type=_non_negative_int("Spectator wait time"),
+        default=SPECTATOR_WAIT_SECONDS,
+        metavar="SECONDS",
+        help=f"seconds to wait for a spectator before the bot plays (default: {SPECTATOR_WAIT_SECONDS}; 0 disables waiting)",
+    )
+    parser.add_argument(
+        "--gamespeed",
+        type=_bounded_float("Game speed", 0.25, 8),
+        default=CLOCK_SPEED,
+        metavar="SPEED",
+        help=f"Factorio game speed from 0.25 to 8 (default: {CLOCK_SPEED})",
+    )
+    parser.add_argument(
+        "--game-minutes",
+        "--game-length-minutes",
+        dest="game_minutes",
+        type=_bounded_float("Game minutes", 1, 10080),
+        default=60,
+    )
+    parser.add_argument(
+        "--watchdog-check-minutes",
+        "--watchdog-interval-minutes",
+        dest="watchdog_check_minutes",
+        type=_bounded_float("Watchdog interval", 0, 1440),
+        default=20,
+        help="minutes between Copilot watchdog reviews (0 disables and stops the watchdog)",
+    )
+    return parser
+
+
+def run_arguments(
+    game_minutes: float,
+    specwaittime: int = SPECTATOR_WAIT_SECONDS,
+    gamespeed: float = CLOCK_SPEED,
+) -> list[str]:
+    return [
+        "-m", "arena.cli", "local-run",
+        "--backend", "factorio",
+        "--task", TASK,
+        "--clock-speed", format(gamespeed, "g"),
+        "--bot", "brain",
+        "--strategist", "scripted",
+        "--watch", str(specwaittime),
+        "--game-minutes", format(game_minutes, "g"),
+        "--monitor", str(MONITOR_PORT),
+    ]
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    reexec_with_system_python()
+    executable, _ = check_launch_requirements(require_copilot=args.watchdog_check_minutes > 0)
+    print(f"Starting the Factorio server and scripted brain; waiting up to {args.specwaittime} seconds for a spectator.")
+    print(f"Game speed: {args.gamespeed:g}x")
+    print(f"Game length: {args.game_minutes:g} game minutes")
+    if args.watchdog_check_minutes > 0:
+        print(f"Copilot watchdog review interval: {args.watchdog_check_minutes:g} minutes")
+    else:
+        print("Watchdog disabled; no Copilot reviews will run.")
+    print("Connect in Factorio 2.1.24: Multiplayer > Connect > 127.0.0.1:34300")
+    print("In game, enter /cam on in chat to spectate.")
+
+    try:
+        if args.watchdog_check_minutes > 0:
+            start_watchdog(executable, args.watchdog_check_minutes)
+        else:
+            stop_watchdog()
+    except (OSError, RuntimeError) as exc:
+        action = "start" if args.watchdog_check_minutes > 0 else "stop"
+        print(f"Could not {action} the watchdog: {exc}", file=sys.stderr)
+        return 1
+
+    monitor_url = f"http://127.0.0.1:{MONITOR_PORT}"
+    process = make_run_process(
+        executable,
+        run_arguments(args.game_minutes, args.specwaittime, args.gamespeed),
+    )
+    try:
+        wait_for_monitor(process, monitor_url)
+        exit_code = process.wait()
+    except KeyboardInterrupt:
+        print("\nBot interrupted.")
+        try:
+            exit_code = process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            exit_code = process.wait()
+        return 130
+    if exit_code:
+        print(f"The bot process exited with code {exit_code}.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

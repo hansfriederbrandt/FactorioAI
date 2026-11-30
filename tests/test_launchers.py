@@ -15,37 +15,53 @@ def test_brain_launcher_arguments_preserve_run_configuration():
         "--game-length-minutes", "90",
         "--watchdog-interval-minutes", "10",
         "--model", "fusion",
+        "--specwaittime", "0",
+        "--gamespeed", "3.5",
     ])
 
     assert args.game_minutes == 90
     assert args.watchdog_check_minutes == 10
-    command = start_bot.run_arguments(args.game_minutes, args.model)
+    assert args.specwaittime == 0
+    assert args.gamespeed == 3.5
+    command = start_bot.run_arguments(args.game_minutes, args.model, args.specwaittime, args.gamespeed)
     assert command[command.index("--task") + 1] == "freeplay-open"
     assert command[command.index("--model") + 1] == "fusion"
     assert command[command.index("--game-minutes") + 1] == "90"
+    assert command[command.index("--watch") + 1] == "0"
+    assert command[command.index("--clock-speed") + 1] == "3.5"
 
 
 def test_atlas_launcher_uses_atlas_and_accepts_game_length_alias():
-    args = start_bot_atlas.build_parser().parse_args(["--game-length-minutes", "45"])
+    args = start_bot_atlas.build_parser().parse_args([
+        "--game-length-minutes", "45",
+        "--specwaittime", "15",
+        "--gamespeed", "4",
+    ])
 
     assert args.game_minutes == 45
-    command = start_bot_atlas.run_arguments(args.game_minutes)
+    command = start_bot_atlas.run_arguments(args.game_minutes, args.specwaittime, args.gamespeed)
     assert command[command.index("--bot") + 1] == "atlas"
     assert command[command.index("--game-minutes") + 1] == "45"
+    assert command[command.index("--watch") + 1] == "15"
+    assert command[command.index("--clock-speed") + 1] == "4"
 
 
 def test_no_ai_launcher_uses_scripted_strategist_and_accepts_zero_watchdog():
     args = start_bot_no_ai.build_parser().parse_args([
         "--game-length-minutes", "90",
         "--watchdog-interval-minutes", "0",
+        "--specwaittime", "0",
+        "--gamespeed", "0.5",
     ])
 
     assert args.game_minutes == 90
     assert args.watchdog_check_minutes == 0
-    command = start_bot_no_ai.run_arguments(args.game_minutes)
+    command = start_bot_no_ai.run_arguments(args.game_minutes, args.specwaittime, args.gamespeed)
     assert command[command.index("--bot") + 1] == "brain"
     assert command[command.index("--strategist") + 1] == "scripted"
     assert command[command.index("--game-minutes") + 1] == "90"
+    assert command[command.index("--watch") + 1] == "0"
+    assert command[command.index("--clock-speed") + 1] == "0.5"
     assert "--provider" not in command
     assert "--model" not in command
 
@@ -91,6 +107,19 @@ def test_brain_launcher_passes_requested_watchdog_interval(monkeypatch, argv, in
 def test_launcher_rejects_out_of_range_game_lengths(value):
     with pytest.raises(SystemExit):
         start_bot.build_parser().parse_args(["--game-minutes", value])
+
+
+@pytest.mark.parametrize(
+    "launcher,args",
+    [
+        (start_bot, ["--specwaittime", "-1"]),
+        (start_bot_atlas, ["--gamespeed", "8.1"]),
+        (start_bot_no_ai, ["--gamespeed", "0"]),
+    ],
+)
+def test_launchers_reject_invalid_spectator_wait_or_game_speed(launcher, args):
+    with pytest.raises(SystemExit):
+        launcher.build_parser().parse_args(args)
 
 
 def test_stop_bot_accepts_force_switch():
