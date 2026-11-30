@@ -161,7 +161,9 @@ When to act at all:
   plate line, what it carries, what is drawn and what is left: a new factory belongs where a line has spare.
 - An ore or plate that is short gets more drills on a mine that stands before a new mine: a mine or field in
   "sites" with "can_grow" > 0 takes {{"do": "grow", "site": id, "count": n}} (n up to can_grow; its smelting
-  column grows with it).
+  column grows with it). Power the same way: a steam station whose "power_room" shows "can_grow_engines" > 0
+  takes {{"do": "grow", "site": id, "count": engines}} (more boilers and engines on its own pump, coal feed and
+  poles) before another station; a build of steam_power already tries that first.
 
 How to act (only for a problem named above):
 - orders: at most 5 concrete goals in the order they must run, done before the planners' work. Undo mistakes
@@ -247,9 +249,13 @@ def _sites(crew) -> list[dict]:
 
 def _growth(crew, s) -> dict:
     """{"can_grow": drills} for a mine (electric_mine row, dense field) by how many drills it can still grow where
-    it stands ({"do": "grow", "site": id}; 0: it cannot); nothing for other sites."""
+    it stands ({"do": "grow", "site": id}; 0: it cannot); for a steam station its "power_room" (engines, boilers,
+    boilers its pump still waters, coal feed, engines it can still get: steam_grow.power_room); nothing for others."""
     grows = getattr(crew, "grows", None)
     try:
+        if s.kind == "steam_power" and getattr(crew, "kn", None) is not None:
+            from .steam_grow import power_room
+            return {"power_room": power_room(crew, s)}
         if callable(grows) and grows(s):
             return {"can_grow": int(crew.grow_room(s))}
     except Exception:  # noqa: BLE001 - a report line is never worth a crash

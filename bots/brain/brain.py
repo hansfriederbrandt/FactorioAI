@@ -71,7 +71,11 @@ GOAL_HELP = """Goals you may give (JSON objects, done in order by the crew):
                                                     {"resource": "<ore>"} in place of "site": the mines of that
                                                     ore near the base); a floorplan slot factory more machines in
                                                     its own slot, same bus taps and output line (zones.slot_growth
-                                                    says how much; none left: "upgrade" or a second factory)
+                                                    says how much; none left: "upgrade" or a second factory); a
+                                                    steam_power station n more engines (default 2) and their
+                                                    boilers on its own pump, coal feed and poles ("power_room" in
+                                                    its site: can_grow_engines; a steam_power build grows the
+                                                    nearest station first by itself)
 - {"do": "repair", "site": <id>}                     place the pipes and buildings a build could not, and close
                                                     holes in a site's belt lines (the pipe-gap and gap alerts
                                                     name them): fluid and items stop at a gap
@@ -181,7 +185,7 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
         "researched": sorted(t for t in kn.researched if not kn.techs.get(t, {}).get("researched_at_start")),
         "can_build_now": sorted(kn.entities[e]["type"] + ":" + e for e in kn.entities
                                 if kn.recipe_for(e, hand=True))[:60],
-        "base": [s.brief() for s in base.sites],
+        "base": [_brief_site(crew, s) for s in base.sites],
         "blocked_on": crew.blocker(),        # the next tier everything waits on (None: all of it stands)
         "burner_drills": crew.burner_drills(),
         "refactor_hints": crew.hints(),
@@ -227,6 +231,19 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
         "overseer": {"guidance": getattr(crew, "overseer_guidance", None),
                      "forbidden": [f["match"] for f in getattr(crew, "overseer_forbid", [])]},
     }
+
+
+def _brief_site(crew, s) -> dict:
+    """A site for the report; a steam station with its room to grow where it stands (steam_grow.power_room): run
+    20261130-150303 built a new 1-2 engine station each time power ran short, its pumps watering 2 boilers of 20."""
+    out = s.brief()
+    if s.kind == "steam_power":
+        try:
+            from .steam_grow import power_room
+            out["power_room"] = power_room(crew, s)
+        except Exception:  # noqa: BLE001 - a report must never fail on its extras
+            pass
+    return out
 
 
 def _compact_roadmap(crew) -> dict:
@@ -310,6 +327,11 @@ class ScriptedStrategist:
         return n
 
     @staticmethod
+    def _engines(rep: dict) -> int:
+        """Steam engines in the base: the book asks for power by engines, since a station grows in place."""
+        return sum(int(s.get("engines", 1)) for s in rep["base"] if s["kind"] == "steam_power")
+
+    @staticmethod
     def _rate(rep: dict, item: str) -> float:
         """Total designed rate of our factories for an item (smaller factories add up)."""
         return sum(float(s.get("per_minute", 0)) for s in rep["base"] if s["kind"] == "factory" and s.get("item") == item)
@@ -380,7 +402,8 @@ class ScriptedStrategist:
               "per_minute": round(max(2.0, 6 - self._rate(rep, "automation-science-pack")), 1)}),
             ("logistic-science-pack" in done or (rep["research"] or {}).get("current") == "logistic-science-pack",
              {"do": "research", "tech": "logistic-science-pack"}),
-            (self._count(rep, "steam_power") >= 2, {"do": "build", "module": "steam_power", "engines": 2}),
+            # four engines, not two stations: a steam_power build grows the first station in place (steam_grow.py)
+            (self._engines(rep) >= 4, {"do": "build", "module": "steam_power", "engines": 2}),
             ("logistic-science-pack" in done and self._rate(rep, "logistic-science-pack") >= 12,
              {"do": "build", "module": "factory", "item": "logistic-science-pack",
               "per_minute": round(max(2.0, 12 - self._rate(rep, "logistic-science-pack")), 1)}),
@@ -464,8 +487,10 @@ already sized this way.
 Energy first: power comes before building anything else. roadmap.power.demand_kw is what the network really
 draws (demand_source: measured by the game, or estimated), not every machine at full work: do not build power
 for full_load_kw. Keep roadmap.power.headroom_kw above ~1.5 MW (each
-steam_power adds 1.8 MW, with a new offshore pump of its own when the first water line is busy); the crew also
-adds stations on its own before an electric build, and the supervisor treats low power as urgent.
+steam_power adds 1.8 MW: the nearest station grows in place first, more boilers and engines on its own pump
+(one pump waters 20 boilers, 40 engines), coal feed and poles; a new station with a pump of its own only when
+none can, see "power_room" on each station in "base"); the crew also adds power on its own before an electric
+build, and the supervisor treats low power as urgent.
 Burner drills and stone furnaces are a bootstrap: once electric-mining-drill is researched, replace every burner
 mine with an electric_mine ({{"do": "replace", "site": id, "with": {{electric_mine goal}}}}): no refuelling every
 few minutes, and the burner mine's buildings come back for kits.

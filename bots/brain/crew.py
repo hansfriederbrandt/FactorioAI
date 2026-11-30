@@ -794,12 +794,18 @@ class Crew:
         out). A mine (an electric_mine row, a dense field) gets up to k more drills (default 4): a row along its
         line, a field at its upstream end with its smelting column grown to match (grow_site). {"do": "grow",
         "resource": ore, "count": k}: the mines of that ore near the base, dense fields first. Any decider may order
-        it; a build of a new mine near the base tries it first by itself (_grow_mine_instead)."""
+        it; a build of a new mine near the base tries it first by itself (_grow_mine_instead). A steam station gets
+        up to k more engines (default 2): on its boilers' spare steam, then boiler units beside it on its own pump,
+        coal feed and poles (steam_grow.py; run 20261130-150303 built a new 1-2 engine station each time instead);
+        a build of steam_power tries that first by itself."""
         k = max(1, int(goal.get("count") or 4))
         if goal.get("site") is not None:
             site = self.base.get(goal.get("site"))
             if site is None:
                 raise BuildError(f"there is no site {goal.get('site')}")
+            if site.kind == "steam_power":
+                from .steam_grow import grow_power
+                return grow_power(self, site, max(1, int(goal.get("count") or 2)))
             if (site.params or {}).get("segment_block"):
                 from . import zones as zmod
                 with self.w.step("build"):
@@ -807,7 +813,7 @@ class Crew:
             if site.kind in ("electric_mine", "outpost"):
                 return self.grow_site(site, k)[1]
             raise BuildError(f"site {site.id} ({site.kind}) cannot grow in place: floorplan slot factories, "
-                             "electric_mine rows and dense fields do; \"upgrade\" makes a site faster, a second "
+                             "steam stations, electric_mine rows and dense fields do; \"upgrade\" makes a site faster, a second "
                              "build makes more")
         r = goal.get("resource")
         name = getattr(self.kn, "resource_name", None)
@@ -2051,6 +2057,11 @@ class Crew:
                 return grown
         if goal.get("module") == "electric_mine":
             return self._mine_or_field(goal)
+        if goal.get("module") == "steam_power":
+            from .steam_grow import grow_power_instead
+            grown = grow_power_instead(self, goal)         # the stations that stand grow on their own pump first
+            if grown is not None:
+                return grown
         goal = self._slot_not_workshop(goal)
         if goal.get("module") != "factory":
             return self._build(goal)
@@ -2891,12 +2902,26 @@ class Crew:
 
     def _coal_port(self, site: Site) -> None:
         """A belt input for a power station's coal chest: a burner inserter (it needs no power and burns a little
-        of the coal it moves) lifts coal off the end of a link's belt into the chest."""
-        from . import belts
-        chest = next(((x, y) for x, y, what in site.chests if what == "coal-in"), None)
-        if chest is None or site.params.get("ports"):
+        of the coal it moves) lifts coal off the end of a link's belt into the chest. A station grown in place
+        (steam_grow.py) has a coal chest per boiler: each gets a port of its own."""
+        ported = {tuple(pt["chest"]) for pt in site.params.get("ports") or [] if pt.get("chest")}
+        chests = [(math.floor(x), math.floor(y)) for x, y, what in site.chests if what == "coal-in"]
+        todo = [c for c in chests if c not in ported]
+        if not todo or (site.params.get("ports") and not ported):
             return
-        c = (math.floor(chest[0]), math.floor(chest[1]))
+        failed = 0
+        for c in todo:
+            if not self._chest_port(site, c):
+                failed += 1
+        if failed and not site.params.get("ports"):
+            site.params["fuel"] = "hand"
+            raise BuildError("no free side of the coal chest for a belt")
+        if failed:
+            raise BuildError(f"no free side of {failed} of its coal chests for a belt (the foreman fills those)")
+
+    def _chest_port(self, site: Site, c: tuple[int, int]) -> bool:
+        """One coal chest's belt port (see _coal_port). False: no side of it is free."""
+        from . import belts
         for d, (dx, dy) in belts.VEC.items():
             ins, end, appr = (c[0] + dx, c[1] + dy), (c[0] + 2 * dx, c[1] + 2 * dy), (c[0] + 3 * dx, c[1] + 3 * dy)
             if not self.w.free({ins, end, appr}):
@@ -2911,13 +2936,13 @@ class Crew:
             finally:
                 self.w.recorder = None
             self.w.fuel(ins[0] + 0.5, ins[1] + 0.5, 2)
-            site.params["ports"] = [{"item": "coal", "end": list(end), "approach": list(appr), "inserter": list(ins),
-                                     "chest": list(c), "fuel": True, "per_minute": 30, "fed": None}]
+            site.params["ports"] = list(site.params.get("ports") or []) + [
+                {"item": "coal", "end": list(end), "approach": list(appr), "inserter": list(ins),
+                 "chest": list(c), "fuel": True, "per_minute": 30, "fed": None}]
             site.params["fuel"] = "belt"
             self.w.keepout |= {end, appr}
-            return
-        site.params["fuel"] = "hand"
-        raise BuildError("no free side of the coal chest for a belt")
+            return True
+        return False
 
     # Electric smelting: the furnace a column or row gets is decided once per build (the kit and the build agree),
     # electric once advanced-material-processing-2 is in and the furnaces can be made, and only with the power for
@@ -8577,8 +8602,11 @@ class Foreman:
     def needs_hands(s: Site) -> bool:
         """Might the patrol have to do something there: refuel burners, top up a boiler chest, empty a burner
         mine's furnaces, take coal from a coal mine's chests. Not when coal comes by belt (a fuel port that is fed):
-        a belted furnace row, pumpjacks and every other electric site run without hands."""
-        belted = any(pt.get("fuel") and pt.get("fed") for pt in s.params.get("ports", []) or [])
+        a belted furnace row, pumpjacks and every other electric site run without hands. Every fuel port must be fed:
+        a steam station grown in place (steam_grow.py) has a coal port per boiler chest, and a new one waits for its
+        belt while the foreman fills that chest."""
+        fuel = [pt for pt in s.params.get("ports", []) or [] if pt.get("fuel")]
+        belted = bool(fuel) and all(pt.get("fed") for pt in fuel)
         if s.kind == "burner_mine":
             return True
         if s.kind == "steam_power" or s.burners:
@@ -8665,13 +8693,17 @@ class Foreman:
             plate_spots = {(x, y) for x, y, _ in s.plate_furnaces}
             scarce = w.fuel_units() < SCARCE_FUEL
             belted = any(pt.get("fuel") and pt.get("fed") for pt in s.params.get("ports", []))
+            # the chests a fed coal port fills (a station grown in place has one port per boiler chest)
+            fed_chests = {tuple(pt["chest"]) for pt in s.params.get("ports", [])
+                          if pt.get("fuel") and pt.get("fed") and pt.get("chest")}
             for e in ents:
                 if e["name"] == "iron-chest":                 # the boiler's coal chest
                     if s.kind != "steam_power":               # a mine's or a column's chest: not a boiler's (run
                         continue                              # 20261124-015025: "feed site None" six times)
                     have = ((e.get("inventories") or {}).get("contents") or {}).get("coal", 0)
                     self.boiler_coal[(e["x"], e["y"])] = have
-                    if belted and have >= 5:                  # a coal belt fills it: hands only if it runs dry
+                    by_belt = (math.floor(e["x"]), math.floor(e["y"])) in fed_chests if fed_chests else belted
+                    if by_belt and have >= 5:                 # a coal belt fills it: hands only if it runs dry
                         continue
                     # a big base: fill the chest for a long while (fewer visits), when coal is plentiful
                     target = BOILER_CHEST_TARGET * (6 if w.inventory.get("coal", 0) >= 400 else 1)
