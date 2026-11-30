@@ -29,6 +29,7 @@ DEFAULT_MODEL = "claude-opus-5-5"
 MAX_TOKENS = 32000                 # adaptive thinking counts toward it; streamed, so no HTTP timeout
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 CACHE_TTL = "1h"                   # the system prompt's cache: longer than any decider's gap between calls
+FALLBACK_MODELS = ("claude-opus-5", "claude-fable-5", "claude-sonnet-5-5")   # models that take server fallbacks
 EFFORT = {"none": "low", "minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
           "max": "max"}
 JSON_ONLY = "Reply with exactly one JSON object and nothing else: no prose before or after it, no code fences."
@@ -96,8 +97,10 @@ class ClaudeAdapter:
         if fmt and (fmt.get("type") if isinstance(fmt, dict) else None) in ("json_object", "json_schema"):
             system = f"{system}\n\n{JSON_ONLY}" if system else JSON_ONLY
         effort = EFFORT.get(str(extra.pop("reasoning_effort", None) or self.default_effort or ""), None)
-        kw: dict[str, Any] = {"model": model or DEFAULT_MODEL, "max_tokens": MAX_TOKENS, "messages": msgs,
-                              "betas": [FALLBACK_BETA], "fallbacks": "default"}
+        model = model or DEFAULT_MODEL
+        kw: dict[str, Any] = {"model": model, "max_tokens": MAX_TOKENS, "messages": msgs}
+        if model.startswith(FALLBACK_MODELS):        # server-side refusal fallbacks: not on Haiku
+            kw.update(betas=[FALLBACK_BETA], fallbacks="default")
         if system:
             # the cache breakpoint on the system prompt, the part that is the same on every call: later calls read
             # it at a tenth of the price. Not top-level automatic caching: that marks the end of each request,
