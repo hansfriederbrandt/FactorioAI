@@ -159,6 +159,49 @@ def route(nets: Nets, fluid: str, start: Tile, free: Callable[[Tile], bool], goa
     return None
 
 
+def reachable(start: Tile, goals: set[Tile], free: Callable[[Tile], bool], margin: int = 40,
+              max_ug: int = MAX_UG) -> bool:
+    """Could any pipe line get from `start` to one of `goals`? A flood over free tiles, hopping up to `max_ug`
+    tiles under whatever is in the way (as a pipe-to-ground pair does), inside the goals' and start's box grown by
+    `margin`. It ignores the rules between fluids, so it never says no where route() would find a way: a cheap
+    first answer, where a failed route() searches the whole box (seconds)."""
+    if not goals:
+        return False
+    xs = [t[0] for t in goals] + [start[0]]
+    ys = [t[1] for t in goals] + [start[1]]
+    x0, y0, x1, y1 = min(xs) - margin, min(ys) - margin, max(xs) + margin, max(ys) + margin
+    memo: dict[Tile, bool] = {}
+
+    def ok(t: Tile) -> bool:
+        v = memo.get(t)
+        if v is None:
+            v = memo[t] = x0 <= t[0] <= x1 and y0 <= t[1] <= y1 and bool(free(t))
+        return v
+    if not ok(start):
+        return start in goals
+    seen = {start}
+    todo = [start]
+    while todo:
+        t = todo.pop()
+        if t in goals:
+            return True
+        for dx, dy in VEC:
+            nxt = (t[0] + dx, t[1] + dy)
+            if ok(nxt):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    todo.append(nxt)
+                continue
+            for k in range(2, max_ug + 1):             # under the obstacle to the first free tile past it
+                far = (t[0] + dx * k, t[1] + dy * k)
+                if ok(far):
+                    if far not in seen:
+                        seen.add(far)
+                        todo.append(far)
+                    break
+    return False
+
+
 def _unwind(parent: dict, st: tuple) -> list[tuple]:
     out: list[tuple] = []
     while st is not None:

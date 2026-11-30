@@ -28,9 +28,9 @@ import time
 import automation_bot as ab
 
 from .modules import Module, NoRoom, Site, SteamPower
-from .pipes import NAME, PUMP_EVERY, Nets, add_pumps, route, route_length
+from .pipes import NAME, PUMP_EVERY, Nets, add_pumps, reachable, route, route_length
 from .production import Planner, SUPPLIED, _amount
-from .world import BuildError, FreeWorld
+from .world import BuildError, FreeWorld, crude_per_min, pipe_free_fn, pumpjacks_for
 
 Tile = tuple[int, int]
 CW, BH, CH = 9, 5, 8                   # slot width, band height, corridor height (walkway in its middle:
@@ -246,11 +246,12 @@ class Workshop(Module):
         more = cap * self.HEADROOM_USE - planned
         return {name: (round(more * amt, 2), crude / amt)} if more > 0.05 else {}
 
-    CRUDE_PER_JACK = 600.0         # crude a minute from one pumpjack on a well at 100% yield (10/s)
+    CRUDE_HEADROOM = 1.2           # pumpjacks proposed for 20% more crude than is short (wells slow down)
 
     def _crude_check(self, w, base, d: District | None, plan) -> tuple[float, float]:
         """Crude a plan draws through a refinery's headroom (more than its pumpjacks were planned for), and how
-        much of it the floor's joined pumpjacks cannot cover (at CRUDE_PER_JACK). (0, 0) when it uses none."""
+        much of it the floor's joined pumpjacks cannot cover (each well at its own yield: world.crude_per_min).
+        (0, 0) when it uses none."""
         if d is None:
             return 0.0, 0.0
         now = w.now_tick() / 3600 if w is not None and hasattr(w, "now_tick") else None
@@ -274,10 +275,84 @@ class Workshop(Module):
         if extra <= 0:
             return 0.0, 0.0
         jacks = {(x, y) for s in base.of("pumpjack") for n, x, y, _ in s.entities if n == "pumpjack"}
-        supply = len(jacks & d.pumpjacks_joined) * self.CRUDE_PER_JACK
+        supply = crude_per_min(w, jacks & d.pumpjacks_joined)
         burn = sum(float((c.get("fluid_in") or {}).get("crude-oil", 0.0)) for s in base.sites for c in s.cells
                    if c.get("floor", 0) == d.idx and not self.stalled(s, c, now))
         return round(extra, 1), round(max(0.0, extra - max(0.0, supply - burn)), 1)
+
+    def _crude_starved(self, w, base, d: District, plan) -> float:
+        """Crude a minute a plan with a refinery of its own leaves the floor short: what the floor's refineries
+        and this plan burn, less what its pumpjacks give (those it joined, and those no other floor has; each
+        well at its own yield). 0 when they cover it."""
+        now = w.now_tick() / 3600 if w is not None and hasattr(w, "now_tick") else None
+        others = set().union(*[f.pumpjacks_joined for f in self.floors if f is not d]) if self.floors else set()
+        mine = {j for j in self._jacks(base) if j in d.pumpjacks_joined or j not in others}
+        burn = float(plan.fluids.get("crude-oil", 0.0)) + sum(
+            float((c.get("fluid_in") or {}).get("crude-oil", 0.0)) for s in base.sites for c in s.cells
+            if c.get("floor", 0) == d.idx and not self.stalled(s, c, now))
+        return round(max(0.0, burn - crude_per_min(w, mine)), 1)
+
+    @staticmethod
+    def _floor_edge(d: District) -> set[Tile]:
+        """The floor's corridor tiles a crude line may end on (not the walkways, not a band's slots)."""
+        x0, y0, x1, y1 = d.box()
+        out = set()
+        for r in range(d.rows + 1):
+            top = d.y0 + r * PITCH
+            out |= {(x, y) for x in range(x0, x1 + 1) for y in range(top, top + CH)}
+        return {t for t in out if t not in d.nets.walk}
+
+    def _crude_reach(self, w, base, d: District) -> tuple[bool, str]:
+        """Can a crude pipe get from the pumpjacks to this floor? Checked when the floor is chosen, before any
+        cell is placed (the router's own rules, the ground as seen, lanes and reserved land; the zones' oil
+        corridor is open to crude). A floor with a crude line already is reached. (True, "") or (False, why)."""
+        if d.nets.tiles("crude-oil") or getattr(getattr(w, "kn", None), "ports", None) is None:
+            return True, ""                          # (no catalog to read ports from, stub worlds: as before)
+        terms = self._pumpjack_ports(w, base, d)
+        if not terms:
+            return False, ("no pumpjack's crude output can take a pipe (each one feeds another floor, or its "
+                           "output tile is built on or reserved land)")
+        self._survey_line(w, d, terms)
+        x0, y0, x1, y1 = d.box()
+        c = ((x0 + x1) / 2, (y0 + y1) / 2)
+        ok = pipe_free_fn(w, "crude-oil")
+        taken = d.nets.occupied()
+        goals = {g for g in self._floor_edge(d) if g not in taken and ok(g)}
+        if not goals:
+            return False, f"floor {d.idx} has no free corridor tile left for a crude line"
+        near = sorted(terms, key=lambda t: math.dist(t, c))
+        # the nearest output, and the nearest of another field (outputs of one field share their way)
+        tries = [near[0]] + [t for t in near[1:] if math.dist(t, near[0]) > 24][:1]
+        for t in tries:                              # the router's moves (pipes, undergrounds) as a cheap flood
+            if reachable(t, goals, lambda q: q not in taken and ok(q), margin=40):
+                return True, ""
+        return False, (f"no pipe route for crude oil from the pumpjacks (nearest output at {near[0]}, "
+                       f"{round(math.dist(near[0], c))} tiles from floor {d.idx}) to that floor: water, cliffs, "
+                       "buildings or reserved land in the way")
+
+    def _crude_floor(self, w, base, d: District, n: int) -> District | None:
+        """Another floor for cells that need crude when `d` cannot be piped to: a floor with room that the crude
+        reaches, else a new floor beside the oil (if the crude reaches it). An unused floor `d` is dropped."""
+        if not d.used and not d.nets.pipe and d in self.floors:   # made for this plan, nothing on it yet
+            self.floors.remove(d)
+            if self.district is d:
+                self.district = None
+        for f in self.floors:
+            if f is not d and self._crude_reach(w, base, f)[0] and self._fits(w, base, f, n):
+                return f
+        if not self._jacks(base):
+            return None
+        home_floor = self.district
+        try:
+            nf = self._new_floor(w, base, n, home=self._oil_home(base, w))
+        except BuildError:
+            return None
+        finally:
+            self.district = home_floor               # cells without crude still go on the home floor
+        if self._crude_reach(w, base, nf)[0]:
+            return nf
+        self.floors.remove(nf)
+        return None
 
     def _design(self, w: FreeWorld, base, p: dict) -> dict:
         item, rate = p["item"], float(p.get("per_minute", 5))
@@ -313,7 +388,7 @@ class Workshop(Module):
                     d, plan, n = f, p2, n2
                     break
         if "crude-oil" in plan.fluids and not base.of("pumpjack"):
-            k = max(1, math.ceil(plan.fluids["crude-oil"] / 300))
+            k = pumpjacks_for(w, base, plan.fluids["crude-oil"] * self.CRUDE_HEADROOM)
             raise BuildError(f"{item} needs {plan.fluids['crude-oil']:.0f} crude oil a minute: build pumpjacks "
                              f"first ({{\"do\": \"build\", \"module\": \"pumpjack\", \"count\": {k}}})")
         if "crude-oil" in plan.fluids and not self._crude_free(w, base, d):
@@ -359,6 +434,21 @@ class Workshop(Module):
             n = sum(c.count for c in plan.cells)
         if d is None:
             d = self._new_floor(w, base, n)
+        if "crude-oil" in plan.fluids:
+            # the crude line is checked now, before any cell is placed: a floor the pumpjacks cannot pipe to is
+            # swapped for one they can (another floor, or a new one beside the oil). Run 20261130-150303 failed
+            # the same plastic workshop on "no pipe route for crude-oil" over and over at build time
+            reach, why = self._crude_reach(w, base, d)
+            if not reach:
+                alt = self._crude_floor(w, base, d, n)
+                if alt is None:
+                    raise BuildError(f"{item} needs crude oil and {why}; no other floor or free area beside the "
+                                     "pumpjacks can be piped to either. The crude oil itself is found and pumped: "
+                                     "scouting for more does not help")
+                w.log(f"[workshop] {item} goes on floor {alt.idx}: {why}")
+                d = alt
+                plan = plan_for(d)
+                n = sum(c.count for c in plan.cells)
         if "water" in plan.fluids and d.water is None:
             # the same limit for water: a shore farther than one segment needs pumps, as many as the line has
             # segments (a detour adds one). Build nothing that would stand dry: say what unblocks it (engine units
@@ -386,8 +476,10 @@ class Workshop(Module):
                       f"{short:.0f} of it beyond what its pumpjacks are counted for")
         design = self._place_plan(w, base, d, plan)
         design["plan"] = plan
-        if extra and short:
-            k = max(1, math.ceil(short / self.CRUDE_PER_JACK))
+        if "crude-oil" in plan.fluids and not short:
+            short = self._crude_starved(w, base, d, plan)
+        if short:
+            k = pumpjacks_for(w, base, short * self.CRUDE_HEADROOM)
             design["crude_short"] = (f"the refinery may run {short:.0f} crude a minute short: "
                                      f'{{"do": "build", "module": "pumpjack", "count": {k}}} adds wells, and the '
                                      "next workshop build on this floor joins them to its crude line")
@@ -573,15 +665,28 @@ class Workshop(Module):
         # a slot is only usable while nothing stands in it (an older pipe may cross it): its band and port rows
         free = self._usable(w, d)
         cells: list[dict] = []
-        k = 0
         if len(free) < sum(n.count for n in plan.cells) and self._grow(w, base, sum(n.count for n in plan.cells) - len(free), d):
             free = self._usable(w, d)
+        free = list(free)
+        rotate: dict[tuple[float, float], str] = {}  # pumpjacks turned so their output can take a pipe
+        # cells that take crude go in the free slots nearest the crude (the floor's crude line or the pumpjacks):
+        # on the floor's edge facing the oil, so the crude line does not cross the floor between other cells
+        anchor = None
+        if any("crude-oil" in need.fluid_in for need in plan.cells):
+            src = list(d.nets.tiles("crude-oil")) or self._pumpjack_ports(w, base, d)
+            if src:
+                bx0, by0, bx1, by1 = d.box()
+                anchor = min(src, key=lambda q: math.dist(q, ((bx0 + bx1) / 2, (by0 + by1) / 2)))
         for need in plan.cells:
             for i in range(need.count):
-                if k >= len(free):
+                if not free:
                     raise BuildError("ran out of free slots on the workshop floor (it could not grow)")
-                row, col = free[k]
-                k += 1
+                if anchor is not None and "crude-oil" in need.fluid_in:
+                    row, col = min(free, key=lambda rc: math.dist((d.slot_x(rc[1]) + 3.5, d.band(rc[0]) + 2.5),
+                                                                  anchor))
+                else:
+                    row, col = free[0]
+                free.remove((row, col))
                 lay = cell_layout(kn, need.machine, need.recipe, d.slot_x(col), d.band(row))
                 share = 1.0 / need.count
                 lay.update({"slot": (row, col), "item_in": {a: round(b * share, 2) for a, b in need.item_in.items()},
@@ -633,8 +738,10 @@ class Workshop(Module):
             if rc not in taken:
                 later |= self._slot_tiles(d, *rc)
 
-        def free_tile(t: Tile) -> bool:
-            return t not in planned and t not in later and w.free({t})
+        free_of = {fl: pipe_free_fn(w, fl) for fl in ("crude-oil", "")}
+
+        def ground(fl: str):                           # crude may use the zones' oil corridor (world.pipe_free_fn)
+            return free_of["crude-oil" if fl == "crude-oil" else ""]
 
         # one net per fluid: its sources first (pump, pumpjacks, producing cells), then every consumer
         # long lines first (water from the shore, crude from the oil field): they have the fewest ways in,
@@ -647,6 +754,10 @@ class Workshop(Module):
         water_pump = None
         for fl in fluids:
             terminals: list[Tile] = []
+            ok = ground(fl)
+
+            def free_tile(t: Tile, ok=ok) -> bool:
+                return t not in planned and t not in later and ok(t)
             if fl == "water" and not d.nets.tiles("water"):
                 water_pump = self._water_spot(w, d, planned)
                 if water_pump is None:
@@ -654,7 +765,7 @@ class Workshop(Module):
                 terminals.append(water_pump["target"])
                 self._survey_line(w, d, terminals, fl)       # a far shore: the router needs the ground seen
             if fl == "crude-oil":
-                for t in self._pumpjack_ports(w, base, d):
+                for t in self._pumpjack_ports(w, base, d, rotate):
                     terminals.append(t)
                 if not any(pt["fluid"] == fl for c in cells for pt in c["ports"]):
                     # only joining spare pumpjacks for a refinery's headroom: nearby ones, never a long new line
@@ -674,12 +785,18 @@ class Workshop(Module):
                     continue
                 steps = route(nets, fl, t, free_tile, margin=40 if t in terminals else 24)
                 if steps is None:                             # boxed in: cross an empty slot rather than fail
-                    steps = route(nets, fl, t, lambda q: q not in planned and w.free({q}),
+                    steps = route(nets, fl, t, lambda q, ok=ok: q not in planned and ok(q),
                                   margin=40 if t in terminals else 30)   # (that slot then takes no cell)
                 if steps is None:
                     if t in terminals and seen_any:           # an extra pumpjack that does not fit: skip it
                         continue
                     self._save_floor(w, d, nets, planned, fl, t)
+                    if fl == "crude-oil" and t in terminals:
+                        # run 20261130-150303 said "the floor's crude net 0 tiles away" for this: the pumpjack's own
+                        # output tile took no pipe (it lay on the floorplan's spine)
+                        raise BuildError(f"the pumpjack's crude output at {t} cannot take a pipe (built on, a lane or "
+                                         "reserved land, and no free side to turn it to). The crude oil is found "
+                                         "and pumped: scouting or more pumpjacks do not help")
                     srcs = nets.tiles(fl) | set(terminals)
                     near = min(srcs, key=lambda q: math.dist(q, t)) if srcs else None
                     if fl == "crude-oil" and near is not None and math.dist(near, t) <= self.SURVEY_MIN:
@@ -734,7 +851,8 @@ class Workshop(Module):
             kit["offshore-pump"] = 1
         kit[POLE] = kit.get(POLE, 0) + len(spine) + len(edge) + 2
         return {"cells": cells, "nets": nets, "routes": routes, "kit": kit, "water": water_pump, "edge_poles": edge,
-                "spine": spine, "district": d, "later": later, "unpumped": unpumped}
+                "spine": spine, "district": d, "later": later, "unpumped": unpumped,
+                "rotate": {j: rd for j, rd in rotate.items() if "crude-oil" in routes}}
 
     case_dir = None                             # set by the bot: failed floors are saved there for offline replay
 
@@ -746,10 +864,15 @@ class Workshop(Module):
             import json
             x0, y0, x1, y1 = d.box()
             box = {(x, y) for x in range(x0 - 40, x1 + 41) for y in range(y0 - 40, y1 + 41)}
+            pipe_ok = pipe_free_fn(w, fluid)
             data = {"fluid": fluid, "start": list(start), "box": [x0, y0, x1, y1],
                     "blocked": sorted([list(t) for t in box if w.blocked(t)]),
                     "keepout": sorted([list(t) for t in box if t in w.keepout]),
                     "unseen": sorted([list(t) for t in box if t not in w.seen]),
+                    # lanes and the zones' reserved land: not blocked, yet no pipe may stand there (the floors of
+                    # run 20261130-150303 replay as routable without them)
+                    "unfree": sorted([list(t) for t in box if t in w.seen and not w.blocked(t)
+                                      and t not in w.keepout and not pipe_ok(t)]),
                     "planned": sorted([list(t) for t in planned]),
                     "pipe": [[t[0], t[1], f] for t, f in nets.pipe.items()],
                     "ptg": [[t[0], t[1], f, dd] for t, (f, dd) in nets.ptg.items()],
@@ -910,18 +1033,37 @@ class Workshop(Module):
         joined = set().union(*[f.pumpjacks_joined for f in self.floors]) if self.floors else set()
         return bool(self._jack_ports(w, base, joined))
 
-    def _pumpjack_ports(self, w: FreeWorld, base, d: District) -> list[Tile]:
-        return self._jack_ports(w, base, d.pumpjacks_joined)
+    def _pumpjack_ports(self, w: FreeWorld, base, d: District, rotate: dict | None = None) -> list[Tile]:
+        return self._jack_ports(w, base, d.pumpjacks_joined, rotate)
 
-    def _jack_ports(self, w: FreeWorld, base, joined: set) -> list[Tile]:
+    TURNS = ("north", "east", "south", "west")
+
+    def _jack_ports(self, w: FreeWorld, base, joined: set, rotate: dict | None = None) -> list[Tile]:
+        """The crude output tiles of pumpjacks not in `joined` where a pipe can stand. A pumpjack whose output
+        tile cannot take one (built on, a lane, reserved land) and that feeds no floor counts as turned to a side
+        that can: `rotate` gets {(x, y): direction}, and the build turns it (the stock rotate action). Run
+        20261130-150303: a pumpjack's output lay on the floorplan's spine and every plastic build failed. Ground
+        not seen yet counts as free here: the line's survey looks at it before the route."""
+        ok = pipe_free_fn(w, "crude-oil", need_seen=False)
+        fed = set().union(*[f.pumpjacks_joined for f in self.floors]) if self.floors else set()
         out = []
         for s in base.of("pumpjack"):
             for name, x, y, dd in s.entities:
                 if name != "pumpjack" or (x, y) in joined:
                     continue
-                for pt in w.kn.ports("pumpjack", x, y, dd):
-                    if not w.blocked(pt["target"]):
-                        out.append(pt["target"])
+                good = [pt["target"] for pt in w.kn.ports("pumpjack", x, y, dd) if ok(pt["target"])]
+                if good or (x, y) in fed:
+                    out += good
+                    continue
+                for nd in self.TURNS:
+                    if nd == dd:
+                        continue
+                    t2 = [pt["target"] for pt in w.kn.ports("pumpjack", x, y, nd)]
+                    if t2 and all(ok(t) for t in t2):
+                        out += t2
+                        if rotate is not None:
+                            rotate[(x, y)] = nd
+                        break
         return out
 
     # ------------------------------------------------------------ module API
@@ -942,6 +1084,8 @@ class Workshop(Module):
             self._place_water(w, d, design)
         failed = []
         refused = []                                  # buildings the game did not take: gaps a repair places
+        for (jx, jy), nd in (design.get("rotate") or {}).items():
+            self._turn_jack(w, base, jx, jy, nd, failed)
         for c in design["cells"]:
             for n, x, y, dd in c["entities"]:
                 # a furnace picks its recipe from what goes in: the game takes set_recipe on assemblers only (a
@@ -1027,6 +1171,22 @@ class Workshop(Module):
             raise BuildError(f"workshop mostly failed: {failed[0]}")
         w.log(f"[workshop] {plan.summary()[:300]}")
         return site
+
+    @staticmethod
+    def _turn_jack(w, base, x: float, y: float, facing: str, failed: list) -> None:
+        """Turn a pumpjack so its crude output faces a tile a pipe can take (its site's record follows)."""
+        try:
+            w.near(x, y)
+            r = w.act({"type": "rotate", "x": x, "y": y, "direction": facing})
+        except BuildError as exc:
+            failed.append(f"turn pumpjack at ({x}, {y}): {str(exc)[:80]}")
+            return
+        if not r.get("ok"):
+            failed.append(f"turn pumpjack at ({x}, {y}): {r.get('code')}")
+            return
+        for s in base.of("pumpjack"):
+            s.entities = [(n, ex, ey, facing if (n, ex, ey) == ("pumpjack", x, y) else ed)
+                          for n, ex, ey, ed in s.entities]
 
     def _place_water(self, w: FreeWorld, d: District, design: dict) -> None:
         wp = design["water"]
