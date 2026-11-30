@@ -1,6 +1,7 @@
 """Stop a run and carry it on later: the bot's memory next to the game's save.
 
-A save is two files in the run's saves/ folder, written at a safe point between goals:
+A save is two files in the run's saves/ folder, written at a safe point between goals (or inside a long goal at
+one of the crew's safe points, the goal in hand then riding along: with_goal_in_hand, put_back):
 
     <name>.zip            the game (the arena session saves it; the scenario script and its storage ride along)
     <name>.session.json   the arena session's clock and counters
@@ -97,6 +98,35 @@ def _modules_state(dropped: list[str]) -> dict:
         else:
             dropped.append("modules.workshop")
     return out
+
+
+def with_goal_in_hand(loop: dict, crew) -> dict:
+    """The main loop's part of a save, plus the goal in hand when the save is made inside one (Crew.safe_point):
+    crew.current is never carried over (SKIP), and the goal was already taken off its queue, so without this a
+    resume would forget it. Between goals nothing is in hand and the loop's part is returned as it is."""
+    cur = getattr(crew, "current", None) or {}
+    goal = cur.get("goal") if isinstance(cur, dict) else None
+    if not goal:
+        return loop
+    return {**loop, "in_hand": {"goal": goal, "urgent": bool(cur.get("urgent")),
+                                "minute": round(float(cur.get("tick") or 0) / 3600, 1)}}
+
+
+def put_back(loop: dict, goals: list, crew) -> dict | None:
+    """On a resume: the goal a save was made inside goes back first, in its own queue (a fix to the front of the
+    fixes, anything else to the front of the plan). Returns it when it went into the plan, for the loop's
+    `resume` (a paused goal survives a new plan), else None."""
+    held = (loop or {}).get("in_hand") or {}
+    goal = held.get("goal")
+    if not goal:
+        return None
+    if held.get("urgent") and isinstance(getattr(crew, "urgent", None), list):
+        if goal not in crew.urgent:
+            crew.urgent.insert(0, goal)
+        return None
+    if goal not in goals:
+        goals.insert(0, goal)
+    return goal
 
 
 def restore(data: bytes, crew, world, strategist=None, supervisor=None, watchdog=None) -> dict:
