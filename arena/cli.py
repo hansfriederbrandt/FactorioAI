@@ -577,6 +577,9 @@ CLAUDE_MODEL = "claude-opus-5-5"
 # the assessor: quick fixes between the overseer's looks, about one call a game minute. On Opus it was most of the
 # bill ($0.05 a call, ~$2.80 an hour in run 20261130-150303); the user chose Haiku, Sonnet if Haiku proves too weak
 CLAUDE_FAST = "claude-haiku-5-5"
+# the strategist: the build order, every few game minutes. On Opus it became the biggest cost ($0.19 a call, run
+# 20261130-150303, its report grown with the floorplan, bottleneck and mine views); the user chose Sonnet
+CLAUDE_PLANNER = "claude-sonnet-5-5"
 
 
 def _claude_defaults(args) -> None:
@@ -597,7 +600,8 @@ def _claude_defaults(args) -> None:
     for name in ("model", "assessor_model", "overseer_model", "designer_model", "fixer_model"):
         cur = getattr(args, name, None)
         if cur is None or str(cur).startswith("gpt-"):     # the later defaults (`or "gpt-6.1-sol"`) never apply
-            setattr(args, name, CLAUDE_FAST if name == "assessor_model" else CLAUDE_MODEL)
+            setattr(args, name, CLAUDE_FAST if name == "assessor_model" else
+                    CLAUDE_PLANNER if name == "model" else CLAUDE_MODEL)
 
 
 def _with_launch_args(ap, args, argv: list[str]):

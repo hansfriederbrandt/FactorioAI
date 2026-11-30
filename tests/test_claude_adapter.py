@@ -80,5 +80,6 @@ def test_the_provider_switch_fills_every_decider_model(monkeypatch):
                            designer_model=None, fixer_model=None)
     cli._claude_defaults(args)
     assert args.provider == "anthropic"
-    assert {args.model, args.overseer_model, args.designer_model, args.fixer_model} == {"claude-opus-5-5"}
+    assert {args.overseer_model, args.designer_model, args.fixer_model} == {"claude-opus-5-5"}
+    assert args.model == "claude-sonnet-5-5"
     assert args.assessor_model == "claude-haiku-5-5"
