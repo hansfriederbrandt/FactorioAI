@@ -31,7 +31,10 @@ GOAL_HELP = """Goals you may give (JSON objects, done in order by the crew):
                                                     (poles stay). Refused for the only power station, labs while
                                                     researching, the last working source of a plate, the last coal
                                                     mine; add "force": true only if you are sure
-- {"do": "replace", "site": <id>, "with": {build goal}}   build the new thing first, then remove the old site
+- {"do": "replace", "site": <id>, "with": {build goal}}   build the new thing first, then remove the old site;
+                                                    with "clear_first": true the old site comes down first (the
+                                                    new one needs its ground: "mine_upgrades" lists opening mines
+                                                    a dense field on the same ore would beat, with the order)
 - {"do": "connect", "site": <id>}                    wire a site to the power network (reuses existing poles)
 - {"do": "design", "module": "factory", "item": "<item>", "per_minute": n}
                                                     preview a chiplet without building: whether it fits the ground,
@@ -160,9 +163,15 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
         neck = bottleneck_chain(crew)
     except Exception:  # noqa: BLE001 - stub crews in tests
         neck = None
+    try:                                         # opening mines a dense field would beat (supply.mine_upgrades)
+        from .supply import mine_upgrades
+        upgrades = mine_upgrades(crew)[:4]
+    except Exception:  # noqa: BLE001
+        upgrades = []
     return {
         "agenda": shared,
         "bottleneck": neck,
+        "mine_upgrades": upgrades,
         "zones": report_of(crew),
         "game_minute": round(w.now_tick() / 3600, 1),
         "minutes_left": round(w.minutes_left, 1),

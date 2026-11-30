@@ -106,6 +106,9 @@ Look hard at, among others:
   problem, not a drill problem; factories "waiting_for_source_items" mean an input is not arriving (unfed port,
   stuck link, short belt, empty source); idle drills on a patch hold ore tiles other mines could use.
 - the "idle" census: how much of each machine type works. A third of the drills idle is a big waste.
+- "mine_upgrades": the opening's burner pairs and drill rows that a dense field on the same ground would beat,
+  with the order. A swap stops that mine while it is rebuilt: do it when that plate can spare the pause (or
+  another source covers it), one mine at a time.
 - goals that loop, run for a very long time, or build the same thing again and again (the current goal's
   minutes, recent_results, failure counts, churn hints, sites of one kind piling up unfed).
 - repair_diagnoses: for each starving site, what is really wrong and the repair that fits (a dry, stopped or
@@ -403,7 +406,13 @@ def full_report(crew, base_report: dict, results: list[dict], previous: list[dic
         neck = bottleneck_chain(crew)
     except Exception as exc:  # noqa: BLE001
         neck = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+    try:
+        from .supply import mine_upgrades
+        upgrades = mine_upgrades(crew)[:6]
+    except Exception:  # noqa: BLE001
+        upgrades = []
     rep.update({
+        "mine_upgrades": upgrades,
         "log_tail": list(getattr(crew, "log_tail", None) or [])[-LOG_LINES:],
         "rate_history": _rate_history(crew),
         "bottleneck": neck,
