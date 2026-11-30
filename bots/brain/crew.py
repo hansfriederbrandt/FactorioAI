@@ -214,6 +214,9 @@ class Crew:
                     freed = z.prune_built(self.w, self.base)
                     if freed:
                         self.log(f"[zones] slot block(s) {freed} stood empty with no site: free for their item again")
+                    late = z.unbuilt_long(now, self.UNBUILT_MIN) if hasattr(z, "unbuilt_long") else []
+                    if freed or late:
+                        self._rebuild_slot_blocks(z, list(dict.fromkeys(list(freed) + list(late))))
                 except Exception as exc:  # noqa: BLE001 - the floorplan never fails a goal
                     self.log(f"[zones] built check skipped: {type(exc).__name__}: {str(exc)[:100]}")
         try:                                            # filler research gives way to the roadmap (once a minute)
@@ -2094,6 +2097,28 @@ class Crew:
         self.log(f"[zones] slot {exc.slot} for {exc.what}: cleared site(s) {gone or 'none'}"
                  + (f"; still on it: {', '.join(kept)} (the deciders' call)" if kept else ""))
         return gone
+
+    UNBUILT_MIN = 10.0              # game minutes a live segment's own make block may stand unbuilt before it is queued
+
+    def _rebuild_slot_blocks(self, z, keys) -> None:
+        """Make blocks of the floorplan found standing empty are built again in their own slots (the agenda merges
+        a goal already queued and keeps the overseer's vetoes): the plan's other blocks and the labs take their
+        product off the bus. Run 20261130-150303: make-1's gear block stood empty, red and green science starved
+        for gears, and the deciders hand-fed plates instead of building it."""
+        for key in keys:
+            blk = z.block_by_key(key)
+            if blk is None or blk.spec.kind != "make":
+                continue
+            goal = {"do": "build", "module": "factory", "item": blk.product,
+                    "per_minute": round(float(blk.spec.per_s) * 60, 1),
+                    "reflex": f"zones: slot block {key} ({blk.slot.id}) stands empty: built again in its slot"}
+            try:
+                from .agenda import agenda_of
+                _ok, what = agenda_of(self).propose(self, goal, who="rules")
+            except Exception:  # noqa: BLE001 - a crew without an agenda
+                self.urgent.append(goal)
+                what = "queued"
+            self.log(f"[zones] {blk.product} back into {blk.slot.id}: {what}")
 
     ORPHAN_MAX = 6                  # leftover pieces on a slot taken up at once (more: the deciders' call)
 

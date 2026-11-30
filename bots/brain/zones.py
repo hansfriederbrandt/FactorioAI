@@ -1400,6 +1400,27 @@ class Zones:
                 freed.append(b.key)
         return freed
 
+    def unbuilt_long(self, now: float, least: float) -> list[str]:
+        """The live segments' own make blocks (copies aside) that have stood unbuilt for `least` game minutes or more
+        (a block being reworked waits): the floorplan wants them, so they are queued again (Crew._rebuild_slot_
+        blocks). Each is named again only after another `least` minutes."""
+        seen = self.__dict__.setdefault("unbuilt_since", {})
+        out, live = [], set()
+        for n in self.live():
+            built = (self.opened.get(n) or {}).get("built") or {}
+            pending = {r["slot"] for r in (self.opened[n].get("rework") or []) if not r.get("done")}
+            for b in self.segment(n).blocks:
+                if b.growth or not b.ok or b.spec.kind != "make" or b.key in built or b.slot.id in pending:
+                    continue
+                live.add(b.key)
+                since = seen.setdefault(b.key, now)
+                if now - since >= least:
+                    out.append(b.key)
+                    seen[b.key] = now
+        for k in [k for k in seen if k not in live]:
+            seen.pop(k, None)
+        return out
+
     def is_built(self, block: SegBlock) -> bool:
         return block.key in (self.opened.get(block.n) or {}).get("built", {})
 

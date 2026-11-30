@@ -80,3 +80,21 @@ def test_a_saved_design_is_not_moved_onto_the_floorplans_reserved_ground():
     assert Factory._ground(w, d, off_ore=False) == "taken"
     w.zones = SimpleNamespace(refused=lambda: set())
     assert Factory._ground(w, d, off_ore=False) is None
+
+
+def test_an_empty_make_block_is_queued_again_in_its_slot():
+    c = Crew.__new__(Crew)
+    c.logs, c.urgent = [], []
+    c.log = c.logs.append
+    blk = SimpleNamespace(product="iron-gear-wheel", spec=SimpleNamespace(kind="make", per_s=101.25 / 60),
+                          slot=SimpleNamespace(id="make-1"))
+    labs = SimpleNamespace(product="research", spec=SimpleNamespace(kind="labs", per_s=0), slot=SimpleNamespace(id="s"))
+    z = SimpleNamespace(block_by_key=lambda k: {"make-iron-gear-wheel#0": blk, "labs#0": labs}.get(k))
+    import brain.agenda as ag
+    real = ag.agenda_of
+    ag.agenda_of = lambda crew: SimpleNamespace(propose=lambda cr, g, who=None: (cr.urgent.append(g) or True, "queued"))
+    try:
+        c._rebuild_slot_blocks(z, ["make-iron-gear-wheel#0", "labs#0"])
+    finally:
+        ag.agenda_of = real
+    assert [g["item"] for g in c.urgent] == ["iron-gear-wheel"] and c.urgent[0]["per_minute"] == 101.2

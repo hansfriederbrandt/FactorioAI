@@ -192,3 +192,17 @@ def test_a_slot_block_whose_site_is_taken_up_is_offered_again():
     assert z2.unmark_built(gear.key)
     assert z2.slot_block("iron-gear-wheel").key == gear.key      # the rebuild goes back into its own slot
     assert not z2.unmark_built(gear.key)
+
+
+def test_a_make_block_left_unbuilt_is_named_after_a_while_and_not_again_at_once():
+    scan, w, base, z, seg = planned(FIXTURE)
+    z2 = _zones_copy(z, w)
+    for blk in z2.segment(1).blocks:
+        z2.mark_built(blk, (0, 0))
+    gear = next(b for b in z2.segment(1).blocks if b.product == "iron-gear-wheel" and not b.growth)
+    z2.unmark_built(gear.key)
+    assert z2.unbuilt_long(100.0, 10.0) == []                    # first seen now
+    assert z2.unbuilt_long(111.0, 10.0) == [gear.key]
+    assert z2.unbuilt_long(112.0, 10.0) == []                    # named again only after another 10 minutes
+    z2.mark_built(gear, (0, 0))
+    assert z2.unbuilt_long(130.0, 10.0) == [] and gear.key not in z2.unbuilt_since
