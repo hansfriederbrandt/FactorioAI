@@ -2523,6 +2523,34 @@ def grow_slot(crew, z, item: str, why: str = "") -> str | None:
     raise BuildError(f"every {item} slot factory has its slot full and the fastest machines unlocked")
 
 
+def replan_breaks(crew, z, old: int, seg) -> list[str]:
+    """What taking segment `old` over with `seg` would tear up: built blocks whose design or slot changes (or that
+    it drops) and laid bus pieces its plan no longer has. [] when it only adds beside what stands."""
+    out = []
+    try:
+        prev = z.segment(old)
+    except Exception as exc:  # noqa: BLE001 - no plan at hand: nothing can be checked, so nothing is risked
+        return [f"segment {old} could not be worked out ({type(exc).__name__})"]
+    built = (z.opened.get(old) or {}).get("built", {})
+    new_by_key = {b.key: b for b in seg.blocks if b.ok}
+    for p in prev.blocks:
+        if not p.ok or p.key not in built:
+            continue
+        b = new_by_key.get(p.key)
+        if b is None or not _same_block(p, b):
+            out.append(f"built block {p.key} in {p.slot.id} would be rebuilt")
+    site = bus_site(crew, old)
+    if site is not None:
+        try:
+            keys = {step_key(st) for job in seg.jobs().values() for st in job}
+        except Exception as exc:  # noqa: BLE001
+            return out + [f"the new bus could not be worked out ({type(exc).__name__})"]
+        stale = [k for k in (site.params.get("placed") or []) if tuple(k) not in keys]
+        if stale:
+            out.append(f"{len(stale)} laid bus piece(s) would come up for a re-route")
+    return out
+
+
 def add_extra(crew, z, item: str, per_min: float) -> SegBlock | None:
     """A factory for an item no era plans joins the zones bus-fed: the live plan is planned again with an extra
     block for it (its inputs bus items only), every block keeping its slot, the extra in a free one, the bus
@@ -2551,6 +2579,16 @@ def add_extra(crew, z, item: str, per_min: float) -> SegBlock | None:
     bad = list(seg.problems) + [b.key for b in seg.blocks if not b.ok and not b.growth]
     if blk is None or bad:
         crew.log(f"[zones] no {item} block fits the zones ({(bad or ['no design'])[0][:120]}): free-form")
+        plans.pop(nxt, None)
+        z._seg = {k: v for k, v in z._seg.items() if k[0] != nxt}
+        return None
+    breaks = replan_breaks(crew, z, cur, seg)
+    if breaks:
+        # an extra is an expansion: it goes in where nothing stands, beside what stands, or not at all. Never a
+        # re-plan that takes up laid bus or rebuilds a standing factory (run 20261130-150303, minute ~222: a 6/min
+        # belt factory re-planned the segment, ~120 bus poles came up for a re-route and a just-built gear factory
+        # was listed for rework)
+        crew.log(f"[zones] no {item} block in the zones without moving what stands ({breaks[0][:140]}): free-form")
         plans.pop(nxt, None)
         z._seg = {k: v for k, v in z._seg.items() if k[0] != nxt}
         return None
