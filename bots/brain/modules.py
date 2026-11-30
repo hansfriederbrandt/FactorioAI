@@ -2600,8 +2600,66 @@ class Pumpjack(Module):
                 (x0 - 1, y0), (x1 + 1, y0), (x0 - 1, y1), (x1 + 1, y1)]
 
 
+class Depot(Module):
+    """The crew's construction plates: one chest by a powered pole near the base, an inserter filling it from a
+    belt that the link step lays from a source with plates to spare. The crew builds from its own inventory, and
+    by mid-game every plate the base makes leaves on a belt (lines, columns), so it had nothing to take: run
+    20261130-103306 smelted its own plates in hand-fed furnaces 173 times and hand-mined their ore 70 times, 80
+    game seconds for every 40 ore."""
+    name = "depot"
+    describe = ("a construction depot: a chest by the base that a belt fills with one plate (its port wants "
+                "RATE a minute), where the crew takes the plates its builds need. The crew builds one by itself when "
+                "it would otherwise smelt and hand-mine for a build. args: {item}")
+    RATE = 30.0                       # a minute: a share of a line, never its whole flow
+
+    def kit(self, w, base, p):
+        return {"iron-chest": 1, "inserter": 1, "small-electric-pole": 1}
+
+    @staticmethod
+    def tiles(x: int, y: int) -> dict:
+        """A north-to-south column: the belt's approach, its end, the inserter (it picks from the end, to its north)
+        and the chest."""
+        return {"approach": (x, y - 2), "end": (x, y - 1), "inserter": (x, y), "chest": (x, y + 1)}
+
+    def build(self, w, base, p):
+        item = p.get("item")
+        if not item:
+            raise BuildError("a depot needs an item")
+        poles = base.powered_poles()
+        if not poles:
+            raise BuildError("a depot's inserter needs power: build steam_power first")
+        home = base.centre or w.pos
+        free_belt = getattr(w, "free_belt", None) or (lambda t: True)
+        best = None
+        for px, py in sorted(poles, key=lambda q: math.dist(q, home))[:12]:
+            for dx in range(-2, 3):                   # the inserter inside the pole's 5x5 supply area
+                for dy in range(-2, 3):
+                    x, y = px + dx, py + dy
+                    t = self.tiles(x, y)
+                    if not w.free({t["inserter"], t["chest"]}) or not all(free_belt(q) for q in (t["end"],
+                                                                                              t["approach"])):
+                        continue
+                    d = math.dist((x, y), home)
+                    if best is None or d < best[0]:
+                        best = (d, x, y)
+            if best is not None:
+                break
+        if best is None:
+            raise BuildError(f"no room for a {item} depot by the powered poles near the base")
+        _, x, y = best
+        t = self.tiles(x, y)
+        w.place("iron-chest", t["chest"][0] + 0.5, t["chest"][1] + 0.5, "north", {t["chest"]})
+        w.place("inserter", t["inserter"][0] + 0.5, t["inserter"][1] + 0.5, "north", {t["inserter"]})
+        w.keepout |= {t["end"], t["approach"]}          # nothing walls its belt's way in
+        site = Site(self.name, {"item": item, "ports": [{
+            "item": item, "end": list(t["end"]), "approach": list(t["approach"]), "inserter": list(t["inserter"]),
+            "chest": list(t["chest"]), "per_minute": self.RATE, "fed": None}]}, (x + 0.5, y + 0.5))
+        site.chests.append((t["chest"][0] + 0.5, t["chest"][1] + 0.5, item))
+        return site
+
+
 MODULES: dict[str, Module] = {m.name: m for m in (BurnerMine(), SteamPower(), Labs(), ResearchStation(), Factory(),
-                                                  Pumpjack(), ElectricMine())}
+                                                  Pumpjack(), ElectricMine(), Depot())}
 
 import sys as _sys  # noqa: E402
 

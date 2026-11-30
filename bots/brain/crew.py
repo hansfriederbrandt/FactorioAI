@@ -7314,6 +7314,18 @@ class Crew:
                                     or [0.0, self.line_rate(ln, s)])
                     share = max(0.0, 1.0 - load / supply) if supply > 0 else 0.0
                     out.append((x, y, 0.0 if _depleted(s) else self.ELECTRIC_PLATES_MIN * share, None))
+                elif s.kind == "smelter_column" and s.params.get("line"):
+                    # a field's or outpost's column: most of the base's plates by mid-game. What its line's links
+                    # do not draw backs up into its furnaces, where the crew picks it up. Run 20261130-103306:
+                    # eight columns made the plates while the crew counted them as nothing, smelted its own in
+                    # hand-fed furnaces and hand-mined their ore, 40 at a time, 70 times (80 game seconds each)
+                    ln = s.params["line"]
+                    supply = self.line_rate(ln, s)
+                    load = (self._budget(plate).get(tuple(ln["source"])) or [0.0, supply])[0] \
+                        if ln.get("source") else 0.0
+                    share = max(0.0, 1.0 - load / supply) if supply > 0 else 0.0
+                    each = supply / max(1, len([1 for *_, q in s.plate_furnaces if q == plate]))
+                    out.append((x, y, each * share, None))
                 elif s.kind == "electric_mine":
                     near = min(mine_chests, key=lambda c: math.dist(c, (x, y)), default=None)
                     ln = drained.get(near) if near is not None and math.dist(near, (x, y)) <= 3 else None
@@ -7321,6 +7333,10 @@ class Crew:
                     out.append((x, y, min(rate, left(near)) if ln is not None else rate, ln))
                 else:                                     # hand-fed smelters: what is inside, nothing more
                     out.append((x, y, 0.0, None))
+            if s.kind == "depot":                         # the crew's own: what its belt brings (once laid)
+                fed = any(pt.get("fed") for pt in s.params.get("ports", []))
+                out += [(x, y, MODULES["depot"].RATE if fed else 0.0, None) for x, y in mine_chests]
+                continue
             for x, y in mine_chests:                      # its rate is its furnace's (counted above)
                 out.append((x, y, 0.0, drained.get((x, y))))
         return out
@@ -7425,9 +7441,38 @@ class Crew:
                 time.sleep(pause)
                 waited = per_min * (time.monotonic() - t_wait) * self.w.speed / 60   # plates it should bring
                 continue
-            # too slow (or no furnaces yet): hand-mine ore and smelt it ourselves
+            # too slow: a construction depot the belts fill, once (then its chest is one of the smelters() above);
+            # only without one, hand-mine ore and smelt it ourselves
+            if self._ensure_depot(plate):
+                dry.clear()
+                continue
             self.hand_smelt(plate, ore, short)
         raise BuildError(f"could not get {total} {plate} in time")
+
+    DEPOT_RETRY_MIN = 30.0
+
+    def _ensure_depot(self, plate: str) -> bool:
+        """Build the crew's construction depot for a plate (modules.Depot: a chest a belt fills) when none stands
+        and plates of it leave on belts somewhere (a line or a column with a line, a linked chest). True: one was
+        built just now (the plate loop waits for its belt). A failed try is not repeated for DEPOT_RETRY_MIN."""
+        if any(s.kind == "depot" and s.params.get("item") == plate for s in self.base.sites):
+            return False
+        tried = self.__dict__.setdefault("_depot_tried", {})
+        if self._minute() - tried.get(plate, -1e9) < self.DEPOT_RETRY_MIN:
+            return False
+        tried[plate] = self._minute()
+        belted = any(s.params.get("line") and any(q == plate for *_, q in s.plate_furnaces) for s in self.base.sites) \
+            or any(ln.get("item") == plate for ln in self.links)
+        if not belted or not lines_ready(getattr(self, "kn", None)):
+            return False
+        try:
+            note = self.build({"do": "build", "module": "depot", "item": plate,
+                               "reflex": f"crew: its builds need {plate} and every plate of it leaves on a belt"})
+        except BuildError as exc:
+            self.log(f"[crew] no {plate} depot ({str(exc)[:120]}): smelting by hand meanwhile")
+            return False
+        self.log(f"[crew] {plate} construction depot: {str(note)[:160]}")
+        return True
 
     SMELTER_FURNACES = 4
 
