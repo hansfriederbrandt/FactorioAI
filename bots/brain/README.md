@@ -264,6 +264,14 @@ belt.
 - **Head.** The bus site carries one feed port per laid plate line, sized to what the active slots take.
   `zones.head_supply` covers short plates (spare under half the demand: `Crew._more_plates`, a dense field or
   a mine row) and proposes a `trunk` goal per unfed head port. The link step also feeds head ports in reach.
+- **Ore into the head.** While a head port wants more than its belt brings (`zones.head_short`: head columns on
+  their way count), every new field or outpost of that plate's ore (iron, copper; stone once bricks ride the
+  bus) is the head's (`zones.head_route`): its smelting column stands with its foot within
+  `HEAD_COLUMN_REACH` of the head port (`SmelterColumn.spots_near`, checked by `Crew.outpost_probe`) and its
+  line is belted into the port (`Crew._feed_head`). A second field of that ore runs its trunk into the first
+  one's side when the trunk's lane and the column take it (`Crew._head_join`; the column grows at its foot,
+  its short belt into the head taken up and laid again). No room by the head: placed as before. The bus report
+  (`segments`) lists per head port what fills it: belts, columns, and the outposts whose trunks feed them.
 - **Outputs.** A product another make block takes off the bus (gears, circuits) runs straight into its
   injection belt. Any other product (red, green: the labs slot is not built by the brain) goes into an
   inserter and chest on the spine edge, as before.

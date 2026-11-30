@@ -961,7 +961,10 @@ class Crew:
             rate *= 2
         n = max(1, min(24, math.ceil(outposts.DRILL_PER_MIN * drills / rate)))
         try:
-            out = dict(MODULES["smelter_column"].kit(self.w, self.base, {"resource": r, "count": n, "into": into}))
+            # a field joining the head column's trunk (_head_join) builds no column: its furnaces, if the column
+            # must grow, are made when it does
+            out = {} if params.get("join_column") is not None else \
+                dict(MODULES["smelter_column"].kit(self.w, self.base, {"resource": r, "count": n, "into": into}))
         except Exception:  # noqa: BLE001 - an estimate: the column's own build makes what is missing
             out = {}
         beside = params.get("near_base") or ((params.get("field") or d <= outposts.FIELD_SMELT_MAX) and into == "furnace")
@@ -1001,6 +1004,10 @@ class Crew:
     def _finish_outpost_once(self, site: Site) -> str:
         from . import outposts
         r = site.params["resource"]
+        if site.params.get("join_column") is not None:
+            joined = self._join_head_column(site)     # its trunk into the side of the head column's own
+            if joined is not None:
+                return joined
         col = next((s for s in self.base.of("smelter_column") if s.params.get("outpost") == site.id), None)
         if col is None:
             per = float(site.params.get("per_minute") or 30.0 * site.params.get("count", 2))
@@ -1050,12 +1057,222 @@ class Crew:
             if col is None:
                 return "its smelting column did not show up in the base; the link step tries again"
             col.params["outpost"] = site.id
+        if site.params.get("for_head") and outposts.column_into(site.params) == "furnace":
+            col.params["for_head"] = site.params["for_head"]     # the bus head's column (zones.head_chain)
         try:
             with self.w.step("build"):
                 rec = outposts.lay_trunk(self, site, col)
         except BuildError as exc:
             return f"column site {col.id} stands; the trunk failed for now ({str(exc)[:140]}); the link step retries"
-        return f"column site {col.id} and a {rec['belts']}-belt trunk from the outpost"
+        msg = f"column site {col.id} and a {rec['belts']}-belt trunk from the outpost"
+        if col.params.get("for_head"):
+            msg += self._feed_head(col)
+        return msg
+
+    # ------------------------------------------------------------ ore fields into the bus head
+    # Run 20261130-103306: 8 smelter columns, 6 outposts and 9 mine rows; 5 iron-ore trunks into 5 columns, each
+    # by its own patch, and their plates reached the bus head through 3 separate links. Once the floorplan's bus
+    # exists, a field of a head plate's ore (while the head wants more) smelts in a column beside the head port
+    # (zones.head_route, outpost_probe), whose line is a few belts into the port (_feed_head); a second field of
+    # that ore runs its trunk into the first one's side and the column grows at its foot (_join_head_column).
+    def _feed_head(self, col: Site) -> str:
+        """A head column's plates into its bus head port: an unfed port gets a link from the column's line (a
+        few belts: the column stands by the head); a fed one that gets less than the era takes gets the line
+        joined into its belt's side (_second_trunk from this source only). Returns a note ("; ...")."""
+        from . import zones
+        item = col.params.get("for_head")
+        hit = zones.head_port_for(self, item) if item else None
+        if hit is None:
+            return ""
+        bus, pt = hit
+        srcs = [q for q in self.outputs(item) if q[2] is col]
+        if not srcs:
+            return ""
+        if not pt.get("fed"):
+            try:
+                with self.w.step("build"):
+                    rec, how = self._link_port(pt, bus, srcs, [], kind="item")
+            except BuildError as exc:
+                self._note_link_fail(tuple(pt["end"]), item, bus, str(exc))
+                return f"; its plates into the bus head failed for now ({str(exc)[:100]}); the link step retries"
+            self._link_fails.pop(tuple(pt["end"]), None)
+            return f"; its plates go straight into the bus head ({rec['belts']} belts{how})"
+        try:
+            if zones.head_got(self, pt) >= zones.HEAD_FULL * zones.head_want(pt):
+                return "; the bus head gets what it takes: its line is spare for other links"
+            done = self._second_trunk(bus, item, only=srcs)
+        except BuildError as exc:
+            return f"; joining its plates into the head's belt failed for now ({str(exc)[:100]})"
+        return f"; {done}" if done else "; its plates join the head's belt from the side once a route opens (boost)"
+
+    def _head_trunk(self, col: Site | None) -> dict | None:
+        """The trunk that brings a column its ore from its first outpost (not a joined one)."""
+        if col is None:
+            return None
+        return next((ln for ln in self.links if ln.get("kind") == "trunk" and ln.get("to_site") == col.id
+                     and ln.get("joins") is None), None)
+
+    def _head_link_of(self, col: Site) -> tuple[dict | None, str | None]:
+        """(the one link that takes a column's line on into a bus head port, why the line is held otherwise).
+        Only such a link may be taken up while the column grows at its foot and laid again after: a tapped line,
+        a belt others feed into, or a link to anything else stays as it is."""
+        ln = col.params.get("line")
+        if not ln:
+            return None, None
+        src = tuple(ln["source"])
+        outs = [q for q in self.links if tuple(q.get("source") or ()) == src]
+        if ln.get("taps"):
+            return None, "its plate line is tapped by other links"
+        if not outs:
+            return None, None
+        if len(outs) > 1 or outs[0].get("taps") or not (outs[0].get("port") or {}).get("bus_head") \
+                or any(q.get("boost_into") is outs[0] for q in self.links):
+            return None, "its plate line is belted on to more than the bus head"
+        return outs[0], None
+
+    def _join_furnaces(self, col: Site, per: float) -> int:
+        """Furnaces a column needs on top for `per` more ore a minute (what its furnaces smelt beyond the ore its
+        outposts bring first)."""
+        from . import outposts
+        cm = MODULES["smelter_column"]
+        ore = sum(float(o.params.get("per_minute") or outposts.DRILL_PER_MIN * int(o.params.get("count") or 0))
+                  for o in self.base.of("outpost") if o.params.get("trunk_to") == col.id)
+        need = per - (cm.ore_in(col) - ore)
+        return 0 if need <= 0.5 else math.ceil(need / cm.ore_in(col, 1))
+
+    def _join_why(self, col: Site, trunk: dict, per: float) -> str | None:
+        """Why a field mining `per` ore a minute cannot join this head column (None: it can): the lane of the
+        trunk it runs into carries the rest (a side-load fills one lane: the first field's share of it, every
+        joined field, and this one), and the column smelts it, grown at its foot where needed (grow_why; the one
+        link from its foot into the head counts as movable)."""
+        from . import belts
+        cm = MODULES["smelter_column"]
+        first = self.base.get(trunk.get("outpost"))
+        fp = float((first.params.get("per_minute") if first is not None else 0) or 0)
+        lane = fp / 2 if first is not None and first.params.get("dense") else fp
+        lane += sum(float(o.params.get("per_minute") or 0) for o in self.base.of("outpost")
+                    if o.params.get("trunk_to") == col.id and (first is None or o.id != first.id))
+        cap = belts.TIER_ROOM * belts.tier_of(trunk.get("belt_tier"))["per_minute"] / 2
+        if lane + per > cap:
+            return f"one lane of its trunk carries {cap:.0f} ore/min, {lane:.0f} on it already"
+        furn = self._join_furnaces(col, per)
+        if not furn:
+            return None
+        moved, held = self._head_link_of(col)
+        if held:
+            return held
+        ignore = set(belts.tiles_of(moved["steps"])) if moved is not None and moved.get("steps") else set()
+        return cm.grow_why(self.w, col, furn, ignore=ignore)
+
+    def _head_join(self, params: dict) -> str:
+        """A field for the bus head (for_head) joins the head column of its plate already there when one can take
+        it (_join_why): params["join_column"]. Returns a note."""
+        from . import outposts
+        plate = params.get("for_head")
+        if not plate or params.get("join_column") is not None or outposts.column_into(params) != "furnace":
+            return ""
+        per = outposts.DRILL_PER_MIN * MODULES["outpost"]._n(params, getattr(self.kn, "unlocked", None))
+        whys = []
+        for col in self.base.of("smelter_column"):
+            if col.params.get("for_head") != plate or col.params.get("resource") != params.get("resource"):
+                continue
+            trunk = self._head_trunk(col)
+            if trunk is None:
+                continue
+            try:
+                why = self._join_why(col, trunk, per)
+            except Exception as exc:  # noqa: BLE001 - a column of its own then, as before
+                why = f"{type(exc).__name__}: {str(exc)[:60]}"
+            if why is None:
+                params["join_column"] = col.id
+                return f"its trunk joins head column site {col.id}'s"
+            whys.append(f"site {col.id}: {why}")
+        if whys:
+            self.log(f"[crew] no {plate} head column takes another field ({'; '.join(whys)[:200]}): a column of its own")
+        return ""
+
+    def _join_head_column(self, site: Site) -> str | None:
+        """Finish a field that joins a head column: the column grows at its foot when it must (the drills' ore never
+        waits on furnaces), then the trunk runs into its first trunk's side. None when it cannot (the column or
+        its trunk gone, the column cannot grow): the keys are dropped and the caller builds a column of its own."""
+        from . import outposts
+        col = self.base.get(site.params.get("join_column"))
+        trunk = self._head_trunk(col)
+        per = float(site.params.get("per_minute") or outposts.DRILL_PER_MIN * int(site.params.get("count") or 0))
+
+        def give_up(why: str) -> None:
+            self.log(f"[crew] outpost {site.id} does not join head column site {site.params.get('join_column')}: "
+                     f"{why}; a column of its own")
+            for k in ("join_column", "join_at"):
+                site.params.pop(k, None)
+        if col is None or trunk is None:
+            give_up("the column or its trunk is gone")
+            return None
+        note = ""
+        furn = self._join_furnaces(col, per)
+        if furn:
+            try:
+                note = self._grow_head_column(col, furn) + "; "
+            except BuildError as exc:
+                give_up(str(exc)[:120])
+                return None
+        targets = [site.params["join_at"]] if site.params.get("join_at") else []
+        targets += [t for t, _ in sorted(self._sideload_ports([trunk], site.params["resource"]),
+                                         key=lambda q: math.dist(q[0]["end"], site.params["head"]))[:3]
+                    if not targets or tuple(t["end"]) != tuple(targets[0]["end"])]
+        errors = []
+        for tgt in targets:
+            try:
+                with self.w.step("build"):
+                    rec = outposts.lay_trunk(self, site, col, target=tgt, joins=trunk)
+            except BuildError as exc:
+                errors.append(str(exc)[:100])
+                continue
+            return (note + f"a {rec['belts']}-belt trunk into the side of head column site {col.id}'s trunk (one ore "
+                    f"belt home, {col.params.get('count')} furnaces)")
+        give_up("no trunk route into its trunk's side: " + ("; ".join(errors) or "no side spot")[:100])
+        return note + "its trunk found no way into the head column's trunk; the next try builds a column of its own"
+
+    def _grow_head_column(self, col: Site, furn: int) -> str:
+        """`furn` more furnaces at a head column's foot. Its one link into the bus head (from its foot) is taken up
+        while it grows and laid again from the new foot; it goes back as it was when the column cannot grow."""
+        from . import belts
+        cm = MODULES["smelter_column"]
+        moved, held = self._head_link_of(col)
+        if held:
+            raise BuildError(held)
+        ignore = set(belts.tiles_of(moved["steps"])) if moved is not None and moved.get("steps") else set()
+        why = cm.grow_why(self.w, col, furn, ignore=ignore)
+        if why is not None:
+            raise BuildError(f"column site {col.id} cannot grow: {why}")
+        self._grow_make(cm.grow_kit(col, furn))       # made first: the head is never without its belt for long
+        port = bus = None
+        if moved is not None:
+            port, bus = moved["port"], self.base.get(moved["to_site"])
+            self._unlink(moved)
+        try:
+            why = cm.grow_why(self.w, col, furn)
+            if why is not None:
+                raise BuildError(f"column site {col.id} cannot grow: {why}")
+            self.w.doing(f"growing column site {col.id} for a second field")
+            with self._margins_lifted(col):
+                self._grow_parts(col, lambda: cm.grow_place(self.w, col, furn))
+        except BuildError:
+            if moved is not None:
+                self._restore(moved)
+            raise
+        msg = f"column site {col.id} grew by {furn} furnaces to {col.params['count']}"
+        if moved is not None and bus is not None:
+            srcs = [q for q in self.outputs(moved["item"]) if q[2] is col]
+            try:
+                with self.w.step("build"):
+                    rec, _ = self._link_port(port, bus, srcs, [], kind="item")
+                msg += f", its plates belted into the bus head again ({rec['belts']} belts)"
+            except BuildError as exc:
+                self._note_link_fail(tuple(port["end"]), moved["item"], bus, str(exc))
+                msg += f"; its belt into the bus head is not laid again yet ({str(exc)[:80]}): the link step retries"
+        self.log(f"[crew] {msg}")
+        return msg
 
     def _outpost_trunk(self, col: Site, port: dict) -> str:
         """A trunk goal into a column's ore port: from its outpost's head (outposts.lay_trunk, routed by plan_trunk
@@ -1084,8 +1301,35 @@ class Crew:
     def outpost_probe(self, p: dict, head: tuple, start: tuple, taken: set, drills: int):
         """Before an outpost places anything (outposts.Outpost.trunk_probe): where its smelting column would go
         and whether a trunk route joins its head to the column's ore port. Returns (why not or None, the
-        column's spot (bx, by) or None)."""
+        column's spot (bx, by) or None).
+        A field for the bus head (zones.head_route, head_plates_goal) first tries to join the trunk of the head
+        column already there (join_column: its trunk then runs into that trunk's side, no column at all), then a
+        column of its own whose foot is a few belts from the head port. A field routed to the head on its own
+        (head_auto) falls back to today's placement when neither fits; the keys are dropped from p then, so the
+        built site says what was really planned."""
         from . import outposts
+        if p.get("join_column") is not None:
+            why = self._probe_join(p, tuple(start), set(taken))
+            if why is None:
+                return None, None
+            self.log(f"[crew] outpost probe: no join into head column site {p['join_column']} ({why}): a column "
+                     "of its own")
+            p.pop("join_column", None)
+            p.pop("join_at", None)
+        if p.get("column_near") is not None and outposts.column_into(p) == "furnace":
+            why, at = self._probe_column(p, head, start, taken, drills, at_head=True)
+            if why is None or not p.get("head_auto"):
+                return why, at
+            self.log(f"[crew] outpost probe: no column beside the bus head ({why}): placed as before")
+            for k in ("column_near", "for_head", "head_auto"):
+                p.pop(k, None)
+        return self._probe_column(p, head, start, taken, drills)
+
+    def _probe_column(self, p: dict, head: tuple, start: tuple, taken: set, drills: int, at_head: bool = False):
+        """outpost_probe for a column of its own: (why not or None, its spot or None). `at_head`: beside the bus
+        head port at p["column_near"], spots whose foot is within zones.HEAD_COLUMN_REACH of it first; a field
+        routed there on its own (head_auto) takes no other spot."""
+        from . import outposts, zones
         r = p["resource"]
         col = MODULES["smelter_column"]
         per = outposts.DRILL_PER_MIN * max(1, drills)
@@ -1099,14 +1343,29 @@ class Crew:
         if p.get("near_base") or ((p.get("field") or math.dist(head, home) <= outposts.FIELD_SMELT_MAX)
                                   and into == "furnace"):
             cp["near"] = list(head)
-        if p.get("column_near") and into == "furnace":    # the bus head's own field: its column by the head
+        spots: list = []
+        if at_head:                                        # the bus head's field: its column by the head
             cp["near"] = cp["toward"] = list(p["column_near"])
+            hp = zones.head_port_for(self, p.get("for_head")) if p.get("for_head") else None
+            avoid = {tuple(hp[1]["end"]), tuple(hp[1]["approach"])} if hp is not None else set()
+            try:
+                spots = col.spots_near(self.w, self.base, cp, p["column_near"], zones.HEAD_COLUMN_REACH, limit=3,
+                                       avoid=avoid)
+            except BuildError:
+                spots = []
         skip: list = []
-        for _ in range(3):
-            found = col.find_spot(self.w, self.base, cp, skip=skip)
-            if found is None:
-                return (f"no clear ground for its {n}-furnace smelting column", None)
-            bx, by, size = found
+        tries = 0
+        while tries < 3 + len(spots):
+            tries += 1
+            if spots:
+                bx, by, size = spots.pop(0)
+            else:
+                if at_head and p.get("head_auto"):
+                    break                                  # routed to the head on its own: nowhere else there
+                found = col.find_spot(self.w, self.base, cp, skip=skip)
+                if found is None:
+                    return (f"no clear ground for its {n}-furnace smelting column", None)
+                bx, by, size = found
             area = col.tiles(bx, by, size, col.layout(self.w, cp), col.electric(self.w, cp))
             port = {"item": r, "end": [bx, by - 1], "approach": [bx, by - 2]}
             appr = (bx, by - 2)
@@ -1122,11 +1381,32 @@ class Crew:
                                         block=(set(taken) | set(area)) - {(bx, by - 1), appr})
             if steps:
                 self.log(f"[crew] outpost probe: a {len(steps)}-step trunk from {list(start)} reaches a column "
-                         f"at ({bx}, {by})")
+                         f"at ({bx}, {by})" + (" beside the bus head" if at_head else ""))
                 return None, (bx, by)
             skip.append((bx, by))
+        if at_head and not skip:
+            return (f"no clear ground for its {n}-furnace column within {zones.HEAD_COLUMN_REACH} tiles of the "
+                    "bus head", None)
         return (f"no trunk route from its head at {list(start)} to any of {len(skip)} column spots "
                 f"({round(math.dist(start, home))} tiles from the base)", None)
+
+    def _probe_join(self, p: dict, start: tuple, taken: set) -> str | None:
+        """Can this field's trunk run into the side of the head column's trunk (p["join_column"])? Sets p["join_at"]
+        to the side spot that a route reaches. Returns why not, or None."""
+        from . import outposts
+        col = self.base.get(p.get("join_column"))
+        trunk = self._head_trunk(col) if col is not None else None
+        if trunk is None:
+            return "its head column or that column's trunk is gone"
+        targets = sorted(self._sideload_ports([trunk], p["resource"]), key=lambda q: math.dist(q[0]["end"], start))
+        for tgt, _ in targets[:4]:
+            if outposts.plan_trunk(self, start, tgt, block=set(taken)):
+                p["join_at"] = tgt
+                self.log(f"[crew] outpost probe: its trunk runs into the side of head column site {col.id}'s trunk "
+                         f"at {tgt['end']}")
+                return None
+        return ("its trunk has no straight stretch to join from the side" if not targets else
+                f"no trunk route to the side of its trunk ({len(targets[:4])} spots tried)")
 
     def _new_column(self, before: set) -> Site | None:
         """The smelter column a build just added (None: it added none)."""
@@ -1943,6 +2223,14 @@ class Crew:
         first += self._plates_first(mod.name, params)
         from . import zones as _zones          # a slot factory: the bus lines it draws on and plates into the head
         first += _zones.bus_first(self, mod.name, params)
+        if mod.name == "outpost":             # a head plate's ore: its column by the bus head, or the head column's
+            try:
+                notes = [q for q in (_zones.head_route(self, params), self._head_join(params)) if q]
+            except Exception as exc:  # noqa: BLE001 - placed as before
+                notes = []
+                self.log(f"[crew] head routing skipped: {type(exc).__name__}: {str(exc)[:100]}")
+            if notes:
+                first += "for the bus head: " + ", ".join(notes) + "; "
         if mod.name == "factory" and not params.get("supply_at"):
             spots = self.supply_spots(params)              # after plates first: its new rows count too
             if spots:
@@ -5384,10 +5672,11 @@ class Crew:
             got = min(got, cap + side)
         return got
 
-    def _second_trunk(self, site: Site, item: str | None) -> str | None:
+    def _second_trunk(self, site: Site, item: str | None, only: list | None = None) -> str | None:
         """A fed port whose belt brings less than it takes gets a second long belt from another source, joined into
         its belt from the side near the port: two belts home, not one belt split among more than it carries (the
-        first trunk from a far mine is often one line's worth). None when no port is short or nothing reaches."""
+        first trunk from a far mine is often one line's worth). None when no port is short or nothing reaches.
+        `only`: these sources and no others (a head column's line beside the bus head: _feed_head)."""
         from . import belts, outposts
         budget = self._budget()
         for pt in site.params.get("ports", []):
@@ -5411,7 +5700,8 @@ class Crew:
             if root is None or short <= 0.5:
                 continue
             targets = sorted(self._sideload_ports(chain, it), key=lambda q: math.dist(q[0]["end"], pt["end"]))[:4]
-            srcs = [q for q in self._free_outputs(it, site, short) if (q[0], q[1]) != tuple(root)]
+            srcs = [q for q in (only if only is not None else self._free_outputs(it, site, short))
+                    if (q[0], q[1]) != tuple(root)]
             srcs = sorted(srcs, key=lambda q: self._manhattan(q[:2], pt["end"]))[:self.TRUNK_SOURCES]
             if not targets or not srcs:
                 continue
