@@ -639,6 +639,7 @@ class LLMStrategist:
         self.timeout_s = 120.0          # the OpenAI client's own default is 10 minutes plus retries
         self.last_latency = 0.0
         self.fallback = fallback or ScriptedStrategist()
+        self.effort: str | None = None   # reasoning effort (Claude: medium, run 20261130-150303's costs)
 
     def plan(self, rep: dict) -> dict:
         if self.cost_usd >= self.max_cost:
@@ -655,7 +656,7 @@ class LLMStrategist:
                 if hasattr(self.client, "with_options") else self.client
             resp = client.chat.completions.create(
                 model=self.model, messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-                response_format={"type": "json_object"})
+                response_format={"type": "json_object"}, **({"reasoning_effort": self.effort} if self.effort else {}))
         except Exception as exc:  # noqa: BLE001 - a failed or slow call never stops the crew
             self.last_latency = round(time.monotonic() - t0, 1)
             self.log(f"[brain] model call failed after {self.last_latency} s ({str(exc)[:120]}); "

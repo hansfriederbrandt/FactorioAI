@@ -290,8 +290,8 @@ def _short_supply(crew) -> list[str]:
     return out
 
 
-LOG_LINES = 60                 # the run's own recent log lines in its report (120 cost ~10k tokens a look)
-RATE_KEEP = 16                 # production snapshots kept, one per look
+LOG_LINES = 40                 # the run's own recent log lines in its report (120 cost ~10k tokens a look)
+RATE_KEEP = 10                 # production snapshots kept, one per look
 RATE_ITEMS = ("coal", "iron-ore", "copper-ore", "stone", "iron-plate", "copper-plate", "steel-plate", "stone-brick",
               "iron-gear-wheel", "copper-cable", "electronic-circuit", "advanced-circuit", "plastic-bar", "sulfur",
               "engine-unit", "automation-science-pack", "logistic-science-pack", "chemical-science-pack")
@@ -433,10 +433,10 @@ def full_report(crew, base_report: dict, results: list[dict], previous: list[dic
         "plates": plates,
         "lines": lines,
         "power": power,
-        "flows": fl[:40],
-        "inventory_full": dict(sorted(w.inventory.items(), key=lambda kv: -kv[1])),
+        "flows": fl[:25],
+        "inventory_full": dict(sorted(w.inventory.items(), key=lambda kv: -kv[1])[:30]),
         "results_history": [{"goal": _short(r["goal"]), "ok": r["ok"], "minutes": r.get("game_minutes"),
-                             "result": str(r.get("result", ""))[:220]} for r in results[-40:]],
+                             "result": str(r.get("result", ""))[:220]} for r in results[-25:]],
         "short_supply": _short_supply(crew),
         "forbidden": [{"match": f["match"], "minutes_left": round((f["until"] - w.now_tick()) / 3600, 1),
                        "why": f.get("why", "")} for f in active_forbids(crew)],

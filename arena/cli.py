@@ -147,7 +147,10 @@ def cmd_local_run(args) -> None:
                     strategist = LLMStrategist(openai_bot.make_client(args.provider, None, None), model,
                                                session.task.public(), max_cost_usd=args.max_cost,
                                                log=lambda *a: print(*a, flush=True))
-                    print(f"brain bot, strategist {model}, cost cap ${args.max_cost}", flush=True)
+                    if args.provider == "anthropic":   # Sonnet's default effort is high: medium plans as well here
+                        strategist.effort = "medium"
+                    print(f"brain bot, strategist {model}" + (f" (reasoning {strategist.effort})" if strategist.effort
+                                                              else "") + f", cost cap ${args.max_cost}", flush=True)
                 designer = None
                 if args.placer != "search" or args.designer_model:
                     from fab.bench import make_designer  # type: ignore

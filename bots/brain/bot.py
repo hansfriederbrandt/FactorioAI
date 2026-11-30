@@ -21,6 +21,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+PLAN_GAP_MIN = 4.0              # game minutes between strategist asks, except when the plan ran out or a milestone came
 LOG_KEEP = 120                  # lines of the run's own log the overseer reads (play: log_tail)
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "sdk"))
@@ -601,6 +602,10 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
                                 "result": crew.wait(45), "game_minutes": 0.75})
             replan = (not goals or bool(new) or fails_in_row >= 2 or bool(fresh) or bool(why)
                       or world.now_tick() - last_plan_tick > replan_minutes * 3600)
+            if replan and goals and not new and world.now_tick() - last_plan_tick < PLAN_GAP_MIN * 3600:
+                # alerts, failures and the supervisor's asks wait for the gap; the plan in hand runs meanwhile (run
+                # 20261130-150303: a failing workshop and fresh alerts asked the strategist 6 times in 9 minutes)
+                replan = False
             if replan and pending is None:
                 if fails_in_row >= 2:
                     parked = parked + list(goals)       # the plan went wrong: ask before doing more of it (what
