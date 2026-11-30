@@ -230,7 +230,7 @@ VET_NEAR = 64                    # the coal patch must be within this many tiles
 VET_MIN_COAL_TILES = 200         # the biggest coal patch within VET_NEAR tiles has at least this many tiles ...
 VET_MIN_COAL_ORE = 100_000       # ... and at least this much coal (checked when the survey reports amounts)
 VET_MAX_CRUDE = 250              # nearest crude oil at most this far (none in the survey radius: reject)
-VET_MIN_IRON_ORE = 1_000_000     # iron ore within the survey's ore radius (150 tiles)
+VET_MIN_IRON_ORE = 400_000       # iron ore within 150 tiles: 40 sampled maps (2026-11-30) had 200k-670k, one patch each
 VET_ORE_PER_TILE = 600           # typical ore per tile near spawn, for a report with tile counts but no amounts
 
 

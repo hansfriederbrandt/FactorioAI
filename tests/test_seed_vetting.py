@@ -64,7 +64,7 @@ def test_a_good_map_passes(monkeypatch):
     ({"coal_amount": 50_000}, "coal patch near spawn too poor"),
     ({"crude": 369.0}, "crude oil too far (369.0)"),                                         # run 4f7178
     ({"crude": None}, "no crude oil within 256 tiles"),
-    ({"iron_amount": 600_000}, "too little iron within 150 tiles"),
+    ({"iron_amount": 300_000}, "too little iron within 150 tiles"),
 ])
 def test_hard_maps_are_rejected(monkeypatch, kw, reason):
     ok, why = _vet(monkeypatch, _survey(**kw))
@@ -74,9 +74,9 @@ def test_hard_maps_are_rejected(monkeypatch, kw, reason):
 def test_iron_without_amounts_counts_tiles_times_typical_ore(monkeypatch):
     import watchdog as w
     s = _survey()
-    s["totals"]["iron-ore"] = {"tiles": 1000, "amount": 0}
+    s["totals"]["iron-ore"] = {"tiles": 500, "amount": 0}
     ok, why = _vet(monkeypatch, s)
-    assert not ok and f"({1000 * w.VET_ORE_PER_TILE} ore)" in why
+    assert not ok and f"({500 * w.VET_ORE_PER_TILE} ore)" in why
     s["totals"]["iron-ore"] = {"tiles": 2000, "amount": 0}
     assert _vet(monkeypatch, s)[0]
 
