@@ -1453,6 +1453,10 @@ class Supervisor:
                 self.replan_reason = f"{who}: {d.get('note', '')}"[:160]
                 self.last_replan_tick = tick
                 changed.append("ask the strategist")
+        if not changed and who == "assessor" and d.get("note"):
+            # every answer is logged, also when it changes nothing (a duplicate of queued work, nothing new): its
+            # model can only be judged on what it said (run 20261130-150303: 21 Haiku calls left no trace)
+            changed = ["no change"]
         if changed:
             self.log(f"[supervisor] {who}: {d.get('note', '')[:120]} -> {changed}")
             self.event("assess", who=who, note=d.get("note"), changes=changed)
