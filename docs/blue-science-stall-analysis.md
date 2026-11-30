@@ -149,3 +149,66 @@ holes, labs that can't be reached, coal crises. Research also stalls for 40 to 1
 4. **Production-based health everywhere.** The deciders see "stage X makes 0/min, its input Y arrives at 0/min, Y's
    source has Z in its chest", which is the bottleneck chain extended through the oil chain. They no longer see "port not
    belted".
+
+## What was changed (2026-11-30, the fix plan)
+
+Measured against the baseline in docs/blue-baseline.tsv (tools/blue_metrics.py). Every fix has tests that failed
+before it. None of it has run in a real game yet.
+
+**Linear progress (zones.py).**
+- The first floorplan reserves every era up to purple (FINAL_ERA = 3), falling back era by era when the map has no
+  room. A short plan is no longer accepted silently.
+- An era change keeps every built block as it stands and gives it a target rate. Growth starts at once: in place,
+  then its copy, then faster machines.
+- The labs have every pack lane up to purple from segment 1.
+- An era opens on its first own recipe. A block whose recipe is still locked waits in its slot.
+- Past purple, a second labs block goes in beside the first.
+- tests/test_zones_walk.py walks eras 1 to 3, and checks that nothing built is ever reworked or removed.
+- **Known limit:** era 4 can't open on the fixture map. No 5-pack lab layout fits a slot, an older Atlas limit.
+
+**Slots on request.**
+- `{"do": "expand_slots", "count": n}` grows the spine for more reserve slots. Any decider may order it.
+- The zones ask for it themselves when fewer than 2 spares are free.
+
+**Bottleneck 1 (oil).**
+- Pumpjacks are sized from the wells' real yield (`world.crude_per_min`, `pumpjacks_for`), and more are added when
+  refineries starve.
+- Crude pipes may use the zones' oil corridor. In run 1130-1503 a pumpjack's output sat on the spine.
+- A blocked pumpjack is turned to a free side.
+- The crude route is checked before any cell is placed, and the refinery takes the floor edge nearest the oil.
+- **Oil block in the floorplan** (bots/brain/oil_zone.py, module `oil_zone`):
+  - Atlas's oil-zone builder puts the refinery, plastic and sulfur plants in the 3 reserved oil slots, with the
+    pumpjack field sized to 1.2x the crude need.
+  - Plastic and sulfur go down the oil corridor onto the bus, and coal goes back up to the oil block.
+  - On 9 of 19 maps with crude it designs clean. The rest, and worlds whose era 2 opened earlier, fall back to
+    the workshop.
+  - Not run in game yet.
+
+**Bottleneck 2 (logistics).**
+- Head inputs with no field (steel, plastic, sulfur) get a producer sized to the gap whenever the head runs short.
+- Steel demand counts slot blocks and the bus head.
+- The courier runs during builds when a cell within 100 tiles is starved, and labs are fed when research stalls.
+- A trunk into the bus is no longer refused. That guard bug caused 17 and 44 refusals per run.
+
+**Bottleneck 3 (era change).** Covered by linear progress: nothing is torn down.
+
+**Bottleneck 4 (huge builds).**
+- The 16,000-plate gather was the whole era-2 bus folded into one factory's kit. Kits now come in parts sized to
+  free slots, a single gather is capped at 1.5x its plan, and a double count of raw items is fixed.
+- Removed buildings are stashed.
+- Any goal ends after 60 game minutes unless the overseer overrides.
+- A factory that fails to fit 3 times is built per stage.
+- Saves happen at safe points inside long goals, and the goal goes back to the front of the queue on resume.
+- No factories are built for locked recipes.
+
+**Bottleneck 5 (health).**
+- Patrol history gives a measured makes/min per site.
+- A site that produced in the last 10 minutes can't be removed or replaced without an override.
+- Courier-fed ports are not called broken.
+
+**Bottleneck 6 (deciders).**
+- Refusals are remembered and shown, the assessor's own included.
+- Strategist goals that are still valid carry over unless its plan drops them by name.
+- Close-out outposts wait while science is short, unless ore runs low.
+- All three deciders share `science_frontier`: the next pack, stage by stage from crude oil up, with the first short
+  stage named.
