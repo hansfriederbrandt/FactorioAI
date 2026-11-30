@@ -1181,10 +1181,13 @@ function busShape(P, bus) {
 }
 async function zonesPlan(d) {
   const z = (d.live || {}).zones;
+  if (d.id !== ZN.run) {                     // another run: the last run's floorplan must not stay on screen
+    ZN.rev = null; ZN.run = d.id; ZN.plan = null; ZN.img = null; ZN.bus = []; ZN.busShape = null;
+  }
   document.body.classList.toggle("zoned", !!(z && z.plan_rev));
   ZN.pos = ((d.live || {}).world || {}).position || null;
-  if (!z || !z.plan_rev || (z.plan_rev === ZN.rev && d.id === ZN.run)) return;
-  ZN.rev = z.plan_rev; ZN.run = d.id;
+  if (!z || !z.plan_rev || z.plan_rev === ZN.rev) return;
+  ZN.rev = z.plan_rev;
   try {
     const r = await fetch(`/api/zones-plan/${d.id}`, { cache: "no-store" });
     if (!r.ok) return;
