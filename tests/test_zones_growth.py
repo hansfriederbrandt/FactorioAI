@@ -146,22 +146,37 @@ def test_more_of_a_slot_item_grows_its_slot_factory_instead_of_a_free_form_one(m
     assert any(g.get("do") == "upgrade" and g.get("site") == site.id for g in crew.urgent)
 
 
-def test_only_science_goals_turn_into_slot_growth():
+def test_science_goals_and_deciders_own_factory_orders_turn_into_slot_growth():
     from types import SimpleNamespace
     from brain.crew import Crew
+    from brain.world import BuildError
     scan, w, base, z, seg = planned(FIXTURE)
     z2 = _zones_copy(z, w)
     for blk in z2.segment(1).blocks:
         z2.mark_built(blk, (0, 0))
     calls = []
-    crew = SimpleNamespace(zones=z2, log=lambda *a: None, _intermediate_depth=0)
+    crew = SimpleNamespace(zones=z2, log=lambda *a: None, _intermediate_depth=0, current=None)
     real = zones.grow_slot
     zones.grow_slot = lambda c, zz, item, why="": calls.append(item) or f"grew {item}"
     try:
         assert Crew._grow_slot_instead(crew, {"item": "automation-science-pack"}) == "grew automation-science-pack"
-        assert Crew._grow_slot_instead(crew, {"item": "iron-gear-wheel"}) is None        # a free-form consumer's
+        assert Crew._grow_slot_instead(crew, {"item": "iron-gear-wheel"}) is None        # inside another goal
+        gears = {"do": "build", "module": "factory", "item": "iron-gear-wheel", "per_minute": 60}
+        crew.current = {"goal": gears}                                                   # a decider's own order
+        assert Crew._grow_slot_instead(crew, dict(gears)) == "grew iron-gear-wheel"
+        crew.current = {"goal": {"do": "replace", "site": 64, "with": gears}}            # a free-form one's
+        assert Crew._grow_slot_instead(crew, dict(gears)) is None
         crew._intermediate_depth = 1
         assert Crew._grow_slot_instead(crew, {"item": "logistic-science-pack"}) is None  # a feeder: free-form
+        crew._intermediate_depth = 0
+
+        def full(c, zz, item, why=""):
+            raise BuildError("slot full")
+        zones.grow_slot = full
+        crew.current = {"goal": gears}
+        with pytest.raises(BuildError, match="override"):
+            Crew._grow_slot_instead(crew, dict(gears))                                  # no second copy
+        assert Crew._grow_slot_instead(crew, {**gears, "override": "why"}) is None      # override: free-form
     finally:
         zones.grow_slot = real
-    assert calls == ["automation-science-pack"]
+    assert calls == ["automation-science-pack", "iron-gear-wheel"]

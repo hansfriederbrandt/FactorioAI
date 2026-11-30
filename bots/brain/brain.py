@@ -465,6 +465,10 @@ The floorplan (when the report has "zones"): the base grows along a main bus. A 
 head past reserved slots, and slot factories (sites with a "slot") take their inputs from the bus. When the bus
 runs short, the fix is plates into its head ("trunk" on the bus site, or a bigger smelter feeding it); never
 forbid the bus's trunks and never replace or remove a slot factory to route around the bus (both are refused).
+Every factory goes into the zones: an item no floorplan era makes takes a free slot of its own (the spine grows
+for one); a factory ordered for an item a slot already makes grows that slot factory instead (more machines in its
+slot, then faster machines), never a second copy; an item a later era makes waits for that era's slot (the reply
+says which research opens it). A factory outside the zones only with an overseer "override" reason.
 
 One agenda, shared by every decider ("agenda" in the report): every queued goal with who asked for it, the
 overseer's vetoes, the goals the overseer dropped recently and why, and the latest decisions with their authors.

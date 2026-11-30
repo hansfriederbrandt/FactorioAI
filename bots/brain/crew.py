@@ -1694,17 +1694,29 @@ class Crew:
         item = goal.get("item")
         if z is None or not item or goal.get("free_form") or not getattr(z, "opened", None):
             return None
-        # science packs only: they reach the slot's labs by the bus whichever slot factory makes them. Gears or
-        # circuits asked for by a free-form factory (a feeder, a close-out port) must reach that factory: extra on
-        # the bus would not, so those stay free-form beside their consumer
-        if not item.endswith("science-pack") or getattr(self, "_intermediate_depth", 0):
+        # science packs: they reach the slot's labs by the bus whichever slot factory makes them. Any other item
+        # a slot makes, when a decider orders a factory of it as a goal of its own: more of it on the bus, so its
+        # slot factory grows (one slot factory per item; a second one outside the zones only by override). Gears
+        # or circuits asked for by a free-form factory (a feeder, a close-out port, a replace of a free-form
+        # factory) must reach that factory: extra on the bus would not, so those stay free-form beside it
+        if getattr(self, "_intermediate_depth", 0):
             return None
+        cur = (self.current or {}).get("goal") or {}
+        own_order = cur.get("do") == "build" and cur.get("item") == item and not goal.get("for_inputs") \
+            and not str(goal.get("reflex") or cur.get("reflex") or "").startswith("close-out")
+        if not (item.endswith("science-pack") or own_order):
+            return None
+        override = goal.get("override") or cur.get("override")
         try:
             from . import zones as zmod
             return zmod.grow_slot(self, z, item, why=str(goal.get("reflex") or "a factory goal")[:80])
         except BuildError as exc:
-            self.log(f"[zones] the {item} slot factory cannot grow ({str(exc)[:120]}): free-form as asked")
-            return None
+            if override or not own_order:
+                self.log(f"[zones] the {item} slot factory cannot grow ({str(exc)[:120]}): free-form as asked")
+                return None
+            raise BuildError(f"the floorplan already makes {item} in a slot and it cannot grow ({str(exc)[:120]}): "
+                             f"no second {item} factory outside the zones without an override (overseer: an order "
+                             "with an \"override\" reason builds it free-form)") from None
         except Exception as exc:  # noqa: BLE001 - the floorplan never breaks a build
             self.log(f"[zones] grow check skipped: {type(exc).__name__}: {str(exc)[:120]}")
             return None
