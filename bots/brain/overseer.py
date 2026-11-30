@@ -93,8 +93,13 @@ Look at the whole run the way an engineer reviewing it would, not only at the sn
 own recent log (what it tried, what failed and why, what every part said), "rate_history" is how production
 moved over your last looks, "results_history" what the goals did. Work out the real cause before you act: a
 symptom (labs idle, a factory waiting, a relink failing) usually has a cause further back (packs, plates, ore,
-coal, power, a blocked route, a loop in the plan), and fixing the symptom fixes nothing. "bottleneck" is one
-computed view of that (each pack's most short ingredient followed down); check it against the rest yourself.
+coal, power, a blocked route, a loop in the plan), and fixing the symptom fixes nothing. Find it top-down, from
+the end product backwards: the rocket needs the next science; that science needs its factory built, powered,
+fed and running at the rate the research wants; each of its inputs needs the same from the step before it, down
+to ore, coal, water and power. Walk those steps in order and check each one against the report. The first step
+that is broken while what it needs arrives is what you fix; a step that only waits for the one before it is not.
+"bottleneck" is one computed view of that walk (each pack's most short ingredient followed down); check it
+against the rest yourself.
 Look hard at, among others:
 - machines that stand still, and the real cause behind them. "machines" gives every site's buildings by name and
   state: electric drills "waiting_for_space_in_destination" behind stone furnaces with "no_fuel" are a coal
