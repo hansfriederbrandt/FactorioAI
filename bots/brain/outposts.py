@@ -578,7 +578,10 @@ class Outpost(Module):
 
     def build(self, w, base, p):
         site = self._build(w, base, p)
-        for k in ("column_near", "for_head"):          # the bus head's own field: its column stands by the head
+        # a field for the bus head: its column stands by the head (column_near), or it joins the trunk of the head
+        # column already there (join_column, join_at: where its trunk runs into that trunk's side). The probe drops
+        # them when neither fits (Crew.outpost_probe), so what is copied here is what was planned.
+        for k in ("column_near", "for_head", "head_auto", "join_column", "join_at"):
             if p.get(k) is not None:
                 site.params[k] = p[k]
         unlocked = getattr(getattr(w, "kn", None), "unlocked", None)
@@ -764,6 +767,51 @@ class SmelterColumn(Module):
             out |= {(lx, by + rows), (lx, by + rows + 1)}
         return out
 
+    def foot(self, w, p, bx: int, by: int, n: int) -> tuple[int, int]:
+        """The tile a column at (bx, by) of n furnaces hands its plates on from: its line's start (the first tile a
+        link lays), or for chests the middle of its foot."""
+        into, elec = self.layout(w, p), self.electric(w, p)
+        rows = self.furnace_rows(n, into, elec and into != "chest")[2]
+        if into == "line":
+            return (bx - 6 if elec else bx - 5), by + rows
+        return bx - 3, by + rows
+
+    @staticmethod
+    def _ore_tiles(w) -> set:
+        res = getattr(w, "resources", None) or {}
+        return set().union(*[set(t) for k, t in res.items() if k != "crude-oil"]) if res else set()
+
+    def spot_ok(self, w, p, bx: int, by: int, n: int, ore=None, avoid=()) -> bool:
+        """May a column of n furnaces stand at (bx, by): its ground free, off ore, off fields set aside, and off
+        `avoid` (a port's end and approach)?"""
+        into, elec = self.layout(w, p), self.electric(w, p)
+        area = self.tiles(bx, by, n, into, elec)
+        if ore is None:
+            ore = self._ore_tiles(w)
+        return not (area & set(avoid)) and w.free(area) and not (area & ore) and not reserved(w, area)
+
+    def spots_near(self, w, base, p, target, reach: int, limit: int = 4, avoid=()) -> list[tuple[int, int, int]]:
+        """Spots (bx, by, n) whose foot (where the plates leave) is within `reach` tiles (Manhattan) of `target`,
+        nearest first, at most `limit`: a column whose plate line is a few belts from a port (the bus head), where
+        find_spot's 12-tile rings only look near the column's corner."""
+        n = max(1, min(24, int(p.get("count", 8))))
+        tx, ty = int(target[0]), int(target[1])
+        fx0, fy0 = self.foot(w, p, 0, 0, n)            # the foot's offset from (bx, by)
+        survey = getattr(w, "survey_area", None)
+        if survey is not None:
+            survey(tx, ty - fy0 // 2, half=max(16, fy0 // 2 + reach), step=32)
+        ore = self._ore_tiles(w)
+        cands = sorted(((tx + dx, ty + dy) for dx in range(-reach, reach + 1) for dy in range(-reach, reach + 1)
+                        if 0 < abs(dx) + abs(dy) <= reach), key=lambda f: (abs(f[0] - tx) + abs(f[1] - ty), f))
+        out = []
+        for fx, fy in cands:
+            bx, by = fx - fx0, fy - fy0
+            if self.spot_ok(w, p, bx, by, n, ore=ore, avoid=avoid):
+                out.append((bx, by, n))
+                if len(out) >= limit:
+                    break
+        return out
+
     def find_spot(self, w, base, p, skip=()) -> tuple[int, int, int] | None:
         """Where the column goes, without placing anything: (bx, by, furnaces), or None. `skip`: spots (bx, by)
         a caller already ruled out (no trunk route into them, say)."""
@@ -778,8 +826,7 @@ class SmelterColumn(Module):
         at = p.get("at")                                       # a spot checked before (Crew.outpost_probe)
         if at is not None:
             bx, by = int(at[0]), int(at[1])
-            area = self.tiles(bx, by, n, into, elec)
-            if w.free(area) and not (area & ore) and not reserved(w, area):
+            if self.spot_ok(w, p, bx, by, n, ore=ore):
                 return bx, by, n
         for size in range(n, 0, -1):
             for ring in range(1, 9):
@@ -975,9 +1022,11 @@ class SmelterColumn(Module):
             have = [FURNACE_IN.get(fur, 18.75)] * int(col.params.get("count") or 0)
         return sum(have) * stone
 
-    def grow_why(self, w, col, add: int, linked: bool = False) -> str | None:
+    def grow_why(self, w, col, add: int, linked: bool = False, ignore=()) -> str | None:
         """Why the column cannot get `add` more furnaces at its foot (None: it can). `linked`: a belt takes its
-        line on from its foot, or a consumer taps the line."""
+        line on from its foot, or a consumer taps the line. `ignore`: tiles that count as free (the belt from its
+        foot into the bus head, which is taken up and laid again around the grown column: Crew._grow_head_column)."""
+        ignore = {tuple(t) for t in ignore}
         fr = self.frame(col)
         into = col.params.get("into") or self._into(col.params)
         n = int(col.params.get("count") or 0)
@@ -994,7 +1043,7 @@ class SmelterColumn(Module):
         if into == "line":                             # its line's way on: the column's own lane until now
             lx, rows = (bx - 6 if elec else bx - 5), self.furnace_rows(n, into, elec)[2]
             foot = {(lx, by + rows), (lx, by + rows + 1), (lx, by + rows + 2)}
-        need = (new - old) | foot
+        need = ((new - old) | foot) - ignore
         res = getattr(w, "resources", None) or {}
         ore = set().union(*[set(t) for k, t in res.items() if k != "crude-oil"]) if res else set()
         if need & ore:
@@ -1142,14 +1191,17 @@ def plan_trunk(crew, start: tuple, port: dict, block: set = frozenset(), ug_reac
     return None
 
 
-def lay_trunk(crew, outpost: Site, column: Site) -> dict:
+def lay_trunk(crew, outpost: Site, column: Site, target: dict | None = None, joins: dict | None = None) -> dict:
     """Survey along the line, route the trunk, lay it (taken up again if the game refuses a tile), and record
-    it as a link of kind trunk into the column's ore port."""
+    it as a link of kind trunk into the column's ore port. With `target` (a side-join spot of `joins`, the
+    column's own trunk: Crew._sideload_ports) the trunk runs into that trunk's side instead: a second field
+    feeding the same column at the bus head, one ore belt home, not a column of its own (run 20261130-103306:
+    5 iron-ore trunks into 5 columns)."""
     from . import belts
     head, d = tuple(outpost.params["head"]), outpost.params["head_dir"]
     vx, vy = belts.VEC[d]
     start = (head[0] + vx, head[1] + vy)
-    port = next(pt for pt in column.params.get("ports", []) if pt.get("trunk"))
+    port = target or next(pt for pt in column.params.get("ports", []) if pt.get("trunk"))
     appr = tuple(port["approach"])
     n = max(1, int(math.dist(start, appr) // 40))
     crew.w.doing(f"surveying a trunk belt from outpost {outpost.id} to site {column.id}")
@@ -1189,10 +1241,12 @@ def lay_trunk(crew, outpost: Site, column: Site) -> dict:
         crew.w.recorder = None
     rec = {"source": head, "to_site": column.id, "item": port["item"], "belts": len(steps), "kind": "trunk",
            "port": port, "steps": steps, "ins": None, "entities": ents, "from": f"outpost site {outpost.id}",
-           "minute": crew._minute(), "outpost": outpost.id, "belt_tier": bt["belt"]}
+           "minute": crew._minute(), "outpost": outpost.id, "belt_tier": bt["belt"],
+           **({"joins": list(joins["source"])} if joins is not None else {})}
     crew._register(rec)
     outpost.params["trunk_to"] = column.id
-    column.params["outpost"] = outpost.id
+    if joins is None:                                  # a joined field leaves the column its first outpost
+        column.params["outpost"] = outpost.id
     tiles = set(belts.tiles_of(steps))
     side = {(tx + dx, ty + dy) for tx, ty in tiles for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))} - tiles
     if hasattr(crew, "_reserve_margin"):

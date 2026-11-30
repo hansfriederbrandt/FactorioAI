@@ -1270,7 +1270,9 @@ def bus_state(crew, z) -> dict:
     with its slot and rate, and every item on the bus with what fills it (head trunks, built blocks) and what takes
     from it, so a line with takers and nothing filling it shows as "empty". Run 20261130-103306: the overseer saw
     the green science factory in its slot "fed" and spent an hour on relinks; it never saw that the gear block
-    filling the bus's gear line was only planned, and an order for it would have gone straight into its slot."""
+    filling the bus's gear line was only planned, and an order for it would have gone straight into its slot.
+    Each head port also says what fills it (fed_by, head_chain): its belts, the columns they come from and the
+    outposts whose trunks feed those, so the chain ore patch -> trunk -> column -> head is seen whole."""
     sites = {(s.params or {}).get("segment_block"): s for s in crew.base.sites if (s.params or {}).get("segment_block")}
     out = {}
     for n in z.live():
@@ -1296,6 +1298,12 @@ def bus_state(crew, z) -> dict:
             if pt.get("bus_head"):
                 heads[pt["item"]] = {"fed": bool(pt.get("fed")), "wants_per_min": round(head_want(pt), 1),
                                      "gets_per_min": round(head_got(crew, pt), 1)}
+                try:                                  # which outposts and columns fill it: patch -> trunk -> column
+                    chain = head_chain(crew, pt)
+                except Exception as exc:  # noqa: BLE001 - a report line is never worth a crash
+                    chain = [{"error": f"{type(exc).__name__}: {str(exc)[:80]}"}]
+                if chain:
+                    heads[pt["item"]]["fed_by"] = chain
         lines = {}
         for item in sorted(set(makes) | set(takes) | set(heads)):
             src = makes.get(item, [])
@@ -2563,6 +2571,10 @@ HEAD_FULL = 0.9           # a fed head port whose belt brings less than this sha
 HEAD_CHECK_MIN = 15.0     # game minutes between looks at what the head ports really get (after_build)
 HEAD_ASK_MIN = 30.0       # the same head input's own plates are asked again at most this often
 HEAD_DRILLS_MIN = 4       # the head's own field has at least this many drills
+# The ore each head plate is smelted from: a field of it built while the head port is short gets its column beside
+# the head (head_route). Bricks only once the bus carries them (a head port of stone-brick exists).
+HEAD_ORE = {"iron-plate": "iron-ore", "copper-plate": "copper-ore", "stone-brick": "stone"}
+HEAD_COLUMN_REACH = 12    # tiles (Manhattan) from a head column's foot to the head port's approach at most
 
 
 def step_key(s) -> tuple:
@@ -2801,6 +2813,141 @@ def head_plates_goal(crew, pt, short: float) -> dict | None:
     return goal
 
 
+def head_ports_of(crew) -> list[tuple]:
+    """(bus site, head port) of every live segment's bus."""
+    z = getattr(crew, "zones", None)
+    if not ENABLED or z is None or getattr(crew, "base", None) is None:
+        return []
+    out = []
+    for n in z.live():
+        site = bus_site(crew, n)
+        for pt in (site.params.get("ports") or []) if site is not None else []:
+            if pt.get("bus_head") and pt.get("item"):
+                out.append((site, pt))
+    return out
+
+
+def head_port_for(crew, item: str):
+    """(bus site, head port) for this plate, or None: no live bus takes it at its head."""
+    return next(((s, pt) for s, pt in head_ports_of(crew) if pt["item"] == item), None)
+
+
+def _line_linked(crew, col) -> bool:
+    ln = col.params.get("line")
+    if not ln:
+        return False
+    src = tuple(ln["source"])
+    return bool(ln.get("taps")) or any(tuple(q.get("source") or ()) == src for q in getattr(crew, "links", None) or [])
+
+
+def head_pending(crew, item: str) -> float:
+    """Plates a minute already on their way to the head port of `item` that its belt does not bring yet: head
+    columns (for_head) whose line no belt takes on yet, and head fields whose column or trunk is not done. So a
+    second field is not routed to the head for a gap the first one already fills."""
+    base = crew.base
+    out = 0.0
+    for col in base.of("smelter_column"):
+        if col.params.get("for_head") != item or _line_linked(crew, col):
+            continue
+        ln = col.params.get("line") or {}
+        rate = getattr(crew, "line_rate", None)
+        try:
+            out += float(rate(ln, col)) if rate is not None and ln else float(ln.get("rate") or 0.0)
+        except Exception:  # noqa: BLE001 - a stub crew: as booked
+            out += float(ln.get("rate") or 0.0)
+    stone = 0.5 if item == "stone-brick" else 1.0
+    for o in base.of("outpost"):
+        if o.params.get("for_head") == item and o.params.get("trunk_to") is None:
+            out += float(o.params.get("per_minute") or 0.0) * stone
+    return out
+
+
+def head_short(crew, pt) -> float:
+    """A minute of plates the head port lacks: what the era takes, less what its belt brings and what is on its way."""
+    want = head_want(pt)
+    try:
+        got = head_got(crew, pt)
+    except Exception:  # noqa: BLE001 - a crew without belts: as booked
+        got = want if pt.get("fed") else 0.0
+    return want - got - head_pending(crew, pt["item"])
+
+
+def head_route(crew, params: dict) -> str:
+    """Before a field or outpost of a head plate's ore is built: while the floorplan's bus takes that plate at its
+    head and the head port still wants more (head_short), the field is the head's: its smelting column goes
+    beside the head port (column_near, for_head; head_auto marks it routed here, so the probe may fall back to
+    today's placement when no column fits there). Its plates then go straight onto the bus over a few belts, not
+    a long plate link from a column by the patch. Run 20261130-103306: 5 iron-ore trunks into 5 columns, and
+    the plates into the bus head through 3 separate links. Returns a note ("" when nothing changed)."""
+    from .outposts import PRODUCT, column_into
+    r = params.get("resource")
+    plate = PRODUCT.get(r)
+    if plate is None or HEAD_ORE.get(plate) != r or column_into(params) != "furnace" \
+            or params.get("column_near") is not None:
+        return ""
+    hit = head_port_for(crew, plate)
+    if hit is None:
+        return ""
+    _, pt = hit
+    short = head_short(crew, pt)
+    if short <= 0.5:
+        return ""
+    params["column_near"] = list(pt.get("approach") or pt["end"])
+    params["for_head"] = plate
+    params["head_auto"] = True
+    return f"its column goes beside the bus head ({plate}: {short:.0f}/min short there)"
+
+
+def column_feed(crew, col) -> dict:
+    """A smelting column and the ore that comes in: its furnaces and the outposts whose trunks reach it (a joined
+    field's trunk runs into the first one's side)."""
+    outs = [o for o in crew.base.of("outpost") if o.params.get("trunk_to") == col.id]
+    return {"furnaces": int(col.params.get("count") or 0),
+            "ore_from": [{"outpost": o.id, "resource": o.params.get("resource"),
+                          "drills": int(o.params.get("count") or 0),
+                          "ore_per_min": round(float(o.params.get("per_minute") or 0.0), 1),
+                          **({"joined_trunk": True} if o.params.get("join_column") == col.id else {})}
+                         for o in outs]}
+
+
+def head_chain(crew, pt) -> list[dict]:
+    """What fills a head port, as the chain ore patch -> trunk -> column -> head: every belt into the port (its own
+    link and the belts fed into its side), each with its source site; a smelting column with the outposts whose
+    trunks bring its ore. Head columns and head fields not belted in yet are listed too, with what is missing.
+    Run 20261130-103306: the deciders saw "fed" and a rate, never which of 8 columns and 6 outposts it was."""
+    links = getattr(crew, "links", None) or []
+    end = tuple(pt.get("end") or ())
+    own = [ln for ln in links if (ln.get("port") is pt or tuple((ln.get("port") or {}).get("end") or ()) == end)
+           and ln.get("boost_into") is None and ln.get("kind") not in ("trunk", "science")]
+    side = [ln for ln in links if any(ln.get("boost_into") is o for o in own)]
+    root_of = getattr(crew, "_coal_root", None)
+    site_of = getattr(crew, "_source_site", None)
+    out, cols = [], set()
+    for ln, how in [(q, "its own belt") for q in own] + [(q, "into its belt's side") for q in side]:
+        root = tuple(ln.get("source") or ())
+        try:
+            root = tuple(root_of(ln) or root) if root_of is not None else root
+            src = site_of(root, pt["item"]) if site_of is not None else None
+        except Exception:  # noqa: BLE001 - a report line is never worth a crash
+            src = None
+        e = {"how": how, "from": ln.get("from") or list(root), "belts": ln.get("belts")}
+        if src is not None:
+            e.update({"site": src.id, "kind": src.kind})
+            if src.kind == "smelter_column":
+                e.update(column_feed(crew, src))
+                cols.add(src.id)
+        out.append(e)
+    for col in crew.base.of("smelter_column"):
+        if col.params.get("for_head") == pt["item"] and col.id not in cols:
+            out.append({"how": "not belted into the head yet", "site": col.id, "kind": "smelter_column",
+                        **column_feed(crew, col)})
+    for o in crew.base.of("outpost"):
+        if o.params.get("for_head") == pt["item"] and o.params.get("trunk_to") is None:
+            out.append({"how": "its column or trunk is not done yet", "outpost": o.id,
+                        "resource": o.params.get("resource"), "drills": int(o.params.get("count") or 0)})
+    return out
+
+
 def head_supply(crew, n: int, now: float | None = None) -> str:
     """Plates into the head. Every head port, fed or not, is weighed by what its belt really brings (head_got)
     against what the era takes (head_want). One short of HEAD_FULL gets:
@@ -2826,7 +2973,10 @@ def head_supply(crew, n: int, now: float | None = None) -> str:
             got = want if pt.get("fed") else 0.0
         if pt.get("fed") and got >= HEAD_FULL * want:
             continue
-        short = want - got
+        try:
+            short = want - got - head_pending(crew, item)       # a head column on its way fills part of it
+        except Exception:  # noqa: BLE001 - a stub crew
+            short = want - got
         try:
             spare = crew.spare_rate(item)
         except Exception:  # noqa: BLE001 - a stub crew
