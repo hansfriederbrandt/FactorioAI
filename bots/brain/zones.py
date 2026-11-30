@@ -1644,6 +1644,40 @@ def _propose(crew, goal: dict) -> bool:
         return True
 
 
+FEEDER_ASK_MIN = 20.0     # a feeder block's factory goal is proposed again at most this often
+
+
+def feeder_check(crew, z, now: float) -> str:
+    """A built slot block takes an item by bus that a block of its own segment makes: that block goes up (its
+    factory goal goes into its slot, its output onto the bus line). Nothing else ever asked for them: the science
+    blocks and the labs had their goals (science_check), the intermediates waited for a factory goal for their item,
+    and none came while free-form factories in the start yard made that item. Run 20261130-103306: green science
+    stood in make-3 from minute 122 with its gear and circuit ports "fed" by bus lines nothing filled (make-0 and
+    make-1 only planned), and made nothing."""
+    asked = z.__dict__.setdefault("feeder_asked", {})
+    unlocked = getattr(getattr(crew, "kn", None), "unlocked", None)
+    notes = []
+    for n in z.live():
+        seg = z.segment(n)
+        wanted = {p["item"] for b in seg.blocks if b.ok and not b.growth and z.is_built(b)
+                  for p in (b.ports or []) if p.get("io") == "in"}
+        for b in seg.blocks:
+            if b.growth or not b.ok or b.spec.kind != "make" or b.product not in wanted or z.is_built(b):
+                continue
+            if unlocked is not None and b.product not in unlocked:
+                continue
+            if now - asked.get(b.key, -1e9) < FEEDER_ASK_MIN:
+                continue
+            goal = {"do": "build", "module": "factory", "item": b.product,
+                    "per_minute": round(float(b.spec.per_s) * 60, 1),
+                    "reflex": f"zones: built slot blocks take {b.product} by bus and nothing fills its line: its "
+                              f"block {b.key} goes into {b.slot.id}"}
+            if _propose(crew, goal):
+                asked[b.key] = now
+                notes.append(f"zones: {b.product} feeder queued for {b.slot.id}")
+    return "; ".join(notes)
+
+
 def science_check(crew, z, now: float) -> str:
     """The labs slot's own goals, each proposed once per LABS_ASK_GAP_MIN:
     - the labs block, once a science slot factory stands (a research_station goal: ResearchStation builds the
@@ -1982,7 +2016,7 @@ def after_build(crew, site) -> str:
             for n in z.live():
                 feed_ports(crew, n)
         for what, fn in (("head check", head_check), ("research for segment 1", gate_research),
-                         ("retiring twins", retire_twins)):
+                         ("feeder blocks", feeder_check), ("retiring twins", retire_twins)):
             got = _safe(crew, what, fn, crew, z, now)
             if got:
                 note = (note + "; " if note else "") + got
