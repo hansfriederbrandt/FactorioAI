@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 import tempfile
 import time
@@ -553,6 +554,14 @@ def main(argv: list[str] | None = None) -> None:
     if args.cmd == "local-run" and args.resume:
         args = _with_launch_args(ap, args, argv if argv is not None else sys.argv[1:])
     args.fn(args)
+    if args.cmd == "local-run" and not os.environ.get("ARENA_SOFT_EXIT"):
+        # the run is over, saved and cleaned up (cmd_local_run's finally): leave now. A background worker (a
+        # factory design, a model call) otherwise keeps the process alive at interpreter shutdown: run
+        # 20261130-103306's stopped bots lingered up to 48 minutes after "stopped and saved", and the next resume
+        # started beside them
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 def _with_launch_args(ap, args, argv: list[str]):
