@@ -67,6 +67,24 @@ def _half(site, n: int) -> bool:
     return total > 0 and n >= max(1, total // 2)
 
 
+def _now(crew) -> float | None:
+    try:
+        return float(crew._minute())
+    except Exception:  # noqa: BLE001 - stub crews in tests: judged by the last look
+        return None
+
+
+def _hand_or_courier_fed(site, pt: dict) -> bool:
+    """Can this input come without a belt: the courier fills the site's workshop cells, or the port ends in a chest
+    the crew can fill by hand (Crew.from_factory)?"""
+    return any(not c.get("retired") for c in (getattr(site, "cells", None) or [])) or bool(pt.get("chest"))
+
+
+def _producing(crew, site) -> bool:
+    from .triage import produced_recently
+    return produced_recently(site, _now(crew))
+
+
 def needs(crew, site) -> list[dict]:
     """What keeps a site from running on its own: [{kind, why, fix}]. kind: hands (a person must keep doing
     it), broken (it should run but does not), courier (hands on purpose: the workshop)."""
@@ -91,9 +109,19 @@ def needs(crew, site) -> list[dict]:
         due = site in (crew.retrofit_due() if hasattr(crew, "retrofit_due") else [])
         out.append({"kind": "hands", "why": "fuelled by hand",
                     "fix": {"do": "link"} if due else None})
+    carried = []                                      # unbelted inputs the courier or hands bring while it produces
     for pt in site.params.get("ports", []):
         if pt.get("item") and not pt.get("fed"):
+            if _hand_or_courier_fed(site, pt) and _producing(crew, site):
+                carried.append(pt["item"])
+                continue
             out.append({"kind": "broken", "why": f"its {pt['item']} input is not belted", "fix": {"do": "link"}})
+    if carried:
+        # health by output (run 20261124-1208: the only blue producer, courier-fed, was removed as "broken" at its
+        # peak because its ports had no belts): a site that makes something is not broken for how it is fed
+        from .triage import makes_text
+        out.append({"kind": "courier", "why": f"{', '.join(sorted(set(carried)))} carried in by courier or hand "
+                    f"(no belt) and {makes_text(site, _now(crew))} lately: not broken", "fix": None})
     if site.electric and _half(site, _bad(site, "no_power")):
         out.append({"kind": "broken", "why": "no power", "fix": {"do": "connect", "site": site.id}})
     if site.kind == "labs" and not site.params.get("station") and not site.params.get("bus_fed"):
