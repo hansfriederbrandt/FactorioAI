@@ -259,6 +259,8 @@ def _brief_site(crew, s) -> dict:
     """A site for the report; a steam station with its room to grow where it stands (steam_grow.power_room): run
     20261130-150303 built a new 1-2 engine station each time power ran short, its pumps watering 2 boilers of 20."""
     out = s.brief()
+    from .overseer import _makes
+    out.update(_makes(crew, s))                  # factories and workshops: what they really made lately
     if s.kind == "steam_power":
         try:
             from .steam_grow import power_room

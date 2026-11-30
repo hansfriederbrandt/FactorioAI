@@ -113,6 +113,9 @@ Look hard at, among others:
   problem, not a drill problem; factories "waiting_for_source_items" mean an input is not arriving (unfed port,
   stuck link, short belt, empty source); idle drills on a patch hold ore tiles other mines could use.
 - the "idle" census: how much of each machine type works. A third of the drills idle is a big waste.
+- a site's "makes_per_min" is what it really made lately (measured), whatever its wiring: a courier-fed site with
+  unbelted ports that makes something is working, not broken. A site that produced in the last 10 minutes is not
+  removed or replaced without an "override" reason.
 - "mine_upgrades": the opening's burner pairs and drill rows that a dense field on the same ground would beat,
   with the order. A swap stops that mine while it is rebuilt: do it when that plate can spare the pause (or
   another source covers it), one mine at a time.
@@ -250,8 +253,23 @@ def _sites(crew) -> list[dict]:
             "sealed": s.id in sealed, "buildings": dict(names.most_common(8)),
             **({"note": s.note[:200]} if s.kind.startswith("unfinished") and s.note else {}),   # why it stopped
             **_growth(crew, s),
+            **_makes(crew, s),
         })
     return out
+
+
+def _makes(crew, s) -> dict:
+    """{"makes_per_min": rate} for a factory or workshop: what it really made lately (triage.makes_per_min, the
+    foreman's looks of the last game minutes), whatever its wiring. Health by output: a courier-fed site with
+    unbelted ports that makes 15/min is not broken (run 20261124-1208)."""
+    try:
+        from .triage import PRODUCER_KINDS, makes_brief
+        if s.kind not in PRODUCER_KINDS:
+            return {}
+        m = makes_brief(s, crew._minute())
+    except Exception:  # noqa: BLE001 - a report bug never stops the overseer
+        return {}
+    return {} if m is None else {"makes_per_min": m}
 
 
 def _growth(crew, s) -> dict:

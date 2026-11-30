@@ -82,6 +82,11 @@ MODULE_BUDGET_MIN = {"outpost": 45.0, "workshop": 40.0, "silo": 60.0, "factory":
                      "smelter_column": 15.0, "labs": 8.0}
 COURIER_GAP_S = 45         # game seconds between the courier's rounds of the workshop
 COURIER_BUFFER_MIN = 8.0   # each cell's input chest holds this many minutes of its inputs
+# while a build runs the courier still comes round (lean patrols), to cells near the character only, and only when
+# one of them runs dry: courier-fed chains ran in bursts, filled every 20-40 minutes between builds (the blue stall
+# analysis, run 20261124-1208: three fills in 40 minutes)
+COURIER_LEAN_REACH = 100   # tiles from the character a lean courier round goes
+COURIER_STARVED = 0.25     # a cell input estimated below this share of its buffer is starved
 HAND_LIMIT_S = 120         # crafting by hand beats building a factory only below this many game seconds of
                            # crafting (10 red packs ~ 55 s: by hand; 100 green ~ 750 s: a factory first)
 AUTO_RETRY_MIN = 15        # after an automation build fails, hand-craft that item for this long, then try again
@@ -449,6 +454,9 @@ class Crew:
             old = self.base.get(goal.get("site"))
             if old is None:
                 raise BuildError(f"there is no site {goal.get('site')}")
+            producing = None if goal.get("override") else self.producing_blocker(old)
+            if producing:                                 # health by output: only an overseer override replaces it
+                raise BuildError(f"not replacing site {old.id} ({old.kind}): {producing}")
             self._sealed_guard(old.id, goal)
             new = goal.get("with") or {}
             if new.get("do") != "build":
@@ -520,10 +528,12 @@ class Crew:
                     "per_minute": float(old.params.get("per_minute") or old.params.get("rate") or 10),
                     **({"inputs": old.params["inputs"]} if old.params.get("inputs") else {})}
         self._replaced = old.id                          # cleared on purpose: the sole-maker guard steps aside
+        self._keep_parts = True                          # its parts stay on hand: the rebuild comes right after
         try:
             gone = self.remove(old.id, force=True)
         finally:
             self._replaced = None
+            self._keep_parts = False
         self._patch_full.pop(r, None)                    # its ground is free now
         if old.kind.startswith("unfinished"):            # a half-built site (assess.unfinished_alerts): the same
             from .assess import unfinished_key           # build again from its parts (once), nothing to put back
@@ -1483,7 +1493,8 @@ class Crew:
         raise BuildError(f"site {site.id} ({site.kind}) is sealed: it has run on its own since minute "
                          f"{self.sealed[site.id]:.0f}, so it stays as it is. To make it faster use "
                          '{"do": "upgrade", "site": ' + str(site.id) + '} (better machines in place); to make '
-                         "more of the same, replace it with a bigger build of the same thing; otherwise build "
+                         "more of the same, build a second one beside it (a producing factory or workshop is not "
+                         "replaced without an override); otherwise build "
                          "elsewhere (force: true only if it really must go)")
 
     def _undo_replacement(self, new: dict, before: set, old: Site, exc: Exception) -> str:
@@ -3624,12 +3635,46 @@ class Crew:
                 "stations": len(self.base.of("steam_power")),
                 "headroom_kw": round(cap - max(demand, expected) - booked)}
 
-    def courier(self, force: bool = False) -> str | None:
+    def _cell_target(self, item: str, rate: float) -> int:
+        """What a cell's input chest is topped up to: COURIER_BUFFER_MIN minutes, at most 8 stacks."""
+        stack = int((self.kn.items.get(item) or {}).get("stack_size") or 50)
+        return min(max(math.ceil(rate * COURIER_BUFFER_MIN), 10), stack * 8)
+
+    def courier_starved(self, reach: float | None = None) -> list[tuple[Site, dict]]:
+        """Cells (within `reach` of the character) whose input chest has run (nearly) dry by the courier's own book:
+        what its last round left there less what the cell uses a minute since (no look needed). A cell the courier
+        never filled counts as starved."""
+        now = self._minute()
+        book = self.__dict__.get("cell_fill") or {}
+        out = []
+        for s, c in self.cells():
+            if not c.get("in") or not c.get("item_in"):
+                continue
+            if reach is not None and math.dist((c["x"], c["y"]), self.w.pos) > reach:
+                continue
+            seen = book.get((c["x"], c["y"]))
+            if seen is None:
+                out.append((s, c))
+                continue
+            t, levels = seen
+            for it, rate in c["item_in"].items():
+                if it in (c.get("belted") or ()):
+                    continue
+                left = levels.get(it, 0) - float(rate) * max(0.0, now - t)
+                if left < max(5.0, self._cell_target(it, float(rate)) * COURIER_STARVED):
+                    out.append((s, c))
+                    break
+        return out
+
+    def courier(self, force: bool = False, reach: float | None = None) -> str | None:
         """One round of the workshop: empty the output chests of everything some cell needs, then top up every
         cell's input chest to COURIER_BUFFER_MIN minutes of its inputs. Final products (science packs, kit items
         nobody consumes) stay in their chests for the labs and the builder. Never waits and never hand-mines:
-        what is missing is noted, and the next round tries again."""
+        what is missing is noted, and the next round tries again. reach (a lean round while a build runs): only
+        the cells and the storage chests that close to the character."""
         cells = self.cells()
+        if reach is not None:
+            cells = [(s, c) for s, c in cells if math.dist((c["x"], c["y"]), self.w.pos) <= reach]
         if not cells:
             return None
         now = self.w.now_tick()
@@ -3653,6 +3698,8 @@ class Crew:
                             self.ensure_space(6)
                             took += self.w.extract(q[0], q[1], it, n)
             short: dict[str, int] = {}
+            book = self.__dict__.setdefault("cell_fill", {})     # (x, y) -> (minute, {item: left in its chest})
+            minute = self._minute()
             order = sorted(cells, key=lambda sc: sum(sum(contents.get(tuple(q), {}).values()) for q in sc[1]["in"]))
             for s, c in order:
                 if not c["in"]:
@@ -3661,18 +3708,17 @@ class Crew:
                 for q in c["in"]:
                     for it, n in contents.get(tuple(q), {}).items():
                         have[it] = have.get(it, 0) + n
+                put: dict[str, int] = {}
                 for it, rate in c.get("item_in", {}).items():
                     if it in (c.get("belted") or ()):    # a belt from another factory brings it now
                         continue
-                    target = max(math.ceil(rate * COURIER_BUFFER_MIN), 10)
-                    stack = int((self.kn.items.get(it) or {}).get("stack_size") or 50)
-                    target = min(target, stack * 8)
+                    target = self._cell_target(it, rate)
                     give = target - have.get(it, 0)
                     if give < max(5, target // 4):
                         continue
                     spare = lambda: self.w.inventory.get(it, 0) - self.reserved.get(it, 0)
                     if spare() < give:
-                        self._grab(it, give - max(0, spare()))
+                        self._grab(it, give - max(0, spare()), reach=reach)
                     give = min(give, max(0, spare()))           # never what the goal in hand is gathering
                     if give <= 0:
                         short[it] = short.get(it, 0) + target - have.get(it, 0)
@@ -3682,20 +3728,26 @@ class Crew:
                         chests = [c["in"][c["in_map"][it]]]
                     per = math.ceil(give / len(chests))
                     for q in chests:
-                        gave += self.w.insert(q[0], q[1], it, per)
+                        n = self.w.insert(q[0], q[1], it, per)
+                        gave += n
+                        put[it] = put.get(it, 0) + n
+                book[(c["x"], c["y"])] = (minute, {it: have.get(it, 0) + put.get(it, 0) for it in c.get("item_in", {})})
             self.cell_short = short
             msg = f"courier: took {took}, delivered {gave}" + (f"; short of {dict(list(short.items())[:5])}" if short else "")
             if short:
                 self.foreman.note(f"workshop short of {', '.join(list(short)[:4])}: more supply needed")
             return msg
 
-    def _grab(self, item: str, n: int) -> int:
-        """Up to n of an item without waiting: storage, then chests and furnaces of our mines and cells."""
-        got = self.from_storage(item, n)
+    def _grab(self, item: str, n: int, reach: float | None = None) -> int:
+        """Up to n of an item without waiting: storage, then chests and furnaces of our mines and cells (reach: only
+        those that close to the character)."""
+        got = self.from_storage(item, n, reach=reach)
         if got >= n:
             return got
         spots = [(x, y) for s in self.base.sites for x, y, what in s.chests if what == item]
         spots += [(x, y) for s in self.base.sites for x, y, p in s.plate_furnaces if p == item]
+        if reach is not None:
+            spots = [q for q in spots if math.dist(q, self.w.pos) <= reach]
         for x, y in sorted(spots, key=lambda q: math.dist(q, self.w.pos)):
             if got >= n:
                 break
@@ -4039,11 +4091,12 @@ class Crew:
         finally:
             self._leaving = self._leaving - {p}
 
-    def from_storage(self, item: str, want: int) -> int:
-        """Up to `want` of an item out of the storage chests that hold it (the crew's book says which)."""
+    def from_storage(self, item: str, want: int, reach: float | None = None) -> int:
+        """Up to `want` of an item out of the storage chests that hold it (the crew's book says which; reach: only
+        chests that close to the character)."""
         got = 0
         for p in sorted(self.storage_chests(), key=lambda q: math.dist(q, self.w.pos)):
-            if got >= want:
+            if got >= want or (reach is not None and math.dist(p, self.w.pos) > reach):
                 break
             held = self.storage_held.get(p)
             if held is not None and held.get(item, 0) <= 0:
@@ -4445,16 +4498,37 @@ class Crew:
     # =============================================================== removal
     SOLE_MAKER = "it is the only site making"
 
+    PRODUCING = "it is producing"
+
+    def producing_blocker(self, site: Site) -> str | None:
+        """Health by output: a factory or workshop whose machines made something in the last PRODUCED_MIN game
+        minutes (the foreman's looks, triage.note_output) is not removed or replaced, however it is wired; an
+        overseer order with an "override" reason still can (it comes as force). Run 20261124-1208: the only blue
+        producer, a courier-fed workshop at 15 packs a minute, was removed because its ports had no belts."""
+        from .triage import PRODUCED_MIN, PRODUCER_KINDS, makes_text, produced_recently
+        if site.kind not in PRODUCER_KINDS or not produced_recently(site, self._minute()):
+            return None
+        return (f"{self.PRODUCING}: {makes_text(site, self._minute())} over the last game minutes (measured, the "
+                f"foreman's looks within {PRODUCED_MIN:.0f} min), however its inputs come (belt, courier or hand). "
+                "A producing site is not taken down: build the new one beside it as its own build and remove this "
+                "one once the new one makes as much, or give the order an \"override\" reason")
+
     def removal_blocker(self, site: Site) -> str | None:
+        """Why a site may not be removed (None: it may). While its replacement already stands (replace, make before
+        break: Crew._replaced), the producing and sole-maker guards have nothing left to keep."""
         b = self.base
+        replacing = getattr(self, "_replaced", None) == site.id
         age = self._minute() - site.built_minute
         healthy = (not _depleted(site) and not site.kind.startswith("unfinished") and site.powered is not False
                    and site.health.get("working", 0) > 0)
         if healthy and age < KEEP_MINUTES:
             return (f"it was built {age:.1f} minutes ago and is working; removing it now usually means rebuilding it "
                     "soon. Only remove it if a failure message named it as in the way")
+        producing = None if replacing else self.producing_blocker(site)
+        if producing:
+            return producing
         item = site.params.get("item")
-        if (healthy and site.kind in ("factory", "workshop") and item
+        if (healthy and not replacing and site.kind in ("factory", "workshop") and item
                 and site.id not in (getattr(self, "orphans", None) or {})
                 and not any(s is not site and s.kind in ("factory", "workshop") and s.params.get("item") == item
                             for s in b.sites)):
@@ -4516,9 +4590,7 @@ class Crew:
         site = self.base.get(site_id)
         if site is None:
             raise BuildError(f"there is no site {site_id}")
-        why = self.removal_blocker(site)
-        if why and why.startswith(self.SOLE_MAKER) and getattr(self, "_replaced", None) == site.id:
-            why = None                                # its replacement already stands (replace: make before break)
+        why = self.removal_blocker(site)        # (its replacement already standing lets the producing guard pass)
         if why and not force:
             raise BuildError(f"not removing site {site.id} ({site.kind}): {why}. Replace it, or pass force: true")
         self._note_bad_place(site)
@@ -4532,6 +4604,7 @@ class Crew:
         getattr(self, "retrofit_blocked", {}).pop(site.id, None)
         todo = [e for e in site.entities if not (keep_poles and e[0] in POLES)]
         here, done, stashes = self.w.pos, 0, 0
+        picked: Counter = Counter()                   # what came back into the inventory, by building
         while todo:
             e = min(todo, key=lambda q: math.dist((q[1], q[2]), here))
             todo.remove(e)
@@ -4541,6 +4614,7 @@ class Crew:
             try:
                 if self.w.pickup(*e):
                     done += 1
+                    picked[e[0]] += 1
             except BuildError:
                 # inventory full (the building comes with what it holds): leave things in storage and go on
                 # (run 20261119-011655: 22 removals stopped half-way here; run 20261120-092648: site 37 stopped
@@ -4584,8 +4658,44 @@ class Crew:
             except BuildError as exc:
                 detached += f"; relinking failed for now (the link step retries): {str(exc)[:160]}"
         orphaned = self._note_orphans(feeders, site)
+        # its buildings go on to storage (kits take them back out): left in the inventory they clogged the next
+        # build. Not while a clear-first rebuild follows at once (it may use them), nor what the goal in hand needs
+        stashed = "" if getattr(self, "_keep_parts", False) else self._stash_removed(picked)
         return (f"removed site {site.id} ({site.kind}): {done} buildings back in the inventory"
-                + (f"; {detached}" if detached else "") + (f"; {orphaned}" if orphaned else ""))
+                + (f"; {detached}" if detached else "") + (f"; {orphaned}" if orphaned else "")
+                + (f"; {stashed}" if stashed else ""))
+
+    REMOVED_STASH_FREE = 20        # with this many slots free, parts of less than a slot stay on hand
+
+    def _stash_removed(self, picked: Counter) -> str:
+        """Leave the buildings a removal picked up in storage, all but what _keep holds on hand (the kit of the goal
+        in hand, what it reserves, fuel, chests and poles to build with). Returns a note ("" if nothing went)."""
+        items = getattr(self.kn, "items", None) or {}
+        stack = lambda i: int((items.get(i) or {}).get("stack_size") or 50)
+        plan: dict[str, int] = {}
+        for name, n in picked.items():
+            if name not in items:                     # no item of that name (a rail piece): nothing to leave
+                continue
+            over = min(n, self.w.inventory.get(name, 0) - self._keep(name))
+            if over > 0:
+                plan[name] = over
+        if not plan:
+            return ""
+        if sum(n / stack(i) for i, n in plan.items()) < 1 and INVENTORY_SLOTS - self.slots_used() >= self.REMOVED_STASH_FREE:
+            return ""                                 # a handful, and room to spare: not worth the walk
+        put: dict[str, int] = {}
+        for name, n in sorted(plan.items(), key=lambda kv: -kv[1] / stack(kv[0])):
+            try:
+                k = self._stash(name, n)
+            except BuildError as exc:                 # tidying never fails the removal itself
+                self.foreman.note(f"storage: {str(exc)[:100]}")
+                break
+            if k:
+                put[name] = k
+        if not put:
+            return ""
+        return (f"{sum(put.values())} of its buildings left in storage "
+                f"({', '.join(f'{v} {k}' for k, v in sorted(put.items(), key=lambda kv: -kv[1])[:5])})")
 
     def _feeders_of(self, site: Site) -> dict[int, str]:
         """{producer site id: item} of every site whose output a belt carries into this one."""
@@ -7871,7 +7981,70 @@ class Crew:
         if raw.get("steel-plate", 0) > self.w.inventory.get("steel-plate", 0) + self.stored("steel-plate"):
             self._steel_first()
         with self.hold(raw):
+            if not extra and not self._kit_fits(kit):
+                return self._make_in_parts(kit)
             return self._make(kit, extra)
+
+    KIT_GATHER_MAX = 1.5           # a single gather never asks for more than this times the kit's raw plan
+    KIT_PART_FREE = 30             # slots a kit made in parts frees first (storage) for each part
+    KIT_PART_MARGIN = 4            # slots a part leaves free (fuel, a stray stack)
+    KIT_PARTS_MAX = 40
+
+    def _slots_of(self, items: dict[str, float]) -> float:
+        stack = lambda i: int((self.kn.items.get(i) or {}).get("stack_size") or 50)
+        return sum(max(0.0, float(n)) / stack(i) for i, n in items.items())
+
+    def _kit_fits(self, kit: dict[str, int]) -> bool:
+        """Can the raw materials still to gather for a kit, and the kit itself, be on hand at once? _make gathers
+        everything first and then crafts. Run 20261130-103306: a slot factory's build laid segment 2's bus first
+        (zones.bus_first -> lay_bus -> make), a kit of ~15,500 iron plates (155 slots of an 80-slot inventory),
+        and each attempt gathered for 11 game minutes and failed "could not get 15919 iron-plate in time"."""
+        try:
+            inv = self.w.inventory
+            plan = self.kn.kit_plan(kit, inv, supplied=self.ready_items())
+            short = {k: v - inv.get(k, 0) for k, v in kit.items() if v > inv.get(k, 0)}
+            need = self._slots_of(plan.raw) + self._slots_of(short)
+            return need <= INVENTORY_SLOTS - self.slots_used() - self.KIT_PART_MARGIN
+        except Exception:  # noqa: BLE001 - stub knowledge in tests: one go, as before
+            return True
+
+    def _make_in_parts(self, kit: dict[str, int]) -> None:
+        """A kit whose raw materials do not fit the inventory at once, made a part at a time: each part gathers
+        only what fits beside what is held and what earlier parts made, then crafts it. The kit itself must fit."""
+        if self._slots_of(kit) > INVENTORY_SLOTS - self.KIT_PART_MARGIN:
+            raise BuildError(f"the kit itself takes {self._slots_of(kit):.0f} of {INVENTORY_SLOTS} inventory slots "
+                             f"({dict(sorted(kit.items(), key=lambda kv: -kv[1])[:6])}): build it in smaller parts")
+        supplied = self.ready_items()
+        per_unit: dict[str, float] = {}
+        for it in kit:                                # slots one more of each takes: its raw plus itself
+            raw = self.kn.kit_plan({it: 100}, {}, supplied=supplied).raw
+            per_unit[it] = self._slots_of(raw) / 100 + self._slots_of({it: 1})
+        self.log(f"[crew] kit made in parts: its raw materials do not fit the inventory at once "
+                 f"({dict(sorted(kit.items(), key=lambda kv: -kv[1])[:6])})")
+        for _ in range(self.KIT_PARTS_MAX):
+            inv = self.w.inventory
+            left = {k: v - inv.get(k, 0) for k, v in kit.items() if v > inv.get(k, 0)}
+            if not left:
+                return
+            try:
+                self.ensure_space(self.KIT_PART_FREE)
+            except BuildError as exc:
+                self.foreman.note(f"storage: {str(exc)[:100]}")
+            room = INVENTORY_SLOTS - self.slots_used() - self.KIT_PART_MARGIN
+            part: dict[str, int] = {}
+            for it in sorted(left, key=lambda q: -per_unit[q]):
+                if room <= 0:
+                    break
+                n = min(left[it], int(room / per_unit[it])) if per_unit[it] > 0 else left[it]
+                if n <= 0:
+                    continue
+                part[it] = inv.get(it, 0) + n
+                room -= n * per_unit[it]
+            if not part:
+                raise BuildError(f"inventory full: no room to make the rest of the kit {left} (it is made in parts; "
+                                 "leave things in storage or build with what is on hand)")
+            self._make(part)
+        raise BuildError(f"could not make the kit in {self.KIT_PARTS_MAX} parts: {kit}")
 
     def make_for(self, need: dict[str, int]) -> None:
         """Hold enough for one more job: `need` plus only what another step of the goal in hand still keeps
@@ -7933,6 +8106,14 @@ class Crew:
                 kit, extra = want, False
                 for item, short in pulls.items():
                     self.from_storage(item, short)
+        # the kit's own raw plan, from nothing: no gather asks for more than KIT_GATHER_MAX times it (plus what
+        # other holds reserve). Run 20261130-103306 asked for 15,919 iron against a design preview of 694
+        totals = {k: v + (self.w.inventory.get(k, 0) if extra else 0) for k, v in kit.items()}
+        try:
+            base = dict(self.kn.kit_plan(totals, {}, supplied=self.ready_items()).raw)
+            own = self._kit_raw(totals)
+        except Exception:  # noqa: BLE001 - stub knowledge: no cap
+            base, own = None, {}
         for attempt in range(4):
             plan = self.kn.kit_plan(kit, self.w.inventory, extra=extra and attempt == 0, supplied=self.ready_items())
             if plan.blocked:
@@ -7941,10 +8122,23 @@ class Crew:
                 for rec, times in plan.steps:
                     self.w.craft(rec, times)
                 return
-            for item, n in sorted(plan.raw.items(), key=lambda kv: kv[0] not in PLATES):
-                self.gather(item, n + self.w.inventory.get(item, 0))
             if extra and attempt == 0:
-                kit = {k: v + self.w.inventory.get(k, 0) for k, v in kit.items()}   # now a total
+                # the total, from what was held BEFORE gathering: counted after it, a raw (or cell-made) item of
+                # the kit was asked for twice (n more, then n + the n just gathered as the "total")
+                kit = {k: v + self.w.inventory.get(k, 0) for k, v in kit.items()}
+            for item, n in sorted(plan.raw.items(), key=lambda kv: kv[0] not in PLATES):
+                if base is not None and item in base:
+                    others = max(0, (getattr(self, "reserved", None) or {}).get(item, 0) - own.get(item, 0))
+                    cap = math.ceil(self.KIT_GATHER_MAX * base[item]) + others
+                    if n > cap:
+                        self.log(f"[crew] !!! KIT GATHER GUARD: {n} {item} asked for a kit whose raw plan is "
+                                 f"{base[item]} (+{others} reserved by other holds); gathering {cap} only. "
+                                 f"Kit: {dict(sorted(kit.items(), key=lambda kv: -kv[1])[:8])}")
+                        if getattr(self, "foreman", None) is not None:
+                            self.foreman.note(f"kit gather guard: {n} {item} asked for, the kit's plan is {base[item]}")
+                        n = cap
+                if n > 0:
+                    self.gather(item, n + self.w.inventory.get(item, 0))
             self.w.refresh()
         raise BuildError(f"could not gather everything for {kit}")
 
@@ -8678,6 +8872,8 @@ class Foreman:
                     # labs out of packs while the crew holds some: the trip is worth it even mid-build. Run
                     # 20261125-184025: 20 red packs on hand, logistics at 0% for 15 minutes, every patrol lean
                     self._labs(False)
+                w.foreman("courier")
+                self._lean_courier()
             else:
                 w.foreman("power")
                 self._rewire()
@@ -8706,6 +8902,36 @@ class Foreman:
             w.foreman(None)
         w.doing(before)
         self.crew.checkpoint()
+
+    def _lean_courier(self) -> str | None:
+        """While a build runs: a short courier round (at most every COURIER_GAP_S, Crew.courier's own gap) to the
+        cells within COURIER_LEAN_REACH of the character, only when one of them has run dry by the courier's book.
+        Courier-fed chains otherwise waited for the next full patrol between builds, 20-40 minutes (run
+        20261124-1208: the blue workshop was filled 3 times in 40 minutes and ran flat out only on the third)."""
+        crew = self.crew
+        if not hasattr(crew, "courier_starved") or not crew.courier_starved(reach=COURIER_LEAN_REACH):
+            return None
+        done = crew.courier(reach=COURIER_LEAN_REACH)
+        if done:
+            self.last_courier = f"{done} (mid-build round, cells near the character)"
+        return done
+
+    def _research_stalled(self) -> bool:
+        """Has the research in hand not moved for RESEARCH_STALL_MIN game minutes (the foreman's own book of its
+        progress)? The labs' health may be an old look while a build keeps patrols lean and far sites unseen."""
+        rs = self.crew.w.research or {}
+        cur, p = rs.get("current"), rs.get("progress")
+        if not cur or p is None:
+            self._research_seen = None
+            return False
+        now = self.crew._minute()
+        seen = self.__dict__.get("_research_seen")
+        if seen is None or seen[1] != cur or float(p) > seen[2] + 1e-6:
+            self._research_seen = (now, cur, float(p))
+            return False
+        return now - seen[0] >= self.RESEARCH_STALL_MIN
+
+    RESEARCH_STALL_MIN = 2.0       # game minutes without progress before the foreman counts the research stalled
 
     def _spares(self) -> str | None:
         """Top up one spare part (SPARES) from what is on hand or in storage. Returns what it made, if anything."""
@@ -8937,6 +9163,10 @@ class Foreman:
                         self.collected += w.extract(e["x"], e["y"], item, n)
             s.health = dict(health)
             s.census = {n: dict(c) for n, c in census.items()}     # by building: which ones stand still
+            # health by output: the looks of the last minutes give its measured rate (triage.makes_per_min)
+            from .triage import note_output
+            note_output(s, now / 3600, {(e["x"], e["y"]): e.get("status", "") for e in ents}
+                        if getattr(s, "cells", None) else None)
             if health.get("no_power") and s.powered is not False and health["no_power"] == sum(health.values()):
                 s.powered = False
             else:
@@ -8995,9 +9225,17 @@ class Foreman:
         # the slot's labs: the bus feeds them their era's packs; a pack no line of theirs brings is the foreman's
         labs = [s for s in base.of("labs") if not s.params.get("bus_fed")
                 or need - {pt.get("item") for pt in s.params.get("ports", []) if pt.get("item")}]
-        if not labs or not any(s.health.get("missing_science_packs", 0) for s in labs):
+        # the labs' last look says so, or the research has stood still lately (that look may be old: a build keeps
+        # patrols lean, and labs out of observe range are not looked at again until it ends)
+        missing = any(s.health.get("missing_science_packs", 0) for s in labs)
+        if not labs or not (missing or self._research_stalled()):
             return False
         have = {k for k, v in w.inventory.items() if v > 0 and k.endswith("science-pack")}
+        if not missing:
+            # stalled with no lab look to say why: only packs known to be there (on hand, or seen in the cells'
+            # output chests by the courier) are worth the trip; a stall for power or a pack nobody makes is not
+            seen = {k for k, v in (getattr(self.crew, "cell_stock", None) or {}).items() if v > 0}
+            return bool(need & (have | seen))
         # a chest a science belt starts at belongs to its station: hand-fed labs never count on it
         linked = self.crew.science_links
         stored = {what for s in base.sites for x, y, what in s.chests
