@@ -491,11 +491,12 @@ def main(argv: list[str] | None = None) -> None:
                         "minutes, finds what is wrong or wasted and gives orders that run before anything else "
                         "(on with --strategist openai)")
     # the overseer was half the bill (gpt-6.1-sol on high, $0.07-0.12 a call, 5-6 calls a game hour): medium
-    # effort and a look every 15 game minutes (2026-11-27)
+    # effort and a look every 15 game minutes (2026-11-27). Back to high, every 10 (2026-11-30): it is the one who
+    # fixes the run in the game and may overrule the guards; on medium it cost $0.05 a look
     p.add_argument("--overseer-effort", choices=["none", "minimal", "low", "medium", "high", "xhigh"],
-                   default="medium", help="the overseer's reasoning effort")
-    p.add_argument("--overseer-minutes", type=float, default=15.0,
-                   help="game minutes between the overseer's looks (it may ask for 10-30)")
+                   default="high", help="the overseer's reasoning effort")
+    p.add_argument("--overseer-minutes", type=float, default=10.0,
+                   help="game minutes between the overseer's looks (it may ask for 5-30)")
     p.add_argument("--overseer-max-cost", type=float, default=5.0, help="the overseer's own cost cap in USD")
     p.add_argument("--no-overseer", action="store_true", help="brain bot: no overseer")
     p.add_argument("--daily-max-cost", type=float, default=None,
