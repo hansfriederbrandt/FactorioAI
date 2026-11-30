@@ -3017,3 +3017,5 @@ if f"{__package__}.workshop" not in _sys.modules:      # workshop and silo regis
     from . import workshop as _workshop  # noqa: E402,F401
 if f"{__package__}.outposts" not in _sys.modules:      # so do the outpost and its smelting column
     from . import outposts as _outposts  # noqa: E402,F401
+if f"{__package__}.oil_zone" not in _sys.modules:      # and the oil block in the floorplan's oil slots
+    from . import oil_zone as _oil_zone  # noqa: E402,F401

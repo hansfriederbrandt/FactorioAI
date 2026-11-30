@@ -82,7 +82,7 @@ ELECTRIC_SWAP_EXTRA_MIN = 15.0   # an electric furnace swap's budget on top: cra
 # (scout: 20 minutes, so one oil search ring ~700 tiles out is walked whole; a ring cut short is walked again)
 MODULE_BUDGET_MIN = {"outpost": 45.0, "workshop": 40.0, "silo": 60.0, "factory": 30.0, "steam_power": 15.0,
                      "research_station": 15.0, "electric_mine": 12.0, "burner_mine": 8.0, "pumpjack": 15.0,
-                     "smelter_column": 15.0, "labs": 8.0}
+                     "smelter_column": 15.0, "labs": 8.0, "oil_zone": 90.0}   # oil_zone: ~1000-2400 pieces
 COURIER_GAP_S = 45         # game seconds between the courier's rounds of the workshop
 COURIER_BUFFER_MIN = 8.0   # each cell's input chest holds this many minutes of its inputs
 # while a build runs the courier still comes round (lean patrols), to cells near the character only, and only when
@@ -3309,7 +3309,7 @@ class Crew:
         return f"{fallback}s (power short by {short:.0f} kW for electric ones); "
 
     ELECTRIC_MODULES = {"factory", "workshop", "electric_mine", "labs", "research_station", "pumpjack", "silo",
-                        "smelter_column"}
+                        "smelter_column", "oil_zone"}
     POWER_MARGIN_KW = 500
     POWER_HEADROOM = 1.3          # capacity kept over what the network draws with the new module (assess.py)
 
@@ -7976,7 +7976,7 @@ class Crew:
         factory making either, and built a second red and green chain free-form (sites 69-72)."""
         if item in {what for s in self.base.sites for *_, what in s.chests}:
             return True
-        return any(s.kind in ("factory", "workshop") and ((s.params or {}).get("item") == item
+        return any(s.kind in ("factory", "workshop", "oil_zone") and ((s.params or {}).get("item") == item
                                                           or item in ((s.params or {}).get("bus_out") or ()))
                    for s in self.base.sites)
 

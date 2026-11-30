@@ -144,6 +144,7 @@ EXTEND_TURNS = 3          # turns an extension may take where the land ahead is 
 # Run 20261130-150303: crude was found after the plan, and all three wells lay inside the spine 205 tiles out,
 # where its bus and the later eras' slots would have gone on top of the pumpjacks (or the pumpjacks in their way).
 WELL_KEEP = 3
+WELL_FLOOR = 60000        # a crude well yields at least 20% (of 300000, the "100%" amount): 2 crude a second
 
 
 # ==================================================================== the brain's world as an Atlas map scan
@@ -163,9 +164,22 @@ def scan_from_world(world, centre=None, name: str = "brain"):
         except (KeyError, TypeError, ValueError):
             continue
     trees = set(getattr(world, "trees", {}) or {})
-    sc = MapScan(name, set(world.seen), set(world.water), set(world.cliffs), trees, ore, patches,
+    # each known well's own amount as a one-tile patch (atlas design.oilfield.well_amounts reads the first patch
+    # whose box holds the well): pumpjacks are counted on real yields, not on the field's average or 100%
+    wells = []
+    for t, a in dict(getattr(world, "well_amount", None) or {}).items():
+        try:
+            x, y, a = int(t[0]), int(t[1]), int(a)
+        except (TypeError, ValueError, IndexError):
+            continue
+        if a > 0:
+            a = max(a, WELL_FLOOR)               # the game's yield floor: a well never pumps under 20%
+            wells.append(Patch("crude-oil", 1, a, (x, y, x, y), (x + 0.5, y + 0.5)))
+    sc = MapScan(name, set(world.seen), set(world.water), set(world.cliffs), trees, ore, patches + wells,
                  tuple(centre) if centre else tuple(getattr(world, "pos", (0.0, 0.0))))
     sc.complete_patches()
+    if wells:                                    # the wells' own patches before any field-wide record
+        sc.patches.sort(key=lambda p: (p.name, not (p.name == "crude-oil" and p.tiles == 1), p.box))
     return sc
 
 
@@ -350,6 +364,16 @@ def growth_specs(specs, k: int) -> list:
             out.append(s)
             seen.add(s.id)
     return out[:k]
+
+
+def oil_slot_count(kit) -> int:
+    """Oil slots the floorplan keeps: one per fluid block FINAL_ERA's oil plan has (refinery, plastic, sulfur), so
+    the oil zone (oil_zone.py) is sized once for the last era planned, like the spine's labs. 1 when the kit cannot
+    plan that era."""
+    try:
+        return max(1, sum(1 for s in era_blocks(FINAL_ERA, kit)[1] if s.kind == "oil"))
+    except Exception:  # noqa: BLE001 - names Atlas does not know: the one slot as before
+        return 1
 
 
 def slot_demand(n: int, kit) -> dict[str, int]:
@@ -587,6 +611,7 @@ class Zones:
         st["_seg"] = {}
         st.pop("_world", None)
         st.pop("_grow_plans", None)          # transient: in-place growth plans (worked out again when asked)
+        st.pop("_oil", None)                 # transient: the oil zone's design (oil_zone.design_oil)
         return st
 
     def __setstate__(self, st):
@@ -768,6 +793,7 @@ class Zones:
             return None
         snap = self.snapshot(world, base)
         snap["yard"] = self.yard or snap["yard"]
+        snap["oil_slots"] = oil_slot_count(kit_for(world))
         return snap
 
     def _ledger_now(self, snap: dict):
@@ -850,8 +876,8 @@ class Zones:
             for t in tiles:
                 led._owner[t] = claim
         fp = Floorplan(scan_p, led, self.anchor or (0, 0), self.heading or (1, 0), dict(self.corridors),
-                       list(self.slots), demand={"oil": 0})
-        place_oil(fp)
+                       list(self.slots), demand={"oil": int(snap.get("oil_slots") or 1)})
+        place_oil(fp)                    # fewer slots where fewer fit (atlas warns; oil_zone.design_oil says why)
         corr = {cid: c for cid, c in fp.corridors.items() if c.kind == "oil" and cid not in self.corridors}
         slots = [s for s in fp.slots if s.zone == "oil" and s not in self.slots]
         return corr, slots
@@ -1357,6 +1383,12 @@ class Zones:
                                    "growth": any(b.growth for b in seg.blocks), "keep_cover": True,
                                    "keep_all": lin, "final_labs": final_labs(self, n),
                                    "targets": dict(seg.__dict__.get("targets") or {})})
+        if fresh:                                # plastic and sulfur from the oil corridor (oil_zone.py), for good
+            oil = seg.__dict__.get("oil_terms") or []
+            self.opened[n]["oil_terms"] = [(t.item, t.io, (int(t.tile[0]), int(t.tile[1]))) for t in oil]
+            if oil:
+                from .oil_zone import keep_terminals
+                keep_terminals(self, oil)
         if fresh and n > 1 and (n - 1) in self.opened:
             self._carry_over(n - 1, n, seg, log)
         if seg.bus is not None:                  # the planned bus's land: no organic belt or pole crosses it now
@@ -1873,18 +1905,29 @@ def design_segment(z: Zones, n: int, kit, fp, growth: bool = False, skip: frozen
         for item, rate in b.spec.bus_in.items():
             if item not in made and item not in SCIENCE_PACKS:   # a pack no block makes yet: a later era's lane
                 need[item] = need.get(item, 0.0) + rate
+    sourced = made | set(need)
+    # the oil block (oil_zone.py): plastic and sulfur come onto the bus at the oil corridor's terminals, not by
+    # trunk into the head; the coal its plastic takes leaves the bus there (so the head brings coal in)
+    oil_terms = _oil_terms(z, n, kit, fp, need, [tile for b in seg.blocks if b.ok for _, tile in b.wd.port_tiles()])
+    if oil_terms:
+        for t in oil_terms:
+            if t.io == "src":
+                need.pop(t.item, None)
+            else:
+                need[t.item] = need.get(t.item, 0.0) + t.rate
+        seg.__dict__["oil_terms"] = oil_terms
+        seg.__dict__["oil_demand"] = {t.item: t.rate for t in oil_terms if t.io == "sink"}
     order = [i for i in ("iron-plate", "copper-plate", "steel-plate", "stone-brick", "coal", "stone") if i in need]
     order += sorted(i for i in need if i not in order)
     seg.head = _head_terminals(fp, order, need)
     if len(seg.head) < len(order):
         seg.problems.append(f"the spine head holds {len(seg.head)} head lines, this plan needs {len(order)} "
                             f"({', '.join(order[len(seg.head):])} left out)")
-    terms = list(seg.head)                 # the same objects: design_bus locates them (run, pos, side)
+    terms = list(seg.head) + list(oil_terms)   # the same objects: design_bus locates them (run, pos, side)
     # a planned copy's packs are no source of the labs' lines: Atlas keeps one line per spine half and drops one
     # with no labs on its side, so a copy on the labs' side took the line and the original block (the one that is
     # built) had none (the fixture map: green's line ran from its copy in reserve-0, nothing from make-3)
     lab_packs = {i for b in seg.blocks if b.ok and b.spec.kind == "labs" for i in b.spec.bus_in}
-    sourced = made | set(need)
     for b in seg.blocks:
         if not b.ok:
             continue
@@ -1945,11 +1988,54 @@ def design_segment(z: Zones, n: int, kit, fp, growth: bool = False, skip: frozen
     seeds = dict(bus.seeds)
     for t in seg.head:                     # the trunks hand their plates onto the head terminals' edge tiles
         seeds[t.tile] = {"left": t.item, "right": t.item}
+    for t in oil_terms:                    # ... and the oil block its plastic and sulfur onto its terminals'
+        if t.io == "src":
+            seeds[t.tile] = {"left": t.item, "right": t.item}
     seg.problems += world_check(ents + bus.entities, ports, seeds, kit)
     if seg.problems and patched:
         # the lanes kept from the last era clash with the new lines (map 3505858087): the whole bus planned again
         return design_segment(z, n, kit, fp, growth=growth, skip=skip, fresh_bus=True)
     return seg
+
+
+def _oil_terms(z: Zones, n: int, kit, fp, need: dict, ports) -> list:
+    """The oil corridor's terminals plan n's bus takes (atlas Terminals with rates), or [] (plastic and sulfur come
+    into the head by trunk, as before). An opened plan keeps what it opened with (an older one: none); a new plan
+    keeps the last plan's choice when that one took them, or the head when the head's plastic, sulfur or coal line
+    is laid already; otherwise it takes them when the oil corridor has its slots and the oil block's design is
+    clean."""
+    from . import oil_zone
+    from atlas.layout.bus import Terminal
+    want = [i for i in oil_zone.OIL_ITEMS if i in need]
+    if not want or "spine" not in fp.corridors:
+        return []
+    st = (z.opened or {}).get(n)
+    prev = (z.opened or {}).get(n - 1)
+    if st is not None:
+        raw = st.get("oil_terms") or []
+    elif prev is not None and prev.get("oil_terms"):
+        raw = prev["oil_terms"]
+    else:
+        laid = set(z.__dict__.get("laid_lines") or ()) & {"plastic-bar", "sulfur", "coal"}
+        if laid or not oil_zone.has_room(z) or not oil_zone.corridor_ids(fp):
+            return []
+        terms = oil_zone.terminals(z, fp, ports)
+        if not terms or oil_zone.design_oil(z, kit, terms=terms) is None:
+            return []
+        raw = [(t.item, t.io, tuple(t.tile)) for t in terms]
+    if not raw:
+        return []
+    try:
+        coal = oil_zone.coal_need(oil_zone.oil_specs(kit))
+    except Exception:  # noqa: BLE001
+        coal = 0.0
+    out = []
+    for item, io, tile in raw:
+        if io == "src" and item in want:
+            out.append(Terminal(item, "src", (int(tile[0]), int(tile[1])), float(need[item]), owner="corridor:oil"))
+        elif io == "sink" and item == "coal" and "plastic-bar" in want and coal > 0:
+            out.append(Terminal(item, "sink", (int(tile[0]), int(tile[1])), coal, owner="corridor:oil"))
+    return out
 
 
 # ==================================================================== a slot block as what Factory.build places
@@ -2539,6 +2625,10 @@ def after_build(crew, site) -> str:
             attach(crew, z)
         note = ""
         now = crew._minute() if hasattr(crew, "_minute") else 0.0
+        bus_laid = {i for s in getattr(getattr(crew, "base", None), "sites", None) or [] if s.kind == "bus"
+                    for i in (s.params.get("laid") or ())}
+        if bus_laid:                                     # what lines stand (an older save: from its bus sites)
+            z.laid_lines = set(z.__dict__.get("laid_lines") or ()) | bus_laid
         due = (z.tried_minute is None and (site.electric or site.kind == "steam_power")) or \
             (z.tried_minute is not None and now - z.tried_minute >= RETRY_MIN)
         if not z.reserved and due:
@@ -2601,6 +2691,12 @@ def after_build(crew, site) -> str:
             if lb is not None:
                 laid = lay_bus(crew, lb.n, z.segment(lb.n).inputs_of(z.active_blocks(lb.n)))
                 note = (note + "; " if note else "") + f"zones: labs' pack lines: {laid}"
+        if site.kind == "oil_zone":
+            # the oil block stands: the coal line its plastic takes off the bus goes down (with its tap)
+            for n in z.live():
+                if oil_lines(crew, z.segment(n)):
+                    laid = lay_bus(crew, n, z.segment(n).inputs_of(z.active_blocks(n)))
+                    note = (note + "; " if note else "") + f"zones: the oil block's bus lines: {laid}"
         nxt = (z.current or 0) + 1
         era_next = z.era_of(z.current) + 1 if z.current else 0
         tried = z.__dict__.setdefault("tried_era", {})
@@ -2649,7 +2745,7 @@ def after_build(crew, site) -> str:
                 feed_ports(crew, n)
         for what, fn in (("head check", head_check), ("research for segment 1", gate_research),
                          ("feeder blocks", feeder_check), ("retiring twins", retire_twins),
-                         ("spare slots", spares_check)):
+                         ("spare slots", spares_check), ("oil block", _oil_check)):
             got = _safe(crew, what, fn, crew, z, now)
             if got:
                 note = (note + "; " if note else "") + got
@@ -2666,6 +2762,11 @@ def after_build(crew, site) -> str:
         except Exception:  # noqa: BLE001
             pass
         return ""
+
+
+def _oil_check(crew, z, now: float) -> str:
+    from .oil_zone import oil_check
+    return oil_check(crew, z, now)
 
 
 def _flat_out(site) -> bool | None:
@@ -3301,6 +3402,9 @@ HEAD_ORE = {"iron-plate": "iron-ore", "copper-plate": "copper-ore", "stone-brick
 HEAD_COLUMN_REACH = 12    # tiles (Manhattan) from a head column's foot to the head port's approach at most
 
 
+RECIPE_MACHINES = ("chemical-plant", "oil-refinery")     # besides assemblers: their recipe set once they stand
+
+
 def step_key(s) -> tuple:
     return (s.name, round(s.x * 2) / 2, round(s.y * 2) / 2)
 
@@ -3339,7 +3443,7 @@ def place_steps(w, steps, done: set | None = None, on_placed=None) -> tuple[int,
             done.add(k)
         if on_placed is not None:
             on_placed(s)
-        if s.recipe and s.name.startswith("assembling-machine"):
+        if s.recipe and (s.name.startswith("assembling-machine") or s.name in RECIPE_MACHINES):
             r = w.run.set_recipe(s.x, s.y, s.recipe)
             if not r.get("ok"):
                 failed.append(f"recipe {s.recipe} at ({s.x}, {s.y}): {r.get('code')}")
@@ -3381,6 +3485,7 @@ def lay_bus(crew, n: int, items, extra=()) -> str:
     jobs = seg.jobs()
     if not jobs:
         return "segment has no bus"
+    items = set(items) | oil_lines(crew, seg)
     site = bus_site(crew, n, create=True)
     laid = set(site.params.setdefault("laid", []))
     names = ["bus:poles"] + [f"bus:{i}" for i in sorted(items) if f"bus:{i}" in jobs]
@@ -3415,6 +3520,7 @@ def lay_bus(crew, n: int, items, extra=()) -> str:
             record(site, gaps)
         for nm in todo:                          # a network is laid once all of it stands or is a gap to repair
             site.params["laid"].append(nm.split(":", 1)[1])
+        z.laid_lines = set(z.__dict__.get("laid_lines") or ()) | set(site.params["laid"])
         msg += f"laid {placed} bus pieces ({', '.join(nm[4:] for nm in todo)})" + (
             f", {len(failed)} refused (gaps for repair; first: {failed[0][:100]})" if failed else "")
         if site.poles:
@@ -3429,6 +3535,16 @@ def lay_bus(crew, n: int, items, extra=()) -> str:
     if head:
         msg += f"; head ports for {', '.join(head)}"
     return msg or "bus already laid"
+
+
+def oil_built(crew) -> bool:
+    return any(s.kind == "oil_zone" for s in getattr(getattr(crew, "base", None), "sites", None) or [])
+
+
+def oil_lines(crew, seg) -> set[str]:
+    """The lines the oil block takes off the bus at its terminals (coal), once it stands."""
+    od = seg.__dict__.get("oil_demand") or {}
+    return set(od) if od and oil_built(crew) else set()
 
 
 def feed_ports(crew, n: int) -> int:
@@ -3458,6 +3574,10 @@ def update_head(crew, n: int, extra=()) -> list[str]:
     laid = set(site.params.get("laid") or ())
     want = seg.demand(z.active_blocks(n, extra))
     planned = seg.demand([b for b in seg.blocks if b.ok and not b.growth])
+    if oil_lines(crew, seg):                   # the oil block's coal comes in at the head like the plates
+        for k, v in (seg.__dict__.get("oil_demand") or {}).items():
+            want[k] = want.get(k, 0.0) + v
+            planned[k] = planned.get(k, 0.0) + v
     ports = site.params.setdefault("ports", [])
     have = {pt["item"]: pt for pt in ports}
     out = []
@@ -3713,7 +3833,7 @@ def head_supply(crew, n: int, now: float | None = None) -> str:
                 # workshop failed). Run review, docs/blue-science-stall-analysis.md, bottleneck 2
                 goal = input_goal(item, short - spare,
                                   f"zones: the bus head takes {want:.0f} {item}/min and gets {got:.0f}; the spare "
-                                  f"sources have {spare:.0f}: more is made")
+                                  f"sources have {spare:.0f}: more is made", crew)
                 if goal is not None:
                     from .agenda import agenda_of
                     try:
@@ -3860,10 +3980,21 @@ def try_open_next(crew) -> str:
 STEEL_PER_FURNACE = 3.75   # steel a minute one stone furnace makes (supply.py)
 
 
-def input_goal(item: str, per_min: float, why: str) -> dict:
-    """The goal that makes a head input outside the slots: an oil workshop for fluid-made items, a smelter column
-    on iron plates for steel (furnaces sized to the rate), a stone mine, else a factory."""
+def input_goal(item: str, per_min: float, why: str, crew=None) -> dict:
+    """The goal that makes a head input outside the slots: the floorplan's oil block for plastic and sulfur when it
+    fits (oil_zone.route_ok), else an oil workshop for fluid-made items, a smelter column on iron plates for steel
+    (furnaces sized to the rate), a stone or coal mine, else a factory."""
     per_min = max(5.0, round(float(per_min), 1))
+    if crew is not None and item in ("plastic-bar", "sulfur"):
+        try:
+            from . import oil_zone
+            if oil_zone.route_ok(crew):        # into the oil slots, onto the bus at the oil corridor's terminals
+                return oil_zone.goal(why)
+        except Exception:  # noqa: BLE001 - the workshop as before
+            pass
+    if item == "coal":                         # the oil block's coal into the head: a coal mine (its chests)
+        return {"do": "build", "module": "electric_mine", "resource": "coal", "count": 4, "into": "chest",
+                "reflex": why}
     if item in HEAD_FROM_WORKSHOP:             # fluids in: the brain's oil workshops
         return {"do": "build", "module": "workshop", "item": item, "per_minute": per_min, "reflex": why}
     if item == "steel-plate":
@@ -3887,7 +4018,7 @@ def propose_inputs(crew, n: int, items) -> str:
     for item in items:
         per_min = max(10.0, round(float(want.get(item, 0.0)) * 60, 1))
         why = f"zones: segment {n}'s head takes {item} and nothing makes it yet"
-        goal = input_goal(item, per_min, why)
+        goal = input_goal(item, per_min, why, crew)
         try:
             from .agenda import agenda_of
             ok, _ = agenda_of(crew).propose(crew, goal, who="zones")
