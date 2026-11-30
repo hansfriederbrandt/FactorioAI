@@ -4,7 +4,15 @@ import json
 import sys
 from types import SimpleNamespace
 
+import pytest
+
 from claude_adapter import JSON_ONLY, ClaudeAdapter
+
+
+@pytest.fixture(autouse=True)
+def _usage_log(monkeypatch, tmp_path):
+    monkeypatch.setenv("FACTORIOAI_USAGE_LOG", str(tmp_path / "usage.jsonl"))
+    return tmp_path / "usage.jsonl"
 
 
 class _Stream:
@@ -83,3 +91,14 @@ def test_the_provider_switch_fills_every_decider_model(monkeypatch):
     assert {args.overseer_model, args.designer_model, args.fixer_model} == {"claude-opus-5-5"}
     assert args.model == "claude-sonnet-5-5"
     assert args.assessor_model == "claude-haiku-5-5"
+
+
+def test_every_call_is_logged_with_its_tokens(_usage_log):
+    import json as _json
+    a = ClaudeAdapter(_client(_resp([SimpleNamespace(type="text", text="{}")]), {}))
+    a.chat.completions.create(model="claude-sonnet-5-5", messages=[{"role": "system", "content": "You plan the build"},
+                                                                    {"role": "user", "content": "{}"}],
+                              reasoning_effort="medium")
+    row = _json.loads(_usage_log.read_text().splitlines()[-1])
+    assert row["model"] == "claude-sonnet-5-5" and row["who"].startswith("You plan the build")
+    assert (row["in_fresh"], row["in_cache_read"], row["out"], row["effort"]) == (100, 900, 50, "medium")

@@ -437,7 +437,9 @@ def full_report(crew, base_report: dict, results: list[dict], previous: list[dic
                    "plan_waited_min": round(plan_waited_min(crew, w.now_tick()), 1),
                    "closeout": [_short(g) for g in getattr(crew, "closeout_queue", [])]},
         "sites": _sites(crew),
-        "machines": per_site,
+        # only sites with something not working: a healthy site's census repeats its health (cost, run 20261130-150303)
+        "machines": [m for m in per_site if any(st != "working" for states in (m.get("machines") or {}).values()
+                                                for st in states)],
         "idle": idle,
         "links": _links(crew),
         "belt_mains": belt_mains(crew),

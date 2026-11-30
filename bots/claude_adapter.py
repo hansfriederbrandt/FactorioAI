@@ -130,6 +130,7 @@ class ClaudeAdapter:
         u = resp.usage
         read = int(getattr(u, "cache_read_input_tokens", 0) or 0)
         wrote = int(getattr(u, "cache_creation_input_tokens", 0) or 0)
+        _log_usage(model, system, int(u.input_tokens or 0), read, wrote, int(u.output_tokens or 0), effort)
         usage = SimpleNamespace(prompt_tokens=int(u.input_tokens or 0) + read + wrote,
                                 completion_tokens=int(u.output_tokens or 0),
                                 prompt_tokens_details=SimpleNamespace(cached_tokens=read))
@@ -137,6 +138,25 @@ class ClaudeAdapter:
         return SimpleNamespace(choices=[SimpleNamespace(message=msg,
                                                         finish_reason="tool_calls" if calls else "stop")],
                                usage=usage, model=getattr(resp, "model", model))
+
+
+def _log_usage(model, system, fresh, read, wrote, out, effort) -> None:
+    """One line per call in ~/.factorioai/claude_usage.jsonl ($FACTORIOAI_USAGE_LOG): which decider (its system
+    prompt's first words), tokens in (fresh, cache read, cache written) and out, so the bill can be taken apart by
+    numbers (run 20261130-150303: $2.57 in 28 minutes, nothing measured per call)."""
+    try:
+        import os
+        import time
+        from pathlib import Path
+        p = Path(os.environ.get("FACTORIOAI_USAGE_LOG") or (Path.home() / ".factorioai" / "claude_usage.jsonl"))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        who = " ".join(str(system or "").split()[:6])[:60]
+        with p.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"t": round(time.time(), 1), "model": model, "who": who, "effort": effort,
+                                "in_fresh": fresh, "in_cache_read": read, "in_cache_write": wrote,
+                                "out": out}) + "\n")
+    except Exception:  # noqa: BLE001 - the log never fails a call
+        pass
 
 
 def make_claude_client(api_key: str | None = None) -> ClaudeAdapter:

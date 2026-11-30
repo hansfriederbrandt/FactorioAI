@@ -501,7 +501,7 @@ def main(argv: list[str] | None = None) -> None:
     # effort and a look every 15 game minutes (2026-11-27). Back to high, every 10 (2026-11-30): it is the one who
     # fixes the run in the game and may overrule the guards; on medium it cost $0.05 a look
     p.add_argument("--overseer-effort", choices=["none", "minimal", "low", "medium", "high", "xhigh"],
-                   default="high", help="the overseer's reasoning effort")
+                   default="medium", help="the overseer's reasoning effort (medium: Opus 5.5's own default; high cost ~$0.34 a look in run 20261130-150303)")
     p.add_argument("--overseer-minutes", type=float, default=None,
                    help="game minutes between the overseer's looks (it may ask for 5-30); default: "
                         "--overseer-real-minutes of real time at the run's clock speed")
