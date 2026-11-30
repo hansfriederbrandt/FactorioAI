@@ -3478,9 +3478,12 @@ def head_check(crew, z, now: float) -> str:
     return "; ".join(notes)
 
 
+def _unlocked(crew) -> set:
+    return set(getattr(getattr(crew, "kn", None), "unlocked", ()) or ())
+
+
 def era_recipes_in(crew, era: int) -> bool:
-    unlocked = set(getattr(getattr(crew, "kn", None), "unlocked", ()) or ())
-    return era in OPEN_RECIPES and OPEN_RECIPES[era] <= unlocked
+    return era in OPEN_RECIPES and OPEN_RECIPES[era] <= _unlocked(crew)
 
 
 def ensure_room(crew, z, era: int, now: float) -> str:
@@ -3529,13 +3532,21 @@ def waits_for_zone(crew, item: str) -> str | None:
     kit = kit_for(crew.w)
     era = next((e for e in sorted(SEGMENTS) if e > cur and
                 any(sp.product == item for sp in segment_specs(e, kit))), None)
-    if era is None or not era_recipes_in(crew, era):
+    if era is None:
         return None
+    missing = sorted(OPEN_RECIPES.get(era, set()) - _unlocked(crew))
+    if missing and not (item in OPEN_RECIPES.get(era, ()) and item not in missing):
+        return None
+    # one of the era's own recipes, researched before the rest (advanced circuits before blue science): it waits
+    # for its slot too, since the era opens once the rest is in. Run 20261130-150303: the advanced-circuit
+    # factory (and its own cable and green-circuit feeders) went up outside the zones while era 2 waited on
+    # chemical-science-pack, with nothing yet to use the circuits
     now = crew._minute() if hasattr(crew, "_minute") else 0.0
     since = z.__dict__.setdefault("era_wait_since", {}).setdefault(era, now)
     if now - since > ERA_WAIT_MAX:
         return None                                   # it cannot open: free-form rather than nothing
-    why = z.__dict__.get("era_wait") or "it opens after the next build"
+    why = (f"the era opens once {', '.join(missing)} is researched" if missing else
+           z.__dict__.get("era_wait") or "it opens after the next build")
     return (f"{item} waits for its slot in era {era} of the floorplan (waiting {now - since:.0f} of "
             f"{ERA_WAIT_MAX:.0f} min; {why})")
 

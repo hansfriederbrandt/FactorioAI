@@ -1669,8 +1669,9 @@ class Crew:
         the start yard while the blue era's slots stood empty."""
         z = getattr(self, "zones", None)
         item = goal.get("item")
-        if z is None or not item or goal.get("free_form") or getattr(self, "_intermediate_depth", 0):
-            return None
+        if z is None or not item or goal.get("free_form") or goal.get("override") \
+                or getattr(self, "_intermediate_depth", 0):
+            return None                               # an overseer override builds it now, where it fits
         try:
             from . import zones as zmod
             why = zmod.waits_for_zone(self, item)

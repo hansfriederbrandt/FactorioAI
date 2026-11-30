@@ -64,6 +64,18 @@ def test_a_later_eras_factory_waits_for_its_slot_once_the_era_is_near_then_gives
     assert zones.waits_for_zone(crew, "chemical-science-pack") is None          # it could not open: free-form
 
 
+def test_an_eras_own_recipe_researched_early_waits_for_its_slot_too():
+    w, z, base = _segment1_built(FIXTURE)
+    crew = _crew_for(z, base, unlocked={"advanced-circuit"})
+    minute = {"now": 100.0}
+    crew._minute = lambda: minute["now"]
+    why = zones.waits_for_zone(crew, "advanced-circuit")                     # blue science not researched yet
+    assert why and "era 2" in why and "chemical-science-pack" in why
+    assert zones.waits_for_zone(crew, "chemical-science-pack") is None          # its own recipe not in: as asked
+    minute["now"] += zones.ERA_WAIT_MAX + 1
+    assert zones.waits_for_zone(crew, "advanced-circuit") is None               # the era never came: free-form
+
+
 def test_the_silo_goes_into_the_floorplans_silo_slot():
     from brain.workshop import Silo
     w, z, base = _segment1_built(FIXTURE)
