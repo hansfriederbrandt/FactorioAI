@@ -111,3 +111,26 @@ def test_an_outpost_fed_columns_line_carries_no_more_than_its_drills_mine():
     assert c.line_rate(ln, col) == 120.0
     out.health = {"working": 2, "no_minable_resources": 2}
     assert c.line_rate(ln, col) == 60.0
+
+
+def test_a_short_steel_head_port_gets_a_column_sized_to_the_gap_every_time_it_runs_short():
+    """Runs 1127-1610 and 1130-1033: the head's steel, plastic and sulfur were queued once when the era opened;
+    when that failed nothing asked again. Now a short head port of an item no field makes gets a producer sized
+    to the gap whenever it is short (once a HEAD_ASK_MIN)."""
+    scan, w, z, seg = fresh_zones()
+    crew = bus_crew(z, Base())
+    site, pt = _head(crew, z, seg)
+    crew.urgent.clear()
+    z.head_asked = {}
+    site.params["ports"].append({"item": "steel-plate", "per_minute": 30.0, "planned_per_minute": 30.0,
+                                 "end": list(pt["end"]), "approach": list(pt["approach"]), "fed": None})
+    crew.spare_rate = lambda item: 0.0 if item == "steel-plate" else 1e9
+    note = zones.head_supply(crew, 1, 400.0)
+    cols = [g for g in crew.urgent if g.get("module") == "smelter_column"]
+    assert cols and cols[0]["resource"] == "iron-plate" and cols[0]["count"] == 8, crew.urgent   # 30/min / 3.75
+    assert "more steel-plate" in note
+    crew.urgent.clear()
+    zones.head_supply(crew, 1, 401.0)
+    assert not [g for g in crew.urgent if g.get("module") == "smelter_column"]       # once a HEAD_ASK_MIN
+    goal = zones.input_goal("sulfur", 12, "why")
+    assert goal["module"] == "workshop" and goal["per_minute"] == 12.0

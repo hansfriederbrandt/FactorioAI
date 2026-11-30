@@ -10,7 +10,37 @@ from types import SimpleNamespace
 
 from brain import zones
 from brain.modules import Base
-from test_zones import FIXTURE, bus_crew, fresh_zones, planned
+from test_zones import FIXTURE, brain_world, bus_crew, planned
+
+_OLD: dict = {}
+
+
+def fresh_zones(path=FIXTURE):
+    """The fixture's zones as an era-2 floorplan (the geometry these tests name: the first floorplan reserves up to
+    FINAL_ERA now, a longer spine), copied per test."""
+    import pickle
+    from types import SimpleNamespace
+    if path not in _OLD:
+        from atlas.world.scan import MapScan
+        saved = zones.PLAN_LADDER
+        zones.PLAN_LADDER = (2, 1)
+        try:
+            scan = MapScan.load(path)
+            w, base = brain_world(scan)
+            z = zones.Zones()
+            zones.attach(SimpleNamespace(w=w), z)
+            z.reserve(w, base)
+            z.open_segment(1, w)
+        finally:
+            zones.PLAN_LADDER = saved
+        _OLD[path] = (scan, w, z)
+    scan, w, z = _OLD[path]
+    z2 = pickle.loads(pickle.dumps(z))
+    z2._world = w
+    z2._seg = dict(z._seg)
+    for st in z2.opened.values():
+        st["built"] = {}
+    return scan, w, z2, z2.segment(1)
 
 PAST = {(10, 295)}            # in cell 7 (-10, 275), past every slot segment 1 uses
 ON_SCIENCE = {(50, 205)}      # in cell 4 (30, 195): cutting there would drop science-0, which segment 1 uses

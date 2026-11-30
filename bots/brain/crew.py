@@ -72,7 +72,7 @@ GOAL_BUDGET_MIN = {"build": 25.0, "replace": 30.0, "remove": 8.0, "link": 10.0, 
                    "act": 15.0,
                    "modules": 15.0,
                    "feed": 4.0, "connect": 6.0, "upgrade": 20.0, "grow": 20.0, "repair": 8.0, "repipe": 8.0, "scout": 20.0, "design": 4.0,
-                   "priority": 1.0, "purge": 10.0, "relink": 12.0, "trunk": 40.0,
+                   "priority": 1.0, "purge": 10.0, "relink": 12.0, "trunk": 40.0, "expand_slots": 6.0,
                    "bus": 30.0}                 # a zone segment's bus (zones.BUS_BUDGET_MIN)
 RESEARCH_BUDGET_MIN = 25.0
 ELECTRIC_SWAP_EXTRA_MIN = 15.0   # an electric furnace swap's budget on top: crafting its furnaces (advanced circuits)
@@ -417,6 +417,9 @@ class Crew:
             return self.build(goal)
         if do == "grow":
             return self.grow(goal)
+        if do == "expand_slots":          # more reserve slots: the floorplan's spine grows past its end
+            from . import zones as _zones
+            return _zones.expand_slots(self, self.zones, goal.get("count", 2), goal.get("reflex", ""))
         if do in ("link", "link_science"):
             return self.link()
         if do == "relink":

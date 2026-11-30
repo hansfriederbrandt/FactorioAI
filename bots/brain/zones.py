@@ -104,7 +104,20 @@ SEGMENT_INPUTS = {2: ("plastic-bar", "sulfur", "steel-plate"),
                       "electric-engine-unit"),
                   5: ("plastic-bar", "sulfur", "steel-plate", "stone-brick", "stone", "battery", "processing-unit",
                       "electric-engine-unit", "rocket-fuel")}
-PLAN_UPTO = 2             # the floorplan reserves land for the eras up to this one (falls back to 1 when it fits not)
+PLAN_UPTO = 2             # (old worlds) the floorplan reserved land for the eras up to this one
+# Linear progress (docs/blue-science-stall-analysis.md): the first floorplan reserves land for every era up to
+# FINAL_ERA (purple), falling down PLAN_LADDER when the map has no room; later eras grow the spine. Nothing built
+# is ever torn down at an era change: a built block keeps its design and slot and grows toward the new era's rate
+# (in place, then its copy, then faster machines: grow_check), and the labs are designed with every pack lane up to
+# FINAL_ERA from the first segment, so blue and purple only add bus lines to them. Every era past the last one
+# planned at FINAL_ERA grows the same way. Run 20261130-103306 reworked the circuits and the 8 labs at minute 325;
+# neither came back (circuits 0/min for 200 minutes).
+FINAL_ERA = 3
+PLAN_LADDER = (3, 2, 1)
+SCIENCE_PACKS = frozenset(("automation-science-pack", "logistic-science-pack", "chemical-science-pack",
+                           "military-science-pack", "production-science-pack", "utility-science-pack",
+                           "space-science-pack"))
+GROW_TARGET_REPEAT_MIN = 6.0   # a block short of its era's rate asks to grow again this often (each step 1.5x)
 SEGMENT_ZONES = ("make", "science")       # smelting stays with the brain's fields; the spine head gets their lines
 # a segment opens only once these are unlocked (and see ready()). The strip designer needs assemblers and
 # long-handed inserters (automation): the zones test, seed 737373, researched logistics first, and segment 1
@@ -266,6 +279,14 @@ def segment_specs(n: int, kit, z=None) -> list:
     blocks, then the extra blocks it took on (Zones.add_extra). Without `z` plan n is era n."""
     era = z.era_of(n) if z is not None else n
     _, specs = era_blocks(era, kit)
+    if z is not None and era < FINAL_ERA and final_labs(z, n):
+        # the labs as FINAL_ERA's: every pack lane from the start (blue and purple only add bus lines later)
+        try:
+            labs = [s for s in era_blocks(FINAL_ERA, kit)[1] if s.kind == "labs" and s.designable]
+        except Exception:  # noqa: BLE001 - a kit the final era cannot plan: the era's own labs
+            labs = []
+        if labs:
+            specs = [s for s in specs if s.kind != "labs"] + labs
     out = [s.at(max(1, s.copies)) for s in specs if s.zone in SEGMENT_ZONES and s.designable
            for _ in range(max(1, s.copies))]
     out.sort(key=lambda s: (s.depth, s.id))
@@ -274,6 +295,24 @@ def segment_specs(n: int, kit, z=None) -> list:
         if ex is not None:
             out += [ex.at(max(1, ex.copies)) for _ in range(max(1, ex.copies))]
     return out
+
+
+def final_labs(z, n: int) -> bool:
+    """Are plan n's labs FINAL_ERA's (every pack lane)? Yes for a plan not opened yet in a world whose floorplan
+    is linear, and for one opened so; an old world keeps the labs it opened with."""
+    st = (z.opened or {}).get(n)
+    if st is not None:
+        return bool(st.get("final_labs"))
+    return bool(z.__dict__.get("linear"))
+
+
+def keep_all(z, n: int) -> bool:
+    """Does plan n keep every built block of the last plan as it stands (linear growth)? An opened plan keeps the
+    rule it opened with; one not opened yet follows the world (a linear floorplan)."""
+    st = (z.opened or {}).get(n)
+    if st is not None:
+        return bool(st.get("keep_all"))
+    return bool(z.__dict__.get("linear"))
 
 
 _EXTRA: dict = {}
@@ -470,8 +509,11 @@ class Segment:
         return any(t.io == "src" and t.owner == owner for ln in self.bus.lines.values() for t in ln.terms)
 
     def inputs_of(self, blocks) -> set[str]:
-        """The bus lines these blocks draw on (their input ports' items)."""
-        return {p["item"] for b in blocks if b.ok for p in b.ports if p["io"] == "in"}
+        """The bus lines these blocks draw on (their input ports' items; a labs lane for a pack no block makes
+        yet has no line)."""
+        made = self.items()
+        return {p["item"] for b in blocks if b.ok for p in b.ports
+                if p["io"] == "in" and (p["item"] not in SCIENCE_PACKS or p["item"] in made)}
 
     def jobs(self) -> dict[str, list]:
         """The planned bus as placement steps, one list per belt network ("bus:<item>": the item's lines, their
@@ -490,7 +532,7 @@ class Segment:
         out: dict[str, float] = {}
         for b in blocks:
             for item, rate in b.spec.bus_in.items():
-                if item not in made:
+                if item not in made and item not in SCIENCE_PACKS:    # a later era's pack lane: no head port
                     out[item] = out.get(item, 0.0) + rate
         return out
 
@@ -600,10 +642,11 @@ class Zones:
         """What planning needs, copied from the live world (on the crew's thread: the foreman keeps observing
         while a worker plans, so the worker must never read the world's own sets)."""
         centre = (base.centre if base is not None else None) or getattr(world, "pos", (0.0, 0.0))
+        kit = kit_for(world)
+        wants = [slot_demand(e, kit) for e in PLAN_LADDER]
         return {"centre": tuple(centre), "yard": start_yard(world, base, centre),
                 "scan": scan_from_world(world, centre), "blocked": _dilate(site_tiles(world, base), SITE_MARGIN),
-                "want": slot_demand(PLAN_UPTO, kit_for(world)), "want_min": slot_demand(1, kit_for(world)),
-                "wells": known_wells(world)}
+                "want": wants[0], "want_min": wants[-1], "wants": wants, "wells": known_wells(world)}
 
     def _no_go(self, snap: dict) -> set[Tile]:
         """What a new spine or slot keeps off: our buildings (snap["blocked"]: a standing pumpjack is one) and the
@@ -617,14 +660,24 @@ class Zones:
         With `snap` it touches nothing live, so it may run on a worker thread; apply() puts it into effect."""
         snap = snap or self.snapshot(world, base)
         blocked = self._no_go(snap)
-        fp = plan_floor(snap["scan"], snap["yard"], blocked, snap["want"], snap["centre"], log=log)
-        if fp is None and snap["want"].get("reserve", 0) > SPARE_SLOTS:
-            # no room for the general slots too: the eras' slots and their spares only
-            fp = plan_floor(snap["scan"], snap["yard"], blocked, {**snap["want"], "reserve": SPARE_SLOTS},
-                            snap["centre"], log=log)
-        if fp is None and snap.get("want_min") and snap["want_min"] != snap["want"]:
-            # no room for the later eras' slots: segment 1's alone (that world stays in segment 1)
-            fp = plan_floor(snap["scan"], snap["yard"], blocked, snap["want_min"], snap["centre"], log=log)
+        wants = list(snap.get("wants") or [w for w in (snap["want"], snap.get("want_min")) if w])
+        fp = None
+        for k, want in enumerate(wants):
+            # every era up to FINAL_ERA if the land holds it; else the next rung down (later eras grow the spine).
+            # A plan short of make, science or silo slots is no plan for that rung: place_slots gives way silently
+            for w2 in (want, {**want, "reserve": SPARE_SLOTS}):
+                got = plan_floor(snap["scan"], snap["yard"], blocked, w2, snap["centre"], log=log)
+                if got is not None and not set(got.metrics.get("short") or {}) - {"reserve", "oil"}:
+                    fp = got
+                    break
+                if got is not None and k == len(wants) - 1 and fp is None:
+                    fp = got                     # the last rung: the best there is (ready() checks the room)
+            if fp is not None:
+                upto = PLAN_LADDER[k] if k < len(PLAN_LADDER) and len(wants) == len(PLAN_LADDER) else None
+                fp.__dict__["planned_upto"] = upto
+                if upto is not None and upto < FINAL_ERA and log:
+                    log(f"[zones] the floorplan holds the eras up to {upto} only; later ones grow the spine")
+                break
         return snap["centre"], snap["yard"], fp
 
     def apply(self, centre, yard, fp, log=None) -> int:
@@ -644,6 +697,8 @@ class Zones:
             return 0
         keep = {cid: c for cid, c in fp.corridors.items() if c.kind in ("spine", "oil")}
         self.corridors = keep
+        self.linear = True                       # planned by this code: linear growth, labs with every lane
+        self.planned_upto = fp.__dict__.get("planned_upto")
         self.slots = [s for s in fp.slots if s.zone != "power"]
         self.anchor, self.heading = fp.anchor, fp.heading
         ytiles = rect_tiles(self.yard)
@@ -1188,7 +1243,13 @@ class Zones:
             return False, f"segment {self.current} is live"
         kn = getattr(crew, "kn", None)
         unlocked = set(getattr(kn, "unlocked", ()) or ())
-        if not OPEN_RECIPES.get(era, set()) <= unlocked:
+        linear = n > 1 and keep_all(self, n)
+        if linear:
+            # linear: the era opens on its first own recipe (a block whose recipe is still locked just waits in
+            # its slot: block_open); nothing built is torn down, so opening early costs nothing
+            if not OPEN_RECIPES.get(era, set()) & unlocked:
+                return False, f"needs one of {sorted(OPEN_RECIPES[era])} unlocked"
+        elif not OPEN_RECIPES.get(era, set()) <= unlocked:
             return False, f"needs {sorted(OPEN_RECIPES[era] - unlocked)} unlocked"
         base = getattr(crew, "base", None)
         kinds = {s.kind for s in getattr(base, "sites", [])}
@@ -1199,7 +1260,7 @@ class Zones:
         if n > 1:
             prev = self.segment(n - 1)
             left = [b.key for b in prev.blocks if b.ok and not b.growth and b.spec.kind == "make" and not self.is_built(b)]
-            if left:
+            if left and not linear:      # linear: the last era's unbuilt blocks carry on into this plan, unbuilt
                 return False, f"segment {n - 1}'s blocks first ({', '.join(left[:3])})"
             # its head inputs (plastic, sulfur, steel) need not be made yet: the era opens on its recipes, its
             # slots show and its blocks go in, and what nothing makes is queued (head_short, after_build). Run
@@ -1291,8 +1352,11 @@ class Zones:
     def open_segment(self, n: int, world=None, kit=None, minute: float = 0.0, log=None) -> Segment:
         seg = self.segment(n, world, kit)
         fresh = n not in self.opened
+        lin = bool(self.__dict__.get("linear"))
         self.opened.setdefault(n, {"built": {}, "minute": minute, "kit": seg.kit,
-                                   "growth": any(b.growth for b in seg.blocks), "keep_cover": True})
+                                   "growth": any(b.growth for b in seg.blocks), "keep_cover": True,
+                                   "keep_all": lin, "final_labs": final_labs(self, n),
+                                   "targets": dict(seg.__dict__.get("targets") or {})})
         if fresh and n > 1 and (n - 1) in self.opened:
             self._carry_over(n - 1, n, seg, log)
         if seg.bus is not None:                  # the planned bus's land: no organic belt or pole crosses it now
@@ -1412,6 +1476,8 @@ class Zones:
             for b in self.segment(n).blocks:
                 if b.growth or not b.ok or b.spec.kind != "make" or b.key in built or b.slot.id in pending:
                     continue
+                if not self.block_open(b):
+                    continue                     # its recipe is still locked: it waits in its slot
                 live.add(b.key)
                 since = seen.setdefault(b.key, now)
                 if now - since >= least:
@@ -1420,6 +1486,18 @@ class Zones:
         for k in [k for k in seen if k not in live]:
             seen.pop(k, None)
         return out
+
+    def block_open(self, block: SegBlock, crew=None) -> bool:
+        """May this block be built now: every recipe of its stages unlocked? (A linear era opens on its first
+        recipe; its other blocks wait in their slots.) True when nothing says what is unlocked."""
+        kn = getattr(crew, "kn", None) if crew is not None else None
+        if kn is None:
+            kn = getattr(self.__dict__.get("_world"), "kn", None)
+        unlocked = getattr(kn, "unlocked", None)
+        if not unlocked:
+            return True
+        recipes = {getattr(st, "recipe", None) for st in (getattr(block.spec, "stages", None) or [])} - {None}
+        return recipes <= set(unlocked)
 
     def is_built(self, block: SegBlock) -> bool:
         return block.key in (self.opened.get(block.n) or {}).get("built", {})
@@ -1481,7 +1559,7 @@ class Zones:
         out = set(seg.consumed())
         for b in seg.blocks:
             if b.spec.kind == "labs" and b.ok and self.is_built(b):
-                packs = {p["item"] for p in b.ports if p["io"] == "in"}
+                packs = {p["item"] for p in b.ports if p["io"] == "in"} & seg.items()
                 if block is not None and not seg.feeds_line(block):
                     packs = set()
                 out |= packs
@@ -1492,6 +1570,10 @@ class Zones:
                 "spine_cells": len(self.corridors["spine"].cells) if "spine" in self.corridors else 0,
                 "slots": {z: sum(1 for s in self.slots if s.zone == z) for z in sorted({s.zone for s in self.slots})},
                 "oil_corridor": "oil" in self.corridors, "segments_open": sorted(self.opened),
+                **({"planned_upto_era": self.__dict__.get("planned_upto"),
+                    "spare_slots_free": len(free_spares(self)),
+                    "slots_more": 'more reserve slots: {"do": "expand_slots", "count": n} grows the spine'}
+                   if self.__dict__.get("linear") else {}),
                 **({"wells_kept_clear": self.wells_note()} if self.__dict__.get("wells_clear") else {}),
                 "warnings": self.warnings[-3:]}
 
@@ -1624,11 +1706,15 @@ def _head_terminals(fp, items: list[str], rates: dict[str, float]) -> list:
     r = runs[0]
     lo = r.span()[0]
     out = []
+    per_side = max(1, (HEAD - TAIL - 6) // HEAD_GAP + 1)
     for k, item in enumerate(items):
-        pos = lo + TAIL + 2 + HEAD_GAP * k
-        out.append(Terminal(item, "src", r.tile(pos, 0), rates.get(item, 0.0), owner=f"head:{item}"))
-    if out and lo + TAIL + 2 + HEAD_GAP * (len(items) - 1) > lo + HEAD - 4:
-        out = out[:max(1, (HEAD - TAIL - 6) // HEAD_GAP + 1)]
+        # the left edge first (where an old world's head terminals stand), then the right edge: era 3 brings in
+        # seven or more items and the head holds five a side. Run review: the sixth and seventh were dropped
+        side, j = (0, k) if k < per_side else (sp.width - 1, k - per_side)
+        if j >= per_side:
+            break                                # more than both edges hold: design_segment reports it
+        pos = lo + TAIL + 2 + HEAD_GAP * j
+        out.append(Terminal(item, "src", r.tile(pos, side), rates.get(item, 0.0), owner=f"head:{item}"))
     return out
 
 
@@ -1650,6 +1736,20 @@ def _spare(crew, item: str) -> float:
         return float(crew.spare_rate(item) or 0.0)
     except Exception:  # noqa: BLE001 - a stub crew
         return 0.0
+
+
+class _Designer:
+    """Atlas's design memory for place(), with labs fed more packs than the strip designer takes (five: yellow's
+    era on) designed by design.silo's intake layout (atlas plan.blocks.design_spec), as Atlas's own sim does."""
+
+    def __init__(self, mem):
+        self.mem = mem
+
+    def design(self, spec, kit, w=26, d=34, ports_ok=None):
+        if getattr(spec, "kind", "") == "labs" and len(getattr(spec, "bus_in", {}) or {}) > 4:
+            from atlas.plan.blocks import design_spec
+            return design_spec(spec, kit, w, d, ports_ok)
+        return self.mem.design(spec, kit, w, d, ports_ok)
 
 
 def design_segment(z: Zones, n: int, kit, fp, growth: bool = False, skip: frozenset = frozenset(),
@@ -1690,6 +1790,8 @@ def design_segment(z: Zones, n: int, kit, fp, growth: bool = False, skip: frozen
     # nothing torn down): run 4f7178 reworked red and green science, both 15/min in either era, only because the
     # kit had moved on to faster machines. A segment opened before this rule keeps the plan it opened with
     cover = KEEP_COVER and (z.opened.get(n) or {}).get("keep_cover", n not in z.opened)
+    linear = keep_all(z, n)
+    targets: dict[str, float] = {}
     prev_by_key = {b.key: b for b in (prev.blocks if prev is not None else []) if b.ok and not b.growth}
     plan = [(s, False) for s in specs]
     if growth:                             # copies for the spare slots the era's own blocks leave free
@@ -1704,6 +1806,26 @@ def design_segment(z: Zones, n: int, kit, fp, growth: bool = False, skip: frozen
         kept_slot = keep.get(key)
         held = {sl.id for k2, sl in keep.items() if k2 != key}        # slots the last era's blocks keep
         old = prev_by_key.get(key)
+        if linear and not grow and old is not None and key in built_prev and old.spec.kind == "labs" == spec.kind \
+                and not set(spec.bus_in) <= set(old.spec.bus_in) and old.slot.id not in used:
+            # past FINAL_ERA the labs take a pack they have no lane for (yellow: five packs): the built labs stand
+            # and keep researching what their packs allow; a second labs block with every pack goes into a free slot
+            seg.blocks.append(SegBlock(key, old.spec, old.slot, old.wd, n=n))
+            used.add(old.slot.id)
+            from dataclasses import replace as _replace
+            plan.append((_replace(spec, id=f"labs-e{z.era_of(n)}"), False))
+            continue
+        if linear and not grow and old is not None and key in built_prev and old.product == spec.product \
+                and old.spec.kind == spec.kind and old.slot.id not in used \
+                and (spec.kind != "labs" or set(spec.bus_in) <= set(old.spec.bus_in)):
+            # linear: a built block stands as it is (its design, slot and ports); what the new era wants more of
+            # is its target, reached by growing (grow_check: in place, its copy, faster machines). Labs only if
+            # they already have every pack lane this plan feeds them (an old world's labs do not: reworked)
+            seg.blocks.append(SegBlock(key, old.spec, old.slot, old.wd, n=n))
+            used.add(old.slot.id)
+            if float(spec.per_s) > 1.02 * float(old.spec.per_s):
+                targets[key] = float(spec.per_s)
+            continue
         if cover and not grow and old is not None and key in built_prev and old.product == spec.product                 and old.spec.kind == spec.kind and set(spec.bus_in) <= set(old.spec.bus_in)                 and float(old.spec.per_s) >= KEEP_COVER * float(spec.per_s) and old.slot.id not in used:
             seg.blocks.append(SegBlock(key, old.spec, old.slot, old.wd, n=n))
             used.add(old.slot.id)
@@ -1718,7 +1840,7 @@ def design_segment(z: Zones, n: int, kit, fp, growth: bool = False, skip: frozen
             tries = own[:1] + free
         best = None
         for slot in tries:
-            wd, errs = place(fp, spec, slot, mem, kit)
+            wd, errs = place(fp, spec, slot, _Designer(mem), kit)
             if wd is not None and not errs:
                 best = SegBlock(key, spec, slot, wd, n=n, growth=grow)
                 break
@@ -1743,20 +1865,26 @@ def design_segment(z: Zones, n: int, kit, fp, growth: bool = False, skip: frozen
         if b.ok and b.growth and b.key in built_prev and b.key not in have and b.slot.id not in used:
             seg.blocks.append(SegBlock(b.key, b.spec, b.slot, b.wd, n=n, growth=True))
             used.add(b.slot.id)
+    if targets:
+        seg.__dict__["targets"] = targets
     made = {b.product for b in seg.blocks if b.ok}
     need: dict[str, float] = {}
     for b in seg.blocks:
         for item, rate in b.spec.bus_in.items():
-            if item not in made:
+            if item not in made and item not in SCIENCE_PACKS:   # a pack no block makes yet: a later era's lane
                 need[item] = need.get(item, 0.0) + rate
     order = [i for i in ("iron-plate", "copper-plate", "steel-plate", "stone-brick", "coal", "stone") if i in need]
     order += sorted(i for i in need if i not in order)
     seg.head = _head_terminals(fp, order, need)
+    if len(seg.head) < len(order):
+        seg.problems.append(f"the spine head holds {len(seg.head)} head lines, this plan needs {len(order)} "
+                            f"({', '.join(order[len(seg.head):])} left out)")
     terms = list(seg.head)                 # the same objects: design_bus locates them (run, pos, side)
     # a planned copy's packs are no source of the labs' lines: Atlas keeps one line per spine half and drops one
     # with no labs on its side, so a copy on the labs' side took the line and the original block (the one that is
     # built) had none (the fixture map: green's line ran from its copy in reserve-0, nothing from make-3)
     lab_packs = {i for b in seg.blocks if b.ok and b.spec.kind == "labs" for i in b.spec.bus_in}
+    sourced = made | set(need)
     for b in seg.blocks:
         if not b.ok:
             continue
@@ -1765,6 +1893,8 @@ def design_segment(z: Zones, n: int, kit, fp, growth: bool = False, skip: frozen
                 b.ports.append({"io": p.io, "item": item, "tile": tile, "x": p.x, "rate": p.rate.get(item, 0.0)})
                 if b.growth and p.io == "out" and item in lab_packs:
                     continue
+                if p.io == "in" and item not in sourced:
+                    continue                     # the labs' lane for a later era's pack: no line until it is made
                 terms.append(Terminal(item, "src" if p.io == "out" else "sink", tile, p.rate.get(item, 0.0),
                                       owner=f"{b.key}@{b.slot.id}"))
     if not any(t.io == "sink" for t in terms):
@@ -1811,7 +1941,7 @@ def design_segment(z: Zones, n: int, kit, fp, growth: bool = False, skip: frozen
             ents.append(E(e["name"], min(xs), min(ys), max(xs) - min(xs) + 1, max(ys) - min(ys) + 1, e["dir"],
                           e["kind"], e["recipe"], _reach(e["name"])))
         ports += [(f"{b.key}@{b.slot.id}", b.wd.tile((p.x, 0)), next(iter(p.items)))
-                  for p in b.wd.design.ports if p.io == "in"]
+                  for p in b.wd.design.ports if p.io == "in" and next(iter(p.items)) in sourced]
     seeds = dict(bus.seeds)
     for t in seg.head:                     # the trunks hand their plates onto the head terminals' edge tiles
         seeds[t.tile] = {"left": t.item, "right": t.item}
@@ -1870,9 +2000,12 @@ def slot_build(block: SegBlock, onto_bus=frozenset()) -> SlotBuild:
     x0, y0, w, h = wd.rect
     sb.focus = (x0 + w / 2, y0 + h / 2)
     sb.poles = [tuple(s.tiles[0]) for s in steps if s.kind == "pole"]
+    tapped = {t["item"] for t in block.taps}
     for p in wd.design.ports:
         item = next(iter(p.items))
         rate = round(sum(p.rate.values()) * 60, 2)
+        if p.io == "in" and tapped and item not in tapped and item in SCIENCE_PACKS:
+            continue                             # a later era's pack lane: no line yet, so no port to feed
         if p.io == "out" and item in onto_bus:
             sb.bus_out.append(item)
         elif p.io == "out":
@@ -2164,7 +2297,7 @@ def science_check(crew, z, now: float) -> str:
     if lb is None:
         return ""
     seg = z.segment(lb.n)
-    packs = {p["item"] for p in lb.ports if p["io"] == "in"}
+    packs = {p["item"] for p in lb.ports if p["io"] == "in"} & seg.items()     # (lanes for later packs: no line yet)
     makers = [b for b in seg.blocks if b.spec.kind == "make" and b.ok and not b.growth and b.product in packs]
     if not z.is_built(lb):
         if any(z.is_built(b) for b in makers) and due("labs"):
@@ -2515,7 +2648,8 @@ def after_build(crew, site) -> str:
             for n in z.live():
                 feed_ports(crew, n)
         for what, fn in (("head check", head_check), ("research for segment 1", gate_research),
-                         ("feeder blocks", feeder_check), ("retiring twins", retire_twins)):
+                         ("feeder blocks", feeder_check), ("retiring twins", retire_twins),
+                         ("spare slots", spares_check)):
             got = _safe(crew, what, fn, crew, z, now)
             if got:
                 note = (note + "; " if note else "") + got
@@ -2816,6 +2950,70 @@ def grow_for_extra(crew, z, item: str, now: float) -> str:
     return f"zones: the spine grew {n} slot(s) for a {item} block"
 
 
+EXPAND_MAX = 6            # reserve slots one expand_slots order adds at most
+
+
+def free_spares(z) -> list:
+    """Reserve slots on the spine nothing holds: no live block (copies included), no claim, no growth block."""
+    return z.general_slots() if z.opened else sorted(
+        (s for s in z.slots if s.zone == "reserve" and s.corridor == "spine"
+         and s.id not in (z.__dict__.get("claimed") or {})), key=lambda s: s.order)
+
+
+def expand_slots(crew, z, count: int = 2, why: str = "", now: float | None = None) -> str:
+    """{"do": "expand_slots", "count": n}: the spine grows past its end for n more reserve slots (Zones.plan_more /
+    apply_more: nothing built moves, every planned slot keeps its block). Any decider may order it when it wants
+    room for factories the floorplan has no slot for; the zones order it themselves when fewer than SPARE_SLOTS
+    spares are left (spares_check). At most EXPAND_MAX slots an order, one order per RETRY_MIN. Raises BuildError
+    when the spine cannot grow (land taken, or at MAX_SPINE)."""
+    from .modules import BuildError
+    if not ENABLED or not z.reserved or "spine" not in z.corridors:
+        raise BuildError("no floorplan to expand (zones off or nothing reserved)")
+    now = crew._minute() if now is None else now
+    tried = z.__dict__.setdefault("extend_tried", {})
+    if now - tried.get("expand", -1e9) < RETRY_MIN:
+        raise BuildError(f"the spine was grown {now - tried['expand']:.0f} min ago; again after {RETRY_MIN:.0f} min")
+    tried["expand"] = now
+    count = max(1, min(EXPAND_MAX, int(count or 2)))
+    w = crew.w
+    try:
+        survey(w, crew.base)
+    except Exception:  # noqa: BLE001 - plan on what is seen
+        pass
+    snap = z.snapshot(w, crew.base)
+    snap["yard"] = z.yard or snap["yard"]
+    think = getattr(w, "think", None)
+    spine, slots = think(f"growing the spine for {count} more slots", z.plan_more, snap, 0, count) \
+        if think is not None else z.plan_more(snap, 0, count)
+    slots = [s for s in slots if s.zone == "reserve"]
+    n = z.apply_more(spine, slots, log=crew.log) if slots else 0
+    if not n:
+        z.warnings.append("expand_slots: the spine cannot grow past its end")
+        raise BuildError("the spine cannot grow past its end (the land ahead is taken or it is at its longest)")
+    z._seg = {k: v for k, v in z._seg.items() if k[0] in z.opened}
+    msg = f"the spine grew {n} reserve slot(s) ({', '.join(s.id for s in slots[:n])})" + (f": {why}" if why else "")
+    crew.log(f"[zones] {msg}")
+    return msg
+
+
+def spares_check(crew, z, now: float) -> str:
+    """Fewer than SPARE_SLOTS free reserve slots left: the zones ask for more (an expand_slots goal), so a factory
+    nobody planned (or a copy) always has a slot to go to. Asked at most once per RETRY_MIN."""
+    if not ENABLED or not z.reserved or not z.opened or not z.__dict__.get("linear"):
+        return ""
+    if len(free_spares(z)) >= SPARE_SLOTS:
+        return ""
+    asked = z.__dict__.setdefault("grow_asked", {})
+    if now - asked.get("expand", -1e9) < RETRY_MIN:
+        return ""
+    goal = {"do": "expand_slots", "count": SPARE_SLOTS,
+            "reflex": f"zones: {len(free_spares(z))} spare slot(s) left on the spine: it grows for {SPARE_SLOTS} more"}
+    if _propose(crew, goal):
+        asked["expand"] = now
+        return f"zones: spare slots low, the spine grows ({SPARE_SLOTS} more queued)"
+    return ""
+
+
 def grow_check(crew, z, now: float) -> str:
     """A built slot block that has run flat out for GROW_FLAT_MIN grows, in this order:
     1. in place: more machines inside its own slot while it has room (a {"do": "grow", "site": id} goal, which
@@ -2837,44 +3035,67 @@ def grow_check(crew, z, now: float) -> str:
             site = sites.get(b.key)
             if site is None:
                 continue
-            flat = _flat_out(site)
-            if flat is None:
-                continue
-            if not flat:
-                watch.pop(b.key, None)
-                continue
-            since = watch.setdefault(b.key, now)
-            if now - since < GROW_FLAT_MIN:
-                continue
+            target = block_target(z, b)
+            if target > 1.05 * float(b.spec.per_s):
+                # linear growth: the era wants more of it than it was built for, so it grows toward that rate
+                # now (each step at most 1.5x), not after GROW_FLAT_MIN flat out
+                since = now - GROW_FLAT_MIN
+                repeat = GROW_TARGET_REPEAT_MIN
+                why = (f"this era wants {target * 60:.1f}/min, it makes {float(b.spec.per_s) * 60:.1f}/min")
+            else:
+                flat = _flat_out(site)
+                if flat is None:
+                    continue
+                if not flat:
+                    watch.pop(b.key, None)
+                    continue
+                since = watch.setdefault(b.key, now)
+                if now - since < GROW_FLAT_MIN:
+                    continue
+                repeat = GROW_REPEAT_MIN
+                why = f"has run flat out for {now - since:.0f} min"
             how, copy = _growth_way(crew, z, seg, b, site)
             if how is None:
                 continue
-            ask_key = {"in_place": f"in-place:{b.key}", "copy": copy.key if copy is not None else "",
-                       "upgrade": f"upgrade:{site.id}"}[how]
-            if ask_key in asked and now - asked[ask_key] < GROW_REPEAT_MIN:
+            ask_key = {"in_place": f"in-place:{b.key}:{round(float(b.spec.per_s), 4)}",
+                       "copy": copy.key if copy is not None else "", "upgrade": f"upgrade:{site.id}"}[how]
+            if ask_key in asked and now - asked[ask_key] < repeat:
                 continue
             if how == "in_place":
                 plan = in_place_plan(z, b)
                 where = (f"more machines in its slot {b.slot.id} ({b.spec.per_s * 60:.1f} -> "
                          f"{plan.per_s * 60:.1f}/min)")
                 goal = {"do": "grow", "site": site.id,
-                        "reflex": f"zones: {b.key} has run flat out for {now - since:.0f} min: {where}"}
+                        "reflex": f"zones: {b.key} {why}: {where}"}
             elif how == "copy":
                 rate = round(float(copy.spec.per_s) * 60, 1)
                 goal = {"do": "build", "module": "factory", "item": b.product, "per_minute": rate,
-                        "reflex": f"zones: {b.key} has run flat out for {now - since:.0f} min: its copy in "
+                        "reflex": f"zones: {b.key} {why}: its copy in "
                                   f"{copy.slot.id} goes up"}
                 where = f"the copy goes into {copy.slot.id}"
             else:
                 goal = {"do": "upgrade", "site": site.id,
-                        "reflex": f"zones: {b.key} has run flat out for {now - since:.0f} min: faster machines "
+                        "reflex": f"zones: {b.key} {why}: faster machines "
                                   "in its slot"}
                 where = f"faster machines in site {site.id}"
             if _propose(crew, goal):
                 asked[ask_key] = now
-                notes.append(f"zones: more {b.product} (its block ran flat out {now - since:.0f} min; {where})")
-                crew.log(f"[zones] growing {b.key}: flat out for {now - since:.0f} min, {where}")
+                notes.append(f"zones: more {b.product} ({b.key} {why}; {where})")
+                crew.log(f"[zones] growing {b.key}: {why}, {where}")
     return "; ".join(notes)
+
+
+def block_target(z, b) -> float:
+    """The rate (a second) the live era wants of a built block that stands as an earlier era built it (linear
+    growth: design_segment keeps it and names the era's rate); 0 when it has none."""
+    st = z.opened.get(b.n) or {}
+    t = (st.get("targets") or {}).get(b.key)
+    if t is None:
+        try:
+            t = (z.segment(b.n).__dict__.get("targets") or {}).get(b.key)
+        except Exception:  # noqa: BLE001 - no plan at hand: no target
+            t = None
+    return float(t or 0.0)
 
 
 def _growth_way(crew, z, seg, b, site):
@@ -3486,6 +3707,23 @@ def head_supply(crew, n: int, now: float | None = None) -> str:
             spare = want
         if spare < short and now - asked.get(item, -1e9) >= HEAD_ASK_MIN:
             goal = head_plates_goal(crew, pt, short - spare)
+            if goal is None and item not in getattr(crew, "PLATE_ORE", {"iron-plate": 1, "copper-plate": 1}):
+                # steel, plastic, sulfur...: a producer sized to the gap, again whenever the head runs short (not
+                # only once when the era opened: runs 1127-1610 and 1130-1033 never made sulfur after the first
+                # workshop failed). Run review, docs/blue-science-stall-analysis.md, bottleneck 2
+                goal = input_goal(item, short - spare,
+                                  f"zones: the bus head takes {want:.0f} {item}/min and gets {got:.0f}; the spare "
+                                  f"sources have {spare:.0f}: more is made")
+                if goal is not None:
+                    from .agenda import agenda_of
+                    try:
+                        ok, _ = agenda_of(crew).propose(crew, goal, who="zones")
+                    except Exception:  # noqa: BLE001 - a crew without an agenda
+                        ok = False
+                    if ok:
+                        asked[item] = now
+                        notes.append(f"more {item} queued for the head ({short - spare:.0f}/min short)")
+                    goal = None
             if goal is not None:
                 goal["reflex"] = (f"zones: the bus head takes {want:.0f} {item}/min and gets {got:.0f}; the spare "
                                   f"sources have {spare:.0f}: its own field, its column beside the head")
@@ -3619,6 +3857,24 @@ def try_open_next(crew) -> str:
     return after_build(crew, SimpleNamespace(kind="", electric=False, params={}, id=None))
 
 
+STEEL_PER_FURNACE = 3.75   # steel a minute one stone furnace makes (supply.py)
+
+
+def input_goal(item: str, per_min: float, why: str) -> dict:
+    """The goal that makes a head input outside the slots: an oil workshop for fluid-made items, a smelter column
+    on iron plates for steel (furnaces sized to the rate), a stone mine, else a factory."""
+    per_min = max(5.0, round(float(per_min), 1))
+    if item in HEAD_FROM_WORKSHOP:             # fluids in: the brain's oil workshops
+        return {"do": "build", "module": "workshop", "item": item, "per_minute": per_min, "reflex": why}
+    if item == "steel-plate":
+        count = max(2, min(12, math.ceil(per_min / STEEL_PER_FURNACE)))
+        return {"do": "build", "module": "smelter_column", "resource": "iron-plate", "count": count, "reflex": why}
+    if item in ("stone", "stone-brick"):       # a stone mine (into furnaces for bricks)
+        return {"do": "build", "module": "electric_mine", "resource": "stone", "count": 4,
+                "into": "furnace" if item == "stone-brick" else "chest", "reflex": why}
+    return {"do": "build", "module": "factory", "item": item, "per_minute": per_min, "reflex": why}
+
+
 def propose_inputs(crew, n: int, items) -> str:
     """Workshops (or factories) for head inputs of segment n that nothing makes yet, sized to what its blocks
     take, through the agenda."""
@@ -3631,15 +3887,7 @@ def propose_inputs(crew, n: int, items) -> str:
     for item in items:
         per_min = max(10.0, round(float(want.get(item, 0.0)) * 60, 1))
         why = f"zones: segment {n}'s head takes {item} and nothing makes it yet"
-        if item in HEAD_FROM_WORKSHOP:             # fluids in: the brain's oil workshops
-            goal = {"do": "build", "module": "workshop", "item": item, "per_minute": per_min, "reflex": why}
-        elif item == "steel-plate":
-            goal = {"do": "build", "module": "smelter_column", "resource": "iron-plate", "count": 4, "reflex": why}
-        elif item in ("stone", "stone-brick"):     # a stone mine (into furnaces for bricks)
-            goal = {"do": "build", "module": "electric_mine", "resource": "stone", "count": 4,
-                    "into": "furnace" if item == "stone-brick" else "chest", "reflex": why}
-        else:
-            goal = {"do": "build", "module": "factory", "item": item, "per_minute": per_min, "reflex": why}
+        goal = input_goal(item, per_min, why)
         try:
             from .agenda import agenda_of
             ok, _ = agenda_of(crew).propose(crew, goal, who="zones")

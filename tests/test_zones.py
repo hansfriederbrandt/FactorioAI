@@ -258,8 +258,12 @@ def test_segment_one_puts_every_block_in_a_slot_with_ports_on_the_spine(path):
         taken |= b.slot.tiles
         for p in b.ports:                                          # every port meets the spine's tappable edge
             assert p["tile"] in sp.tiles and locate(runs, p["tile"], sp.width) is not None
-        ins = [p for p in b.ports if p["io"] == "in"]
+        ins = [p for p in b.ports if p["io"] == "in" and (p["item"] not in zones.SCIENCE_PACKS or
+                                                           p["item"] in seg.items())]
         assert len(b.taps) == len(ins)                             # each input is a bus tap
+        # the labs have every pack lane up to FINAL_ERA from the start; a pack no block makes yet has no line
+        if b.spec.kind == "labs":
+            assert {"chemical-science-pack", "production-science-pack"} <= {p["item"] for p in b.ports}
     for t in seg.head:                                             # the plates come in at the spine head
         assert t.tile in sp.tiles and t.run == 0
     assert {t.item for t in seg.head} >= {"iron-plate", "copper-plate"}
@@ -420,6 +424,9 @@ def test_the_bus_jobs_feed_every_slot_port_and_take_the_head_plates(path):
         slot = b.slot.tiles
         for p in b.ports:
             s = by_tile.get(tuple(p["tile"]))
+            if p["io"] == "in" and p["item"] in zones.SCIENCE_PACKS and p["item"] not in seg.items():
+                assert s is None                       # a later era's pack lane: no line to it yet
+                continue
             if p["io"] == "in":                        # the tap branch's last belt points into the port
                 assert s is not None and s.kind == "belt", (b.key, p)
                 dx, dy = VEC[s.direction]

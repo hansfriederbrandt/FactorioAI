@@ -108,17 +108,27 @@ def test_the_silo_goes_into_the_floorplans_silo_slot():
 
 def test_a_built_block_that_still_covers_the_next_eras_rate_is_kept_not_torn_down():
     """Run 4f7178: blue's take-over reworked red and green science (15/min in both eras) only because the kit had
-    moved on to faster machines. They stay built now; the blocks whose rate grew are reworked."""
+    moved on to faster machines. Linear growth: nothing built is reworked at all, the labs included (they have
+    blue's lane from the start); a block the new era wants more of keeps its design and gets a target to grow to."""
     w, z, base = _segment1_built(FIXTURE)
     crew = _crew_for(z, base)
     assert z.ready(2, crew)[0]
     logs = []
+    built1 = set(z.opened[1]["built"])
     z.open_segment(2, w, z.segment(1).kit, log=logs.append)
     kept = set(z.opened[2]["built"])
-    reworked = {r["key"] for r in z.opened[2]["rework"]}
-    assert {"make-automation-science-pack#0", "make-logistic-science-pack#0"} <= kept
-    assert "labs#0" in reworked                                    # the labs take blue too: a new design
-    assert z.opened[2]["keep_cover"]
+    assert built1 <= kept and "labs#0" in kept
+    assert z.opened[2]["rework"] == [] and z.opened[2]["keep_all"]
+    seg1, seg2 = z.segment(1), z.segment(2)
+    old = {b.key: b for b in seg1.blocks}
+    for b in seg2.blocks:
+        if b.key in built1:
+            assert b.wd is old[b.key].wd and b.slot.id == old[b.key].slot.id      # stands as built
+    for key, t in z.opened[2]["targets"].items():
+        assert key in built1 and t > float(old[key].spec.per_s)                    # to grow toward
+        assert zones.block_target(z, z.block_by_key(key)) == t
+    labs = next(b for b in seg2.blocks if b.spec.kind == "labs")
+    assert "chemical-science-pack" in {t["item"] for t in labs.taps}              # blue's line reaches the labs
 
 
 def test_a_workshop_goal_for_a_slot_item_becomes_a_factory_goal_fluid_items_stay_workshops():
