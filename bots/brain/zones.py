@@ -126,6 +126,11 @@ ERA_WAIT_MAX = 45.0
 KEEP_COVER = 0.95         # a built block making at least this share of the next era's rate keeps its design
 EXTEND_CELLS = 8          # spine cells one extension adds at most
 EXTEND_TURNS = 3          # turns an extension may take where the land ahead is taken
+# Crude wells known after the floorplan was drawn keep their ground (Zones.keep_wells_clear): a pumpjack is 3x3 on
+# its well, its pole and pipe take about two tiles more, so no spine cell or slot comes nearer than this to a well.
+# Run 20261130-150303: crude was found after the plan, and all three wells lay inside the spine 205 tiles out,
+# where its bus and the later eras' slots would have gone on top of the pumpjacks (or the pumpjacks in their way).
+WELL_KEEP = 3
 
 
 # ==================================================================== the brain's world as an Atlas map scan
@@ -198,6 +203,28 @@ def start_yard(world, base, centre) -> tuple[int, int, int, int]:
         y1 = max(y1, max(t[1] for t in near) + YARD_MARGIN + 1)
     return (max(x0, cx - YARD_MAX_HALF), max(y0, cy - YARD_MAX_HALF),
             min(x1, cx + YARD_MAX_HALF), min(y1, cy + YARD_MAX_HALF))
+
+
+def known_wells(world) -> set[Tile]:
+    """The crude wells the brain knows: their tiles, or (a scan with only the game's patch records) the patches'
+    centres, as atlas crude_fields reads them."""
+    out = {(int(t[0]), int(t[1])) for t in ((getattr(world, "resources", None) or {}).get("crude-oil") or ())}
+    if out:
+        return out
+    for p in getattr(world, "patches", None) or []:
+        try:
+            if p.get("name") == "crude-oil":
+                c = p.get("centre") or p.get("nearest")
+                c = (c["x"], c["y"]) if isinstance(c, dict) else c
+                out.add((int(math.floor(c[0])), int(math.floor(c[1]))))
+        except (KeyError, TypeError, ValueError, IndexError):
+            continue
+    return out
+
+
+def well_ground(wells) -> set[Tile]:
+    """The land the floorplan leaves to the wells' pumpjacks: WELL_KEEP round each well."""
+    return _dilate({(int(w[0]), int(w[1])) for w in wells}, WELL_KEEP)
 
 
 def planning_scan(scan, blocked: set[Tile]):
@@ -575,20 +602,29 @@ class Zones:
         centre = (base.centre if base is not None else None) or getattr(world, "pos", (0.0, 0.0))
         return {"centre": tuple(centre), "yard": start_yard(world, base, centre),
                 "scan": scan_from_world(world, centre), "blocked": _dilate(site_tiles(world, base), SITE_MARGIN),
-                "want": slot_demand(PLAN_UPTO, kit_for(world)), "want_min": slot_demand(1, kit_for(world))}
+                "want": slot_demand(PLAN_UPTO, kit_for(world)), "want_min": slot_demand(1, kit_for(world)),
+                "wells": known_wells(world)}
+
+    def _no_go(self, snap: dict) -> set[Tile]:
+        """What a new spine or slot keeps off: our buildings (snap["blocked"]: a standing pumpjack is one) and the
+        known wells' ground (WELL_KEEP), so a floorplan drawn or grown after crude is seen goes round the wells.
+        Not for plan_oil: place_oil claims the wells' ground for its field, so it must stay open land there."""
+        wells = set(snap.get("wells") or ()) | {tuple(w) for w in (self.__dict__.get("wells_kept") or ())}
+        return set(snap["blocked"]) | well_ground(wells)
 
     def plan(self, world=None, base=None, log=None, snap: dict | None = None):
         """The start yard and the floorplan from a snapshot (no game actions): (centre, yard, floorplan or None).
         With `snap` it touches nothing live, so it may run on a worker thread; apply() puts it into effect."""
         snap = snap or self.snapshot(world, base)
-        fp = plan_floor(snap["scan"], snap["yard"], snap["blocked"], snap["want"], snap["centre"], log=log)
+        blocked = self._no_go(snap)
+        fp = plan_floor(snap["scan"], snap["yard"], blocked, snap["want"], snap["centre"], log=log)
         if fp is None and snap["want"].get("reserve", 0) > SPARE_SLOTS:
             # no room for the general slots too: the eras' slots and their spares only
-            fp = plan_floor(snap["scan"], snap["yard"], snap["blocked"], {**snap["want"], "reserve": SPARE_SLOTS},
+            fp = plan_floor(snap["scan"], snap["yard"], blocked, {**snap["want"], "reserve": SPARE_SLOTS},
                             snap["centre"], log=log)
         if fp is None and snap.get("want_min") and snap["want_min"] != snap["want"]:
             # no room for the later eras' slots: segment 1's alone (that world stays in segment 1)
-            fp = plan_floor(snap["scan"], snap["yard"], snap["blocked"], snap["want_min"], snap["centre"], log=log)
+            fp = plan_floor(snap["scan"], snap["yard"], blocked, snap["want_min"], snap["centre"], log=log)
         return snap["centre"], snap["yard"], fp
 
     def apply(self, centre, yard, fp, log=None) -> int:
@@ -744,15 +780,19 @@ class Zones:
         from atlas.layout.floorplan import Floorplan, place_oil
         scan_p = planning_scan(snap["scan"], snap["blocked"] | rect_tiles(snap["yard"]) | self._head_keep() | self._rooms())
         led = _base_ledger(scan_p)
+        # wells' ground carved out of an open segment's spine (keep_wells_clear) is the field's, not the spine's
+        carved = set(self.__dict__.get("well_carved") or ())
         for cid, c in self.corridors.items():
             claim = _claim("corridor", cid, c.kind)
-            led._claims[cid], led._tiles[cid] = claim, set(c.tiles)
-            for t in c.tiles:
+            tiles = set(c.tiles) - carved
+            led._claims[cid], led._tiles[cid] = claim, tiles
+            for t in tiles:
                 led._owner[t] = claim
         for s in self.slots:
             claim = _claim("slot", s.id, s.zone)
-            led._claims[s.id], led._tiles[s.id] = claim, set(s.tiles)
-            for t in s.tiles:
+            tiles = set(s.tiles) - carved
+            led._claims[s.id], led._tiles[s.id] = claim, tiles
+            for t in tiles:
                 led._owner[t] = claim
         fp = Floorplan(scan_p, led, self.anchor or (0, 0), self.heading or (1, 0), dict(self.corridors),
                        list(self.slots), demand={"oil": 0})
@@ -793,7 +833,9 @@ class Zones:
         sp = self.corridors.get("spine")
         if sp is None or not sp.cells:
             return None, []
-        scan_p = planning_scan(snap["scan"], snap["blocked"] | rect_tiles(snap["yard"]) | self._head_keep() | self._rooms())
+        # the wells' ground is taken out of the scan: atlas grows the spine with allow_ore=True and _base_ledger
+        # claims no crude field, so without this a grown spine ran straight over known wells
+        scan_p = planning_scan(snap["scan"], self._no_go(snap) | rect_tiles(snap["yard"]) | self._head_keep() | self._rooms())
         led = _base_ledger(scan_p)
         for cid, c in self.corridors.items():
             claim = _claim("corridor", cid, c.kind)
@@ -905,6 +947,168 @@ class Zones:
         if snap is None:
             return 0
         return self.apply_oil(*self.plan_oil(snap), log=log)
+
+    # ------------------------------------------------------------ crude wells found after the plan
+    def _used_slots(self) -> tuple[set[str], set[Tile]]:
+        """(slot ids an open segment's block uses, built or planned, copies included; the tiles of those segments'
+        planned bus lines, poles left out: the poles run along every edge of the spine whatever it serves)."""
+        slots: set[str] = set()
+        lines: set[Tile] = set()
+        for n in sorted(self.opened):
+            seg = self.segment(n)
+            slots |= {b.slot.id for b in seg.blocks if b.ok or self.is_built(b)}
+            slots |= {r["slot"] for r in (self.opened[n].get("rework") or []) if not r.get("done")}
+            if seg.bus is not None:
+                lines |= {tuple(t) for e in seg.bus.entities if getattr(e, "kind", "") != "pole" for t in e.tiles}
+        return slots, lines
+
+    @staticmethod
+    def _spine_upto(sp, k: int):
+        """The spine's first k cells as a corridor of its own, laid out like atlas _claim_spine (each cell, then
+        the tile-step squares to the next), the last cell facing the way the spine came in (no corner at an end).
+        (the cut corridor, the tiles of the cells dropped)."""
+        from atlas.layout.floorplan import Corridor
+        W = sp.width
+        cells, dirs = list(sp.cells[:k]), list(sp.cell_dirs[:k])
+        if len(cells) >= 2:
+            a, b = cells[-2], cells[-1]
+            dirs[-1] = ((b[0] - a[0]) // W, (b[1] - a[1]) // W)
+        path = []
+        for i, c in enumerate(cells):
+            path.append((c, dirs[i]))
+            if i + 1 < len(cells):
+                nx = cells[i + 1]
+                step = ((nx[0] - c[0]) // W, (nx[1] - c[1]) // W)
+                path += [((c[0] + step[0] * s, c[1] + step[1] * s), step) for s in range(1, W)]
+        gone: set[Tile] = set()
+        for c in sp.cells[k:]:
+            gone |= rect_tiles((c[0], c[1], c[0] + W, c[1] + W))
+        cut = Corridor(sp.id, sp.kind, W, path, set(sp.tiles) - gone, lanes=list(sp.lanes), joins=sp.joins,
+                       serves=sp.serves, cells=cells, cell_dirs=dirs)
+        return cut, gone
+
+    def keep_wells_clear(self, wells, log=None) -> dict:
+        """Give the known crude wells' ground (well_ground: a pumpjack and its pole) back from the floorplan.
+
+        Run 20261130-150303: the floorplan was drawn before crude was seen, and all three wells, 205 tiles out,
+        lay inside the spine; pumpjacks may stand on reserved land (they skip only covered wells), so the bus
+        laid along the spine and the later eras' slots off it would have met them there.
+
+        - A spine cell on a well's ground: the spine is cut short before the first such cell. That cell and every
+          one after it go (tiles, path squares), and with them every spine slot the shorter spine no longer serves
+          (fewer than MIN_PORT_COLS tappable edge tiles), their land released. Later growth (plan_more) goes round
+          the wells (_no_go), and the oil corridor can now reach a field that is no longer inside the spine.
+        - The dropped part is in use (a slot an open segment's block uses, built or planned, one of its bus lines,
+          the oil corridor joining there) or the wells are in the head cell: nothing is cut, only the wells' ground
+          is carved out of the reserved land (pumpjacks may go up there), and it is said in the warnings.
+        - A slot (spine or power, not the oil corridor's own) on a well's ground that no open segment uses is
+          dropped; one in use only has the wells' ground carved out of it.
+
+        Returns the record kept in self.wells_clear (report_of, bus_state)."""
+        from atlas.layout.floorplan import MIN_PORT_COLS, _port_cols
+        wells = {(int(w[0]), int(w[1])) for w in wells}
+        keep = well_ground(wells)
+        # remembered for every later plan on this floorplan (_no_go), even one made on a snapshot without them
+        self.wells_kept = set(self.__dict__.get("wells_kept") or set()) | wells
+        rec = {"wells": sorted(wells), "how": "clear", "dropped_slots": [], "released_tiles": 0, "carved_tiles": 0}
+        sp = self.corridors.get("spine")
+        if not wells or sp is None or not sp.cells:
+            self.wells_clear = rec
+            return rec
+        claimed = self.__dict__.get("claimed") or {}
+        try:
+            used, lines = self._used_slots()
+        except Exception as exc:  # noqa: BLE001 - the open segment cannot be worked out here: cut nothing
+            used, lines = None, set()
+            why_used = f"the open segment could not be worked out ({type(exc).__name__})"
+        W = sp.width
+        hit = next((k for k, c in enumerate(sp.cells)
+                    if any(c[0] <= x < c[0] + W and c[1] <= y < c[1] + W for x, y in keep)), None)
+        drop: list = []
+        carve = False
+        why = ""
+        released: set[Tile] = set()
+        if hit is not None:
+            new, gone = self._spine_upto(sp, hit)
+            lost = [s for s in self.slots if s.corridor == "spine" and s.id not in claimed
+                    and (not new.cells or _port_cols(new, s.rect, s.side) < MIN_PORT_COLS)]
+            oil = [cid for cid, c in self.corridors.items() if c.kind == "oil" and c.joins == "spine"
+                   and any((x + dx, y + dy) in gone for x, y in c.tiles for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)))]
+            if hit == 0:
+                why = "the wells are in the spine's head cell"
+            elif used is None:
+                why = why_used
+            elif {s.id for s in lost} & used:
+                why = f"segment slots {', '.join(sorted({s.id for s in lost} & used))} are on the part past them"
+            elif lines & gone:
+                why = "an open segment's bus lines run past them"
+            elif oil:
+                why = f"the oil corridor joins the spine past them ({', '.join(oil)})"
+            if why:
+                carve = True
+            else:
+                before = len(sp.cells)
+                self.corridors["spine"] = new
+                drop += lost
+                rec.update(how="cut", spine_cells=f"{before} -> {len(new.cells)}",
+                           spine_tiles=f"{len(sp.tiles)} -> {len(new.tiles)}")
+                self.bus_tiles = set(self.__dict__.get("bus_tiles") or set()) - gone     # its poles only
+                released = set(gone)
+        # slots still standing on a well's ground: unused ones go, used ones keep their slot (carved below)
+        for s in self.slots:
+            if s in drop or s.id in claimed or s.zone == "oil" or not (s.tiles & keep):
+                continue
+            if used is not None and s.id not in used:
+                drop.append(s)
+            else:
+                carve = True
+                why = why or f"slot {s.id} of an open segment is on them"
+        for s in drop:
+            released |= s.tiles
+        gone_ids = {s.id for s in drop}
+        if gone_ids:
+            self.slots = [s for s in self.slots if s.id not in gone_ids]
+        if released:
+            # never give back land another corridor, slot or room still holds
+            held = set().union(*(c.tiles for c in self.corridors.values())) | \
+                set().union(*(s.tiles for s in self.slots)) | self._rooms()
+            released -= held
+            self.release(released)
+        if carve:
+            carved = keep & self.block
+            self.release(carved)
+            self.well_carved = set(self.__dict__.get("well_carved") or set()) | keep
+            if rec["how"] != "cut":
+                rec["how"] = "carved"
+            rec["carved_tiles"] = len(carved)
+            rec["why"] = why
+            clash = len(lines & keep)                 # planned bus belts on a pumpjack's ground: said, not solved
+            if clash:
+                rec["bus_lines_on_wells"] = clash
+            msg = (f"crude wells {', '.join(map(str, sorted(wells)))} lie in the floorplan ({why}): their ground "
+                   f"({len(carved)} tiles) is carved out of the reserved land"
+                   + (", the spine is not cut" if rec["how"] != "cut" else "")
+                   + (f"; {clash} tiles of the planned bus lines are on it" if clash else ""))
+            self.warnings.append(msg)
+            if log:
+                log(f"[zones] {msg}")
+        rec["dropped_slots"] = sorted(gone_ids)
+        rec["released_tiles"] = len(released)
+        if rec["how"] == "cut" or gone_ids:           # the floorplan changed: segments are worked out on it again
+            self._fp, self._seg = None, {}
+            self.__dict__.pop("_grow_plans", None)
+        if rec["how"] == "cut" and log:
+            log(f"[zones] crude wells {', '.join(map(str, sorted(wells)))} in the spine: cut short "
+                f"({rec['spine_cells']} cells), slots dropped: {', '.join(rec['dropped_slots']) or 'none'}; "
+                f"{len(released)} tiles released")
+        elif rec["how"] == "clear" and gone_ids and log:
+            log(f"[zones] slots on crude wells' ground dropped: {', '.join(rec['dropped_slots'])}")
+        prev = self.__dict__.get("wells_clear") or {}
+        changed = rec["how"] != "clear" or bool(gone_ids)
+        if not changed and prev.get("how") in ("cut", "carved"):
+            rec = {**prev, "wells": sorted(wells)}    # nothing new to do: what was done for the earlier wells stands
+        self.wells_clear = rec
+        return {**rec, "changed": changed}
 
     def _head_keep(self) -> set[Tile]:
         """The head terminals' trunk ends and the land just outside them: the oil corridor keeps off."""
@@ -1238,7 +1442,22 @@ class Zones:
                 "spine_cells": len(self.corridors["spine"].cells) if "spine" in self.corridors else 0,
                 "slots": {z: sum(1 for s in self.slots if s.zone == z) for z in sorted({s.zone for s in self.slots})},
                 "oil_corridor": "oil" in self.corridors, "segments_open": sorted(self.opened),
+                **({"wells_kept_clear": self.wells_note()} if self.__dict__.get("wells_clear") else {}),
                 "warnings": self.warnings[-3:]}
+
+    def wells_note(self) -> dict:
+        """The crude wells the floorplan leaves alone, for the deciders: which, how (the spine cut short before
+        them, their ground carved out of an open segment's land, or never in the plan) and what went."""
+        rec = dict(self.__dict__.get("wells_clear") or {})
+        if not rec:
+            return {}
+        out = {"wells": [list(w) for w in rec.get("wells", [])], "how": rec.get("how"),
+               "keep": f"the land {WELL_KEEP} tiles round each well is not reserved: pumpjacks go there, and no new "
+                       "spine cell or slot does"}
+        for k in ("spine_cells", "dropped_slots", "carved_tiles", "why", "bus_lines_on_wells"):
+            if rec.get(k):
+                out[k] = rec[k]
+        return out
 
 
 def report_of(crew) -> dict | None:
@@ -1272,7 +1491,8 @@ def bus_state(crew, z) -> dict:
     the green science factory in its slot "fed" and spent an hour on relinks; it never saw that the gear block
     filling the bus's gear line was only planned, and an order for it would have gone straight into its slot.
     Each head port also says what fills it (fed_by, head_chain): its belts, the columns they come from and the
-    outposts whose trunks feed those, so the chain ore patch -> trunk -> column -> head is seen whole."""
+    outposts whose trunks feed those, so the chain ore patch -> trunk -> column -> head is seen whole. Once crude is
+    known, wells_kept_clear says which wells the floorplan left to pumpjacks and how (Zones.keep_wells_clear)."""
     sites = {(s.params or {}).get("segment_block"): s for s in crew.base.sites if (s.params or {}).get("segment_block")}
     out = {}
     for n in z.live():
@@ -1315,6 +1535,7 @@ def bus_state(crew, z) -> dict:
                            **({"empty": True} if takes.get(item) and not filled else {})}
         empty = [i for i, ln in lines.items() if ln.get("empty")]
         out[str(n)] = {"blocks": blocks, "bus_lines": lines, "laid": sorted(laid_items(crew, n)),
+                       **({"wells_kept_clear": z.wells_note()} if z.__dict__.get("wells_clear") else {}),
                        **({"empty_lines": empty,
                            "fix": "an empty line's maker block is built by ordering {\"do\": \"build\", \"module\": "
                                   "\"factory\", \"item\": <item>} (it goes into the block's slot); a head item "
@@ -2064,6 +2285,29 @@ def _safe(crew, what: str, fn, *args) -> str:
         return ""
 
 
+def wells_check(crew, z, now: float) -> str:
+    """Once per change of the known crude wells: the floorplan gives their ground up (Zones.keep_wells_clear), and
+    the oil corridor is tried again at once (its field may have been inside the spine: run 20261130-150303 logged
+    "no oil corridor fits yet" with all three wells there)."""
+    if not z.reserved or "spine" not in z.corridors:
+        return ""
+    wells = known_wells(crew.w)
+    key = sorted(wells)
+    if not wells or [tuple(w) for w in (z.__dict__.get("wells_seen") or [])] == key:
+        return ""
+    z.wells_seen = key                       # first: a failure is logged once (_safe), not on every build
+    rec = z.keep_wells_clear(wells, log=crew.log)
+    if not rec.get("changed"):
+        return ""
+    z.oil_tried = None
+    if rec.get("how") == "cut":
+        return (f"zones: spine cut short before the crude wells ({rec.get('spine_cells')} cells, "
+                f"{len(rec.get('dropped_slots') or [])} slots dropped)")
+    if rec.get("how") == "carved":
+        return f"zones: crude wells' ground carved out of the floorplan ({rec.get('carved_tiles')} tiles)"
+    return f"zones: slots on crude wells' ground dropped ({', '.join(rec.get('dropped_slots') or [])})"
+
+
 def _plan_power_now(crew, z) -> str:
     w = crew.w
     snap = z.snapshot(w, crew.base)
@@ -2108,6 +2352,10 @@ def after_build(crew, site) -> str:
                 now - z.__dict__.get("power_tried", -1e9) >= RETRY_MIN):
             z.power_tried = now
             got = _safe(crew, "power slots", _plan_power_now, crew, z)
+            if got:
+                note = (note + "; " if note else "") + got
+        if z.reserved:                                   # before the oil corridor and any growth plan on them
+            got = _safe(crew, "crude wells kept clear", wells_check, crew, z, now)
             if got:
                 note = (note + "; " if note else "") + got
         if z.reserved and OIL_LAZY and "oil" not in z.corridors and \
