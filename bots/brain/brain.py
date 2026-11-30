@@ -148,8 +148,14 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
     except Exception:  # noqa: BLE001 - stub crews in tests
         shared = None
     from .zones import report_of
+    try:                                         # what really holds the next science back (overseer.bottleneck_chain)
+        from .overseer import bottleneck_chain
+        neck = bottleneck_chain(crew)
+    except Exception:  # noqa: BLE001 - stub crews in tests
+        neck = None
     return {
         "agenda": shared,
+        "bottleneck": neck,
         "zones": report_of(crew),
         "game_minute": round(w.now_tick() / 3600, 1),
         "minutes_left": round(w.minutes_left, 1),

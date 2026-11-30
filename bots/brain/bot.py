@@ -21,6 +21,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+LOG_KEEP = 120                  # lines of the run's own log the overseer reads (play: log_tail)
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "sdk"))
 
@@ -67,11 +68,25 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
     speed = float(task.get("clock_speed", 1.0))
     run = run if isinstance(run, RealtimeRun) else RealtimeRun.wrap(run, speed=speed)
     kn = Knowledge(client.catalog())
+    # the run's own log, the last LOG_KEEP lines, for the overseer: it reads what the bot tried, what failed and
+    # what every part said, as a person reviewing the run does (run 20261130-103306: it saw summaries only, and
+    # the stream's viewers saw it notice the right symptoms but never their cause)
+    from collections import deque
+    log_tail: deque = deque(maxlen=LOG_KEEP)
+    outer_log = log
+
+    def log(*a, **k):  # noqa: F811 - the same log, kept as well
+        try:
+            log_tail.append(" ".join(str(x) for x in a)[:400])
+        except Exception:  # noqa: BLE001 - logging never fails the run
+            pass
+        return outer_log(*a, **k)
     world = FreeWorld(run, kn, log=log, speed=speed)
     world.scan_radius = int((task.get("limits") or {}).get("scan_radius") or 192)
     rng = (task.get("limits") or {}).get("observe_range")
     world.observe_range = int(rng) if rng is not None else 60       # how far it may look without walking
     crew = Crew(world, log=log)
+    crew.log_tail = log_tail
     factory = MODULES["factory"]
     factory.designer, factory.placer = designer, placer
     factory.case_dir = Path(telemetry_dir) / "chiplets" if telemetry_dir else None

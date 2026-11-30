@@ -89,6 +89,12 @@ never re-queue what the overseer vetoed or dropped (it is refused), and build on
 undoing them. The overseer has the final word.
 
 Your job: find what is wrong, wasted or stupid in the base and in what the bot is doing, and fix it now.
+Look at the whole run the way an engineer reviewing it would, not only at the snapshot: "log_tail" is the bot's
+own recent log (what it tried, what failed and why, what every part said), "rate_history" is how production
+moved over your last looks, "results_history" what the goals did. Work out the real cause before you act: a
+symptom (labs idle, a factory waiting, a relink failing) usually has a cause further back (packs, plates, ore,
+coal, power, a blocked route, a loop in the plan), and fixing the symptom fixes nothing. "bottleneck" is one
+computed view of that (each pack's most short ingredient followed down); check it against the rest yourself.
 Look hard at, among others:
 - machines that stand still, and the real cause behind them. "machines" gives every site's buildings by name and
   state: electric drills "waiting_for_space_in_destination" behind stone furnaces with "no_fuel" are a coal
@@ -261,6 +267,98 @@ def _short_supply(crew) -> list[str]:
     return out
 
 
+LOG_LINES = 120                # the run's own recent log lines in its report
+RATE_KEEP = 16                 # production snapshots kept, one per look
+RATE_ITEMS = ("coal", "iron-ore", "copper-ore", "stone", "iron-plate", "copper-plate", "steel-plate", "stone-brick",
+              "iron-gear-wheel", "copper-cable", "electronic-circuit", "advanced-circuit", "plastic-bar", "sulfur",
+              "engine-unit", "automation-science-pack", "logistic-science-pack", "chemical-science-pack")
+
+
+def _rate_history(crew) -> list[dict]:
+    """How production moved over the last looks: made and used a minute of the key items, one row per look (this
+    one added). Run 20261130-103306: coal fell from 243 to 22 a minute over two hours, iron from 720 to 128, and
+    every look saw only the minute it was asked in."""
+    items = (getattr(crew.w, "stats", None) or {}).get("items") or {}
+    try:
+        minute = round(crew.w.now_tick() / 3600, 1)
+    except Exception:  # noqa: BLE001
+        minute = None
+    row = {"minute": minute, **{i: [round(float((items.get(i) or {}).get("made_per_min") or 0)),
+                                    round(float((items.get(i) or {}).get("used_per_min") or 0))]
+                                for i in RATE_ITEMS if items.get(i)}}
+    hist = crew.__dict__.setdefault("_rate_history", [])
+    if not hist or hist[-1].get("minute") != minute:
+        hist.append(row)
+        del hist[:-RATE_KEEP]
+    return [{"columns": "item: [made, used] a minute"}] + hist
+
+
+RAW_OF = {"iron-plate": "iron-ore", "copper-plate": "copper-ore", "stone-brick": "stone", "steel-plate": "iron-plate"}
+CHAIN_DEPTH = 6
+
+
+def _research_packs(crew) -> tuple[str | None, list[str]]:
+    """The tech research is on (or the next one toward the targets) and the packs it costs."""
+    kn = crew.kn
+    tech = ((getattr(crew.w, "research", None) or {}).get("current"))
+    if not tech:
+        for goal in getattr(crew, "target_techs", None) or []:
+            tech = next(iter(kn.tech_path(goal)), None)
+            if tech:
+                break
+    if not tech or tech not in kn.techs:
+        return tech, ["automation-science-pack", "logistic-science-pack"]
+    return tech, [i["name"] for i in kn.techs[tech].get("unit_ingredients", [])]
+
+
+def bottleneck_chain(crew) -> dict:
+    """From the science research needs back to the first input that is really short: for each pack, follow the
+    most short ingredient down (made against used, the game's statistics, and ports with no source), to the raw
+    resource (smelting needs coal too). The deepest short link is the root: fixing anything above it fixes
+    nothing. The stream's viewers saw the deciders reason "no research, so build labs" while the bottleneck was
+    plates, and run 20261130-103306's overseer saw the right symptoms but ordered relinks round them."""
+    items = (getattr(crew.w, "stats", None) or {}).get("items") or {}
+    kn = crew.kn
+
+    def look(item: str) -> dict:
+        st = items.get(item) or {}
+        made, used = float(st.get("made_per_min") or 0), float(st.get("used_per_min") or 0)
+        why = short_of(crew, item)
+        if not why and used > 0 and made < 0.9 * used:
+            why = f"{item}: made {made:.0f}/min, used {used:.0f}/min"
+        return {"item": item, "made_per_min": round(made, 1), "used_per_min": round(used, 1),
+                **({"short": why} if why else {})}
+
+    def ingredients(item: str) -> list[str]:
+        if item in RAW_OF:
+            return [RAW_OF[item], "coal"]
+        r = kn.recipe_for(item, unlocked_only=False)
+        rec = kn.recipes.get(r) if r else None
+        return [i["name"] for i in (rec or {}).get("ingredients", []) if i.get("type", "item") == "item"]
+
+    tech, packs = _research_packs(crew)
+    chains = []
+    root = None
+    for pack in packs:
+        chain, item, seen = [look(pack)], pack, {pack}
+        for _ in range(CHAIN_DEPTH):
+            subs = [look(i) for i in ingredients(item) if i not in seen]
+            short = [s for s in subs if s.get("short")]
+            if not short:
+                break
+            nxt = min(short, key=lambda s: s["made_per_min"] / max(s["used_per_min"], 1.0))
+            chain.append(nxt)
+            seen.add(nxt["item"])
+            item = nxt["item"]
+        deepest = next((c for c in reversed(chain) if c.get("short")), None)
+        chains.append({"pack": pack, "chain": chain, **({"root": deepest["short"]} if deepest else {})})
+        if deepest and root is None and len(chain) > 1:
+            root = deepest["short"]
+    return {"research": tech, "packs": chains,
+            **({"root_cause": root, "fix": "fix the root cause first; labs, links and factories above it change "
+                                           "nothing while it is short"} if root else {})}
+
+
 def full_report(crew, base_report: dict, results: list[dict], previous: list[dict], extra: dict | None = None) -> dict:
     """Everything the bot knows, for the overseer. base_report: the strategist's own report."""
     w = crew.w
@@ -281,7 +379,14 @@ def full_report(crew, base_report: dict, results: list[dict], previous: list[dic
         ports, plates, lines = port_report(crew), [r["text"] for r in plate_ledger(crew)], ledger(crew)
     except Exception as exc:  # noqa: BLE001
         ports, plates, lines = {"error": str(exc)[:120]}, [], []
+    try:
+        neck = bottleneck_chain(crew)
+    except Exception as exc:  # noqa: BLE001
+        neck = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
     rep.update({
+        "log_tail": list(getattr(crew, "log_tail", None) or [])[-LOG_LINES:],
+        "rate_history": _rate_history(crew),
+        "bottleneck": neck,
         "now": {"game_minute": round(w.now_tick() / 3600, 1), "doing": w.activity[:120],
                 "current_goal": ({"goal": _short(cur["goal"]), "minutes": round((w.now_tick() - cur["tick"]) / 3600, 1),
                                   "urgent": bool(cur.get("urgent")), "protected": bool(cur.get("aged")),
