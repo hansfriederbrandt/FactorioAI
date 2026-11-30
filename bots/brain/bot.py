@@ -21,7 +21,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PLAN_GAP_MIN = 6.0              # game minutes between strategist asks, except when the plan ran out or a milestone came
+PLAN_GAP_MIN = 10.0             # game minutes between strategist asks (5 real at clock 2; 6 cost ~$0.19 a call every 3 min), except when the plan ran out or a milestone came
 LOG_KEEP = 120                  # lines of the run's own log the overseer reads (play: log_tail)
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "sdk"))

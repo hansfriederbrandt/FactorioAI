@@ -509,6 +509,13 @@ class Crew:
         new = {**new, "no_grow": True}                   # its ground was cleared for this very build
         back = {"do": "build", "module": old.kind, "resource": r, "count": int(old.params.get("count") or 2),
                 "no_grow": True, **({"into": old.params["into"]} if old.params.get("into") else {})}
+        if old.params.get("item") and not r:
+            # a factory (or workshop) cleared first: it goes back up as it was, into its own slot when it had one
+            # (Zones.unmark_built). Run 20261130-150303: red and green science were cleared for rebuilds whose gear
+            # feeder failed, and "putting it back" asked for a mine of resource None, so both were simply lost
+            back = {"do": "build", "module": old.kind.replace("unfinished ", ""), "item": old.params["item"],
+                    "per_minute": float(old.params.get("per_minute") or old.params.get("rate") or 10),
+                    **({"inputs": old.params["inputs"]} if old.params.get("inputs") else {})}
         self._replaced = old.id                          # cleared on purpose: the sole-maker guard steps aside
         try:
             gone = self.remove(old.id, force=True)
@@ -532,7 +539,8 @@ class Crew:
                 again = self.build(back)
             except BuildError as exc2:
                 again = f"putting it back failed too: {str(exc2)[:120]}"
-            raise BuildError(f"cleared site {old.id} for a dense {r} field, which did not fit "
+            raise BuildError(f"cleared site {old.id} for {'a dense ' + r + ' field' if r else 'a new ' + str(new.get('item') or new.get('module'))}, "
+                             "which did not fit "
                              f"({str(exc)[:160]}); {again}") from None
 
     ACT_OPS = ("insert", "take", "craft", "go", "place", "pickup", "mine", "wait")
@@ -2044,9 +2052,19 @@ class Crew:
         try:
             return self._build_one(goal)
         except SlotBlocked as exc:
-            if not self._clear_slot(exc):
-                raise
-            return self._build_one(goal)
+            if self._clear_slot(exc):
+                try:
+                    return self._build_one(goal)
+                except SlotBlocked as exc2:
+                    exc = exc2
+            what = str(exc.what)
+            if what == "the labs" or what.endswith("science-pack") or goal.get("free_form"):
+                raise                                 # science and labs: the slot or nothing (the deciders clear it)
+            # anything else: free-form rather than nothing. Run 20261130-150303: one leftover tile on make-1 failed
+            # the gear block every time, and with it the red and green science rebuilds that needed its gears
+            self.log(f"[zones] slot {exc.slot} for {what} stays blocked ({len(exc.tiles)} tile(s) taken): "
+                     "built free-form for now")
+            return self._build_one({**goal, "free_form": True})
 
     def _clear_slot(self, exc) -> list:
         """Take up what stands on a slot's tiles when it is a leftover there: the remains of a build that stopped
@@ -2067,9 +2085,42 @@ class Crew:
                 gone.append(s.id)
             except BuildError as e:
                 kept.append(f"site {s.id} ({s.kind}: {str(e)[:60]})")
+        if not sites:                                 # no site stands there: leftover pieces nobody owns
+            gone += self._clear_orphans(exc.tiles)
         self.log(f"[zones] slot {exc.slot} for {exc.what}: cleared site(s) {gone or 'none'}"
                  + (f"; still on it: {', '.join(kept)} (the deciders' call)" if kept else ""))
         return gone
+
+    ORPHAN_MAX = 6                  # leftover pieces on a slot taken up at once (more: the deciders' call)
+
+    def _clear_orphans(self, tiles) -> list:
+        """Our buildings on these slot tiles that no site lists (the remains of a removal or a half-done link): taken
+        up, so the slot build can go on. Returns the names taken ("name@x,y"), for the log."""
+        tiles = set(tiles)
+        owned = {(round(x * 2) / 2, round(y * 2) / 2) for s in self.base.sites for _n, x, y, *_ in s.entities}
+        found = []
+        for (x, y), e in list(getattr(self.w, "entities", {}).items()):
+            name = e.get("name")
+            if not name or (round(x * 2) / 2, round(y * 2) / 2) in owned:
+                continue
+            try:
+                fp = set(self.w.footprint(name, x, y, e.get("direction") or "north"))
+            except Exception:  # noqa: BLE001
+                fp = {(math.floor(x), math.floor(y))}
+            if fp & tiles:
+                found.append((name, x, y, e.get("direction") or "north"))
+        if not found or len(found) > self.ORPHAN_MAX:
+            if found:
+                self.log(f"[zones] {len(found)} unowned buildings on the slot: too many to take up unasked")
+            return []
+        out = []
+        for name, x, y, d in found:
+            try:
+                if self.w.pickup(name, x, y, d):
+                    out.append(f"{name}@{x},{y}")
+            except BuildError:
+                continue
+        return out
 
     def _build_one(self, goal: dict) -> str:
         """Build a module. A belt factory whose layout fits nowhere as one block is split: its biggest made-here

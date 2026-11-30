@@ -205,6 +205,9 @@ class FreeWorld(ab.World):
         if not r["ok"]:
             if r["code"] == "inventory_full":
                 raise BuildError("inventory full while removing")
+            if r["code"] == "no_entity":          # already gone: its ground is free (run 20261130-150303: a pole
+                self.used -= self.footprint(name, x, y, direction)    # gone before its stub was taken up kept
+                self.entities.pop((x, y), None)   # one make-1 tile "taken" for good, and the gear block failed)
             return False                          # already gone
         self.hands_free_tick = r["data"].get("hands_free_tick", self.now_tick())
         for k, v in (r["data"].get("picked_up") or {}).items():

@@ -2197,7 +2197,15 @@ class Factory(Module):
         movable = getattr(w, "movable", None) or ()
         lanes = getattr(w, "lanes", None) or ()
         keep = getattr(w, "keepout", None) or ()
-        if any((w.blocked(t) and t not in movable) or t in keep or t in lanes for t in tiles):
+        # the floorplan's reserved ground (the spine corridor and the slots) too: a fresh design keeps off it (its
+        # Grid takes zones.refused as keepout), and a saved one moved onto it did not (run 20261130-150303: the
+        # copper-cable factory, site 63, stood on the bus corridor with 3 assemblers and their chests)
+        z = getattr(w, "zones", None)
+        try:
+            refused = z.refused() if z is not None else ()
+        except Exception:  # noqa: BLE001 - no floorplan: nothing reserved
+            refused = ()
+        if any((w.blocked(t) and t not in movable) or t in keep or t in lanes or t in refused for t in tiles):
             return "taken"
         res = getattr(w, "resources", None) or {}
         if off_ore and any(t in ts for ts in res.values() for t in tiles):
