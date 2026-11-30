@@ -618,7 +618,8 @@ def power_headroom_alerts(crew) -> list[dict]:
     return [{"level": "urgent", "key": f"headroom-power-{ps['capacity_kw']}",
              "what": f"power: {ps['capacity_kw']} kW against {max(ps['demand_kw'], ps.get('expected_kw', 0))} kW drawn"
                      + (f" and {float(ps.get('booked_kw')):.0f} kW booked" if ps.get("booked_kw") else "")
-                     + f": under {int(round((POWER_HEADROOM - 1) * 100))}% headroom, another steam station now",
+                     + f": under {int(round((POWER_HEADROOM - 1) * 100))}% headroom, more steam power now (the "
+                       "nearest station grows on its own pump first, another station only when none can)",
              "fix": {"do": "build", "module": "steam_power", "engines": 2}}]
 
 
@@ -860,7 +861,8 @@ def detect(crew) -> list[dict]:
                     "what": (f"{low}/{elec} electric machines run on low power; " if low else "")
                             + f"the network carries {ps['demand_kw']} kW of {ps['capacity_kw']} kW"
                             + (f" and its fed sites will draw ~{ps['expected_kw']} kW once they run"
-                               if ps.get("expected_kw", 0) > ps["demand_kw"] else "") + ": more steam power",
+                               if ps.get("expected_kw", 0) > ps["demand_kw"] else "")
+                            + ": more steam power (a station that stands grows first)",
                     "fix": {"do": "build", "module": "steam_power", "engines": 2}})
     else:
         out += power_headroom_alerts(crew)            # 30% over demand, queued early without a pause
@@ -1050,6 +1052,18 @@ def _agenda(crew):
         return None
 
 
+def _power_room(crew, s) -> dict:
+    """{"power_room": ...} for a steam station (steam_grow.power_room: how far it still grows on its own pump), so
+    a power alert is answered by growing it rather than with another station (run 20261130-150303)."""
+    if s.kind != "steam_power":
+        return {}
+    try:
+        from .steam_grow import power_room
+        return {"power_room": power_room(crew, s)}
+    except Exception:  # noqa: BLE001 - stub crews in tests
+        return {}
+
+
 def situation(crew, alerts: list[dict], doctrine: str = "") -> dict:
     """One page for the assessor: what is happening now and what is going wrong."""
     w, base = crew.w, crew.base
@@ -1076,7 +1090,7 @@ def situation(crew, alerts: list[dict], doctrine: str = "") -> dict:
         "research": {"current": rs.get("current"), "progress": rs.get("progress"), "queue": rs.get("queue")},
         "sites": [{"id": s.id, "kind": s.kind, **{k: v for k, v in s.params.items() if k in ("resource", "item",
                                                                                               "count", "engines", "fuel")},
-                   "health": s.health} for s in base.sites][:30],
+                   "health": s.health, **_power_room(crew, s)} for s in base.sites][:30],
         "stuck_links": crew.stuck_links() if hasattr(crew, "stuck_links") else [],
         "repair_diagnoses": _diagnoses(crew),
         **_nodes_view(crew),

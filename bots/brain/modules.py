@@ -367,7 +367,8 @@ class BurnerMine(Module):
 class SteamPower(Module):
     name = "steam_power"
     describe = ("offshore pump + boiler + steam engines at the nearest water, coal chest and burner inserter for "
-                "the boiler, one pole. 900 kW per engine, at most 2 per boiler. args: {engines: 1|2}")
+                "the boiler, one pole. 900 kW per engine, at most 2 per boiler. A station that stands grows in place "
+                "first (more boilers and engines on its own pump, up to 20 boilers a pump). args: {engines: 1|2}")
 
     designer = None          # a designer.ChipletDesigner: the AI draws the station each run (None: the library)
 
@@ -501,6 +502,8 @@ class SteamPower(Module):
                     poles=list(layout.get("poles") or [pole]), powered=True if first else False)
         if tapped is not None:
             site.note = f"water from the line of site {tapped} (no new pump)"
+            site.params["water_from"] = tapped          # its boilers count against that station's pump
+        site.params["boilers"] = 1
         site.burners.append(boiler)
         site.chests.append((chest[0], chest[1], "coal-in"))        # the boiler's coal chest
         return site
@@ -571,9 +574,11 @@ class SteamPower(Module):
         return min(found, key=lambda f: f["score"]) if found else None
 
     def _first_fit(self, w: FreeWorld, land, d, out, r: int, tpl: dict, engines: int, toward,
-                   avoid_extra: set = frozenset(), keep_off: set = frozenset()) -> dict | None:
+                   avoid_extra: set = frozenset(), keep_off: set = frozenset(), accept=None) -> dict | None:
         """The nearest legal station for one water source tile `out` and rotation r. avoid_extra: tiles the
-        pipe may not use; keep_off: tiles the buildings may not cover (next to another station's fluid boxes)."""
+        pipe may not use; keep_off: tiles the buildings may not cover (next to another station's fluid boxes).
+        accept(bx, by, parts, tiles): None to pass this spot over, else (tiles the pipe must keep off, extra
+        fields for the layout); a station that grows in place asks its poles to reach the old ones by it."""
         rparts = [self._rot(dx, dy, f, r) + (name,) for name, dx, dy, f in tpl["parts"]]
         ix, iy, _ = self._rot(*tpl["inlet"], "north", r)
         clear = [self._rot(cx, cy, "north", r)[:2] for cx, cy in tpl["clear"]]
@@ -589,13 +594,19 @@ class SteamPower(Module):
                 inlet = (math.floor(bx + ix), math.floor(by + iy))
                 if land in tiles or out in tiles or inlet in tiles or not w.free(tiles | {inlet})                         or (tiles | {inlet}) & keep_off:
                     continue
+                extra, info = set(), {}
+                if accept is not None:
+                    got = accept(bx, by, rparts, tiles)
+                    if got is None or inlet in got[0]:
+                        continue
+                    extra, info = got
                 avoid = tiles | {land} | {(math.floor(bx + cx), math.floor(by + cy)) for cx, cy in clear}
-                avoid |= avoid_extra
+                avoid |= avoid_extra | extra
                 path = ab.route(w, out, inlet, avoid=avoid, margin=6)
                 if path is None or any(t in w.water for t in path):
                     continue
                 return {"land": land, "dir": d, "centre": (bx, by), "parts": rparts, "path": path,
-                        "engines": engines, "tiles": tiles,
+                        "engines": engines, "tiles": tiles, **info,
                         "score": math.dist((bx, by), toward) + 0.5 * len(path)}
         return None
 
@@ -722,6 +733,267 @@ class SteamPower(Module):
             if len(found) >= 6:
                 break
         return min(found, key=lambda f: f["score"]) if found else None
+
+    # ------------------------------------------------------------ growing where it stands
+    # Run 20261130-150303: every time power ran short another 1-2 engine station went up, each with its own pump,
+    # boiler, coal feed and pole connection, while one offshore pump waters 20 boilers (40 engines). A station
+    # grows in place first (steam_grow.py): an engine on a boiler that has steam for one more, then boiler+engine
+    # units beside it, on its own water line, its own kind of coal feed and wired to its own poles. What stands is
+    # never touched; the limits are the pump's water, the coal feed and the room beside it.
+    STEAM_KJ = 30.0              # kJ one unit of water takes to 165 C steam (0.2 kJ per degree from 15 C)
+    HAND_FED_BOILERS = 4         # boilers one hand-fed station keeps: the foreman fills every chest on one round
+    ENGINES_PER_BOILER = 2       # a boiler's 60 steam/s runs two engines (30/s each)
+    POLE_WIRE = 7.0              # a small pole wires to another 7.5 tiles away; a margin for tile rounding
+
+    @staticmethod
+    def pump_water_s(kn) -> float:
+        """Water one offshore pump gives per second (the catalog's pumping_speed is per tick: 20 -> 1200/s)."""
+        e = (getattr(kn, "entities", None) or {}).get("offshore-pump") or {}
+        return float(e.get("pumping_speed") or 20) * 60
+
+    @staticmethod
+    def boiler_kw(kn) -> float:
+        e = (getattr(kn, "entities", None) or {}).get("boiler") or {}
+        return float(e.get("max_energy_usage") or 30000) * 60 / 1000        # J per tick -> kW: 1800
+
+    @classmethod
+    def boiler_water_s(cls, kn) -> float:
+        """Water a boiler turns into steam per second at full load: 1.8 MW / 30 kJ = 60."""
+        return cls.boiler_kw(kn) / cls.STEAM_KJ
+
+    @classmethod
+    def boiler_coal_min(cls, kn) -> float:
+        """Coal a boiler burns per minute at full load: 1.8 MW / 4 MJ = 0.45/s = 27/min."""
+        fv = float(((getattr(kn, "items", None) or {}).get("coal") or {}).get("fuel_value") or 4e6)
+        return cls.boiler_kw(kn) * 1000 * 60 / fv
+
+    @staticmethod
+    def water_from(site) -> int | None:
+        """The station whose water line this one tapped (None: a pump of its own). Older saves have it in the note."""
+        src = (site.params or {}).get("water_from")
+        if src is None:
+            m = re.search(r"water from the line of site (\d+)", site.note or "")
+            src = int(m.group(1)) if m else None
+        return src
+
+    @classmethod
+    def water_root(cls, base, site):
+        """The station whose offshore pump waters this one (itself, or the one whose line it tapped)."""
+        seen = set()
+        while site.id not in seen:
+            seen.add(site.id)
+            src = cls.water_from(site)
+            nxt = base.get(src) if src is not None else None
+            if nxt is None or nxt.kind != "steam_power":
+                return site
+            site = nxt
+        return site
+
+    @staticmethod
+    def boilers(site) -> int:
+        n = sum(1 for e in site.entities if e[0] == "boiler")
+        return n or int((site.params or {}).get("boilers") or 1)
+
+    @staticmethod
+    def engines(site) -> int:
+        n = sum(1 for e in site.entities if e[0] == "steam-engine")
+        return n or int((site.params or {}).get("engines") or 1)
+
+    @staticmethod
+    def belt_fed(site) -> bool:
+        p = site.params or {}
+        return p.get("fuel") == "belt" or any(pt.get("fuel") for pt in p.get("ports") or [])
+
+    @classmethod
+    def room(cls, kn, base, site) -> dict:
+        """The limits on growing this station, from the numbers alone (no layout look): engines its boilers still
+        have steam for, boilers its pump still waters (every station on the same pump counts), boilers its coal
+        feed carries (a hand-fed one: HAND_FED_BOILERS; a belt-fed one gives each new chest a belt port of its
+        own, so the pump is its limit), and the engines that adds up to."""
+        root = cls.water_root(base, site)
+        on_pump = sum(cls.boilers(s) for s in base.of("steam_power") if cls.water_root(base, s) is root)
+        b, e = cls.boilers(site), cls.engines(site)
+        pump_left = max(0, int(cls.pump_water_s(kn) // cls.boiler_water_s(kn)) - on_pump)
+        belt = cls.belt_fed(site)
+        feed_left = pump_left if belt else max(0, cls.HAND_FED_BOILERS - b)
+        steam_left = max(0, cls.ENGINES_PER_BOILER * b - e)
+        return {"engines": e, "boilers": b, "pump_site": root.id, "pump_boilers": on_pump,
+                "pump_boilers_left": pump_left, "coal_feed": "belt" if belt else "hand",
+                "feed_boilers_left": feed_left, "engines_on_steam_left": steam_left,
+                "max_more_engines": steam_left + cls.ENGINES_PER_BOILER * min(pump_left, feed_left)}
+
+    @staticmethod
+    def fluid_block(w: FreeWorld, base: "Base") -> set[Tile]:
+        """Tiles of every pipe and fluid-carrying building of ours (any fluid): a new water pipe or engine must
+        not join one by standing beside it."""
+        out: set[Tile] = set()
+        ents = getattr(w.kn, "entities", None) or {}
+        for s in base.sites:
+            for name, x, y, d in s.entities:
+                if name in ("pipe", "pipe-to-ground") or (ents.get(name) or {}).get("fluid_ports"):
+                    out |= w.footprint(name, x, y, d)
+        return out
+
+    def engine_top_ups(self, w: FreeWorld, base: "Base", site) -> list[dict]:
+        """An engine for each boiler of the station that has steam for one more (a boiler runs two): at the free
+        end of its engine chain, in line with the last one, with a pole beside it when none of the station's
+        covers it (wired to one of them). The first station is built with one engine (Crew.blocker), so this is
+        the cheapest 900 kW there is: no boiler, no pipe, no coal feed of its own."""
+        kn = w.kn
+        occ: dict[Tile, int] = {}
+        for i, (name, x, y, d) in enumerate(site.entities):
+            for t in w.footprint(name, x, y, d):
+                occ[t] = i
+        fluid = self.fluid_block(w, base)
+        poles = [ab.centre(tuple(p)) for p in site.poles]
+        from .designer import supplied
+        out = []
+        for name, x, y, d in site.entities:
+            if name != "boiler":
+                continue
+            steam = [p for p in kn.ports("boiler", x, y, d) if p.get("filter") == "steam"]
+            if not steam:
+                continue
+            prev, t, chain = steam[0]["inside"], steam[0]["target"], []
+            while True:                                  # walk the engines the boiler's steam reaches
+                i = occ.get(t)
+                if i is None or i in chain or site.entities[i][0] != "steam-engine":
+                    break
+                ports = kn.ports(*site.entities[i])
+                mate = next((q for q in ports if q["inside"] == t and q["target"] == prev), None)
+                other = next((q for q in ports if q is not mate), None)
+                if mate is None or other is None:
+                    break
+                chain.append(i)
+                prev, t = other["inside"], other["target"]
+            if not chain or len(chain) >= self.ENGINES_PER_BOILER:
+                continue
+            _, lx, ly, ld = site.entities[chain[-1]]
+            vx, vy = t[0] - prev[0], t[1] - prev[1]
+            ex, ey = lx + 5 * vx, ly + 5 * vy
+            tiles = w.footprint("steam-engine", ex, ey, ld)
+            ports = kn.ports("steam-engine", ex, ey, ld)
+            mate = next((q for q in ports if q["inside"] == t and q["target"] == prev), None)
+            far = next((q for q in ports if q is not mate), None)
+            if mate is None or far is None or not w.free(tiles) or tiles & fluid or far["target"] in fluid \
+                    or any(q in w.water for q in tiles):
+                continue
+            pole = None
+            if not any(supplied(p) & tiles for p in poles):
+                ring = {(i + dx, j + dy) for i, j in tiles for dx in (-1, 0, 1) for dy in (-1, 0, 1)} - tiles
+                spots = sorted((min(math.dist(ab.centre(q), p) for p in poles), q) for q in ring
+                               if poles and q != far["target"] and q not in fluid and w.free({q}))
+                pole = next((q for dist, q in spots if dist <= self.POLE_WIRE), None)
+                if pole is None:
+                    continue
+            out.append({"kind": "engine", "engine": ("steam-engine", ex, ey, ld), "tiles": tiles, "pole": pole,
+                        "engines": 1})
+        return out
+
+    @staticmethod
+    def port_spot(w: FreeWorld, chest: Tile, taken: set) -> dict | None:
+        """A belt input for a coal chest (as Crew._coal_port makes it): a burner inserter beside the chest that
+        lifts coal off the end of a belt, the belt's end and the tile it comes in from, all free."""
+        for d, (dx, dy) in ab.DIRS.items():
+            ins, end, appr = ((chest[0] + k * dx, chest[1] + k * dy) for k in (1, 2, 3))
+            if {ins, end, appr} & taken or not w.free({ins, end, appr}):
+                continue
+            return {"dir": d, "inserter": ins, "end": end, "approach": appr, "chest": chest}
+        return None
+
+    def find_grow_layout(self, w: FreeWorld, base: "Base", site, engines: int, belt: bool = False) -> dict | None:
+        """A boiler unit (the station's own chiplet: boiler, coal chest and inserter, engines, poles) beside the
+        station, its water pipe starting next to the station's OWN water line (the same pump), a pole of it within
+        wire reach of one of the station's poles (the same network), and with a belt-fed station a free belt port
+        for its coal chest (fed off the station's coal line by the link step). Its pipe and buildings keep off
+        every other fluid box (find_tap_layout's rules). None: no room beside it."""
+        pipes, machines = self.fluid_tiles(w, base)
+        own = [t for t, sid in pipes.items() if sid == site.id]
+        if not own:
+            return None
+        near = lambda ts: {(x + dx, y + dy) for x, y in ts for dx, dy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1))}
+        fluid = self.fluid_block(w, base) | machines
+        near_machine = near(fluid - set(pipes))
+        keep_off = near(fluid)
+        tpl = self.template(w, engines)
+        poles = [ab.centre(tuple(p)) for p in site.poles]
+
+        def accept(bx, by, rparts, tiles):
+            new = [(bx + dx, by + dy) for dx, dy, f, name in rparts if name == "small-electric-pole"]
+            if poles and not any(math.dist(a, b) <= self.POLE_WIRE for a in new for b in poles):
+                return None
+            if not belt:
+                return set(), {}
+            chest = next(((math.floor(bx + dx), math.floor(by + dy)) for dx, dy, f, name in rparts
+                          if name == "iron-chest"), None)
+            port = self.port_spot(w, chest, tiles | keep_off) if chest is not None else None
+            if port is None:
+                return None
+            return {port["inserter"], port["end"], port["approach"]}, {"port": port}
+
+        starts = []
+        for p in own:
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                n = (p[0] + dx, p[1] + dy)
+                if n in pipes or n in near_machine or n in w.water or w.blocked(n) or n not in w.seen:
+                    continue
+                starts.append((math.dist(n, site.centre), p, n))
+        found = []
+        for _, p, n in sorted(starts)[:24]:
+            for r in range(4):
+                hit = self._first_fit(w, p, None, n, r, tpl, engines, site.centre,
+                                      avoid_extra=near_machine | set(pipes), keep_off=keep_off, accept=accept)
+                if hit:
+                    hit.update(kind="unit", site=site.id)
+                    found.append(hit)
+            if len(found) >= 6:
+                break
+        return min(found, key=lambda f: f["score"]) if found else None
+
+    @staticmethod
+    def grow_kit(plan: dict) -> dict:
+        if plan["kind"] == "engine":
+            return {"steam-engine": 1, **({"small-electric-pole": 1} if plan.get("pole") else {})}
+        kit = {"pipe": len(plan.get("path") or [])}
+        for dx, dy, f, name in plan["parts"]:
+            kit[name] = kit.get(name, 0) + 1
+        if plan.get("port"):
+            kit["burner-inserter"] = kit.get("burner-inserter", 0) + 1
+        return kit
+
+    def grow_place(self, w: FreeWorld, site, plan: dict, coal: int) -> dict:
+        """Place one growth step and book it on the site's lists (burners, coal chests, poles). The crew records
+        what goes down (Crew._grow_parts) and takes all of it back if the game refuses any part, so a refused
+        step leaves the station as it was. Returns {"engines", "boilers", "ports"} added."""
+        if plan["kind"] == "engine":
+            name, x, y, d = plan["engine"]
+            w.place(name, x, y, d, set(plan["tiles"]))
+            if plan.get("pole"):
+                t = tuple(plan["pole"])
+                w.place("small-electric-pole", t[0] + 0.5, t[1] + 0.5, "north", {t})
+                site.poles.append(t)
+            return {"engines": 1, "boilers": 0, "ports": []}
+        self._pipes_for(w, plan)
+        ab.lay(w, "pipe", plan["path"])
+        self._place_parts(w, plan, coal)
+        bx, by = plan["centre"]
+        boiler = next((bx + dx, by + dy) for dx, dy, f, name in plan["parts"] if name == "boiler")
+        chest = next((bx + dx, by + dy) for dx, dy, f, name in plan["parts"] if name == "iron-chest")
+        site.burners.append(boiler)
+        site.chests.append((chest[0], chest[1], "coal-in"))
+        site.poles += [q for q in plan["poles"] if q not in site.poles]
+        ports = []
+        pt = plan.get("port")
+        if pt:
+            ins = pt["inserter"]
+            w.place("burner-inserter", ins[0] + 0.5, ins[1] + 0.5, pt["dir"], {ins})    # picks from the belt end
+            w.fuel(ins[0] + 0.5, ins[1] + 0.5, 2)
+            ports.append({"item": "coal", "end": list(pt["end"]), "approach": list(pt["approach"]),
+                          "inserter": list(ins), "chest": list(pt["chest"]), "fuel": True, "per_minute": 30,
+                          "fed": None})
+        w.log(f"[power] site {site.id} grew by a boiler and {plan['engines']} engine(s) on its own water line "
+              f"({len(plan['path'])} pipes)")
+        return {"engines": plan["engines"], "boilers": 1, "ports": ports}
 
     @staticmethod
     def diagnose(w: FreeWorld, base: "Base", water, toward, engines: int) -> str:
