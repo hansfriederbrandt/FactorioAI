@@ -36,7 +36,8 @@ class SlotBlocked(BuildError):
     def __init__(self, slot: str, tiles, what: str):
         self.slot, self.tiles, self.what = slot, set(tiles), what
         super().__init__(f"{what} must go into floorplan slot {slot}, and {len(self.tiles)} of its tiles are taken: "
-                         "clear what stands there (it stands on reserved floorplan ground)")
+                         "clear what stands there (it stands on reserved floorplan ground), or the overseer overrides to build it "
+                         "elsewhere")
 
 Tile = tuple[int, int]
 
@@ -782,7 +783,7 @@ class Labs(Module):
         anchors = base.powered_poles()
         if not anchors:
             raise BuildError("labs need power: build steam_power first")
-        why = ResearchStation.slot_labs_refusal(base)
+        why = ResearchStation.slot_labs_refusal(base) if not p.get("override") else None
         if why:
             raise BuildError(why)
         home = base.centre or w.pos
@@ -927,13 +928,16 @@ class ResearchStation(Module):
         d = zmod.labs_slot_design(w)
         if d is not None:                     # an open segment's science slot: Atlas's labs block, fed by the bus
             return zmod.build_labs_slot(w, d)
-        blocked = getattr(w, "labs_blocked", None)
-        if blocked:
-            slot, taken = blocked
-            raise SlotBlocked(slot, taken, "the labs")
-        why = self.slot_labs_refusal(base)
-        if why:
-            raise BuildError(why)
+        if not p.get("override"):             # the overseer may send them elsewhere, with its reason
+            blocked = getattr(w, "labs_blocked", None)
+            if blocked:
+                slot, taken = blocked
+                raise SlotBlocked(slot, taken, "the labs")
+            why = self.slot_labs_refusal(base)
+            if why:
+                raise BuildError(why)
+        else:
+            w.log(f"[zones] labs outside the floorplan, the overseer's call: {str(p['override'])[:120]}")
         home = tuple(p.get("near") or base.centre or w.pos)   # near the science factories when known
         spot = None
         for size in range(n, 1, -1):          # its own clear ground near the base; a shorter row if need be
@@ -1071,7 +1075,7 @@ class Factory(Module):
             return None
         taken = {t for t in d.tiles() if w.blocked(t) and t not in w.movable}
         if taken:
-            if str(p["item"]).endswith("science-pack"):
+            if str(p["item"]).endswith("science-pack") and not p.get("override"):
                 # science goes into its slot, onto the bus the labs take from: the slot is cleared, never left
                 # (run 20261130-103306: science and labs ended up outside the zone)
                 raise SlotBlocked(block.slot.id, taken, p["item"])

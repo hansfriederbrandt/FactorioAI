@@ -30,4 +30,5 @@ def test_a_slot_factory_replace_is_refused_unless_overridden():
     out = overseer.apply_orders(crew, {"assessment": "x", "orders": [{**order, "override": "its slot is walled in"}]},
                                 log=lambda *_: None)
     assert crew.urgent and crew.urgent[0]["do"] == "replace" and crew.urgent[0].get("force")
-    assert "override" not in crew.urgent[0] and any(c.startswith("override:") for c in out)
+    assert crew.urgent[0]["override"] == "its slot is walled in" and crew.urgent[0]["with"]["override"]
+    assert any(c.startswith("override:") for c in out)

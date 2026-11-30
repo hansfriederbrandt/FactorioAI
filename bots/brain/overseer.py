@@ -707,6 +707,12 @@ def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> l
             continue                                                                       # 7 research stations)
         if ov:                                               # an override passes the crew's own guards too
             g = {**g, "force": True} if g.get("do") in ("remove", "replace") else g
+            # and the modules' own (a labs or science build may then go elsewhere than its blocked floorplan
+            # slot): run 20261130-103306, research stalled 50 minutes while the overseer's overridden relocations
+            # of the labs were sent back into their obstructed slot three times
+            g = {**g, "override": ov}
+            if isinstance(g.get("with"), dict):
+                g["with"] = {**g["with"], "override": ov}
         busy.add(_bare(g))
         orders.append(g)
     if orders:
