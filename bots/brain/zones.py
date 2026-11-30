@@ -3535,12 +3535,13 @@ def waits_for_zone(crew, item: str) -> str | None:
     if era is None:
         return None
     missing = sorted(OPEN_RECIPES.get(era, set()) - _unlocked(crew))
-    if missing and not (item in OPEN_RECIPES.get(era, ()) and item not in missing):
+    if missing and item not in OPEN_RECIPES.get(era, ()):
         return None
-    # one of the era's own recipes, researched before the rest (advanced circuits before blue science): it waits
-    # for its slot too, since the era opens once the rest is in. Run 20261130-150303: the advanced-circuit
+    # one of the era's own recipes while the era's research is still coming in (advanced circuits researched
+    # before blue science, or blue science asked for by a research goal before its own research is done): it
+    # waits for its slot too, since the era opens once the rest is in. Run 20261130-150303: the advanced-circuit
     # factory (and its own cable and green-circuit feeders) went up outside the zones while era 2 waited on
-    # chemical-science-pack, with nothing yet to use the circuits
+    # chemical-science-pack, then the AMP-2 research goal built blue science, engines and pipes outside as well
     now = crew._minute() if hasattr(crew, "_minute") else 0.0
     # its own clock while research is still missing: an early wait that ran out (rail researched long before the
     # purple era) must not use up the wait the era's science gets once all its recipes are in
