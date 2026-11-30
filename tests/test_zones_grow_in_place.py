@@ -141,11 +141,11 @@ def test_grow_is_a_goal_the_deciders_may_give_and_the_report_says_how_much_room_
     from brain.crew import Crew
     from brain.world import BuildError
     import pytest
-    assert "grow" in GOAL_DOS and '{"do": "grow", "site": <id>}' in GOAL_HELP
+    assert "grow" in GOAL_DOS and '{"do": "grow", "site": <id>' in GOAL_HELP and "slot factory" in GOAL_HELP
     scan, w, z, seg = fresh_zones()
     green = _block(seg, GREEN)
     base, site = _site(z, green)
-    other = base.add(Site("electric_mine", {"resource": "iron-ore"}, (5, 5)))
+    other = base.add(Site("labs", {"count": 2}, (5, 5)))              # mines grow too (test_mines_grow)
     crew = bus_crew(z, base)
     room = zones.report_of(SimpleNamespace(zones=z, base=base))["slot_growth"]
     assert room[site.id].startswith(f"{GREEN}: 15.0 -> ")                   # how much one grow adds

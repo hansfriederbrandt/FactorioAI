@@ -106,6 +106,9 @@ def ore_alerts(crew) -> list[dict]:
         nxt = o.get("next_patch")
         what = f"{r}: {why}; " + (f"the next patch is {nxt['distance']} tiles out: an outpost mines it and belts it home"
                                   if nxt else "no other patch known: scout for one before the drills stop")
+        if o["fix"].get("do") == "grow":              # a mine that stands still grows (run 20261130-103306)
+            what = (f"{r}: {why} for a new mine; site {o['fix']['site']} still grows by {o['fix']['count']} drills "
+                    "where it stands")
         soon = _ore_soon(crew, r, o)
         out.append({"level": "urgent" if soon else "warn", "key": f"ore-soon-{r}" if soon else f"ore-{r}",
                     "what": what + (f" ({soon}: queued now, the base must not wait for it)" if soon else ""),

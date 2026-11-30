@@ -59,10 +59,14 @@ GOAL_HELP = """Goals you may give (JSON objects, done in order by the crew):
                                                     1->2->3, stone->steel furnace, fast inserters): same layout,
                                                     picked up and placed one by one; no site: the one that gains
                                                     most. Only helps a site that waits on its machines
-- {"do": "grow", "site": <id>}                       a floorplan slot factory (zones.slot_factories): more of its
-                                                    machines inside its own slot, on the same bus taps and output
-                                                    line (zones.slot_growth says how much it can still grow; none
-                                                    left: "upgrade" or a second factory)
+- {"do": "grow", "site": <id>, "count": n}           make a site bigger where it stands, no new site: a mine (an
+                                                    electric_mine row along its line, a dense field at its
+                                                    upstream end with its smelting column grown to match) gets
+                                                    n more drills ("can_grow" in sites / ore_outlook: how many;
+                                                    {"resource": "<ore>"} in place of "site": the mines of that
+                                                    ore near the base); a floorplan slot factory more machines in
+                                                    its own slot, same bus taps and output line (zones.slot_growth
+                                                    says how much; none left: "upgrade" or a second factory)
 - {"do": "repair", "site": <id>}                     place the pipes and buildings a build could not, and close
                                                     holes in a site's belt lines (the pipe-gap and gap alerts
                                                     name them): fluid and items stop at a gap
@@ -558,9 +562,11 @@ keep failing because it is walled in is rebuilt where its inputs are (the alert 
 one-tile margin for belts. A refinery with a full output stops the whole oil chain: the oil-balance alert says
 what takes the surplus.
 Think ahead about ore. "ore_outlook" says per ore how much is left on the patches we mine, how fast it goes,
-whether there is room for more drills, and the next patch known. There are no trains: when a patch is full or
-has less than about four game hours left, build an outpost on the next patch (drills on both sides of one
-belt, a pole line home, the ore smelted beside the field when it is near the base or at the base end of a trunk
+whether there is room for more drills, which mines can still grow where they stand ("can_grow": site and
+drills), and the next patch known. More of an ore comes first from growing a mine that stands ({{"do": "grow",
+"site": id, "count": n}}: no new ground, belts or walks), then from a new mine. There are no trains: when a
+patch is full or has less than about four game hours left, build an outpost on the next patch (drills on both
+sides of one belt, a pole line home, the ore smelted beside the field when it is near the base or at the base end of a trunk
 belt when far; one goal does it all), or scout for one first. An outpost is a long build: plan it as a frontier
 goal, not as an urgent fix. Big consumers (purple and yellow science, the silo) get their plates from such dense
 fields set aside for them, built BEFORE the factory: the close-out plans an iron and a copper field once blue

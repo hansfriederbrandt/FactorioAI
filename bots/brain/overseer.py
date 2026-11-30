@@ -140,6 +140,9 @@ When to act at all:
   reaches only sources within 220 tiles: when the spare sources are farther, the fix is {{"do": "trunk", "site":
   id, "item": item}} (one long belt, a goal of its own) or a nearer mine, never another relink. "lines" lists each
   plate line, what it carries, what is drawn and what is left: a new factory belongs where a line has spare.
+- An ore or plate that is short gets more drills on a mine that stands before a new mine: a mine or field in
+  "sites" with "can_grow" > 0 takes {{"do": "grow", "site": id, "count": n}} (n up to can_grow; its smelting
+  column grows with it).
 
 How to act (only for a problem named above):
 - orders: at most 5 concrete goals in the order they must run, done before the planners' work. Undo mistakes
@@ -218,8 +221,21 @@ def _sites(crew) -> list[dict]:
             "health": s.health, "powered": s.powered, "built_minute": s.built_minute,
             "sealed": s.id in sealed, "buildings": dict(names.most_common(8)),
             **({"note": s.note[:200]} if s.kind.startswith("unfinished") and s.note else {}),   # why it stopped
+            **_growth(crew, s),
         })
     return out
+
+
+def _growth(crew, s) -> dict:
+    """{"can_grow": drills} for a mine (electric_mine row, dense field) by how many drills it can still grow where
+    it stands ({"do": "grow", "site": id}; 0: it cannot); nothing for other sites."""
+    grows = getattr(crew, "grows", None)
+    try:
+        if callable(grows) and grows(s):
+            return {"can_grow": int(crew.grow_room(s))}
+    except Exception:  # noqa: BLE001 - a report line is never worth a crash
+        pass
+    return {}
 
 
 def _links(crew) -> list[dict]:

@@ -134,6 +134,15 @@ Players change factories in three ways, and the bot handles each (`upgrade.py`):
   gains (a furnace row whose drills back up, busy assemblers), not one waiting on its inputs. Whenever a better
   machine is unlocked, the close-out upgrades the two sites that gain most, plate rows first. Upgrading is
   allowed on sealed sites.
+- **Grow a mine in place.** `{"do": "grow", "site": id, "count": k}` gives a mine more drills where it stands,
+  so no new patch ground, belts or walks are spent. A dense field grows at its upstream end (away from the head,
+  so the trunk stays). The new drills must pass the same ore checks as a new band, and the field never grows past
+  one belt's worth of drills. Its smelting column grows at its foot when it can no longer smelt all the ore. A
+  line column whose plates already run on from its foot cannot grow, and then the field gets only what the
+  column can still smelt. An electric_mine row grows along its line at the end away from the tail; a row with a
+  coal strip grows east. `can_grow` in the overseer's sites and in `ore_outlook` says how many drills each mine
+  can still take. A build of a new mine of a bulk ore near the base tries growing first and builds anew only
+  what growth could not cover (run 20261130-103306).
 - **Rebuild bigger.** A sealed site may be replaced by a bigger build of the same product (a higher
   `per_minute` or `count`), or a burner mine by an electric one on the same ore. The new one is built first.
   Replacing it with something else is refused.
