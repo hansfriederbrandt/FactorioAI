@@ -2160,10 +2160,14 @@ class ElectricMine(Module):
                 cx += step
             if not run:
                 continue
-            score = (-len(run), math.dist(run[0], toward))
+            # ore under the furnaces, inserters and chests is ore no drill reaches: a row in the middle of a patch
+            # leaves strips no other row fits (run 20261130-103306: 162 of the copper patch's 363 tiles under
+            # buildings, 84 under drills). The row whose plate side stands off the ore wins among rows as long.
+            waste = sum(1 for cx, cy in run for t in self.unit(cx, cy, into, fuel, elec)["rest"] if t in ore)
+            score = (-len(run), waste, math.dist(run[0], toward))
             if best_score is None or score < best_score:
                 best, best_score = run, score
-                if len(best) >= n:
+                if len(best) >= n and waste == 0:
                     break
         return best
 

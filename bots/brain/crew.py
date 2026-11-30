@@ -1383,6 +1383,38 @@ class Crew:
             self.log(f"[zones] grow check skipped: {type(exc).__name__}: {str(exc)[:120]}")
             return None
 
+    def _mine_or_field(self, goal: dict) -> str:
+        """An electric mine row; where no row fits on the patches near the base, a dense field on the ore they
+        left before the patch counts as full. A row needs seven free rows (its drills plus the furnace, inserter
+        and chest above them), so a worked patch is left in strips no row fits while a field's one-sided band
+        (drills and a belt, four rows) still does. Run 20261130-103306, minute 129: the copper patch had ~120 ore
+        tiles free in strips four and five rows deep, a row found no room, the patch was marked full and an
+        outpost went to a patch 340 tiles out (a 184-tile trunk)."""
+        try:
+            return self._build(goal)
+        except BuildError as exc:
+            r = goal.get("resource")
+            if "no room" not in str(exc) or getattr(self, "_in_row_field", False):
+                raise
+            from .supply import near_field
+            field = near_field(self, r, MODULES["electric_mine"].PLATE_RATE * max(2, int(goal.get("count") or 4)),
+                               goal.get("into") or ("chest" if r == "coal" else "furnace"))
+            if field is None:
+                raise
+            if goal.get("reflex"):
+                field["reflex"] = goal["reflex"]
+            full = self._patch_full.pop(r, None)       # a row found no room: the field may still
+            self.log(f"[crew] no room for a {r} row ({str(exc)[:80]}): a dense field on the ore the rows left")
+            self._in_row_field = True
+            try:
+                return self._build(field)
+            except BuildError as exc2:
+                if r not in self._patch_full and full is not None:
+                    self._patch_full[r] = full          # the field failed for another reason: full as the row said
+                raise BuildError(f"{exc}; a dense field did not fit either: {str(exc2)[:160]}") from exc2
+            finally:
+                self._in_row_field = False
+
     def build(self, goal: dict) -> str:
         """Build a module. A belt factory whose layout fits nowhere as one block is split: its biggest made-here
         intermediate gets a factory of its own (built first by _intermediates_first) and this one takes it by
@@ -1395,6 +1427,8 @@ class Crew:
             # the near patches first while they have room: a far trip, a pole line and a trunk only once they
             # are full (run 20261124-120854: an iron outpost 360 tiles out while the iron patch at home had room)
             goal = {**goal, "near_first": True}
+        if goal.get("module") == "electric_mine":
+            return self._mine_or_field(goal)
         goal = self._slot_not_workshop(goal)
         if goal.get("module") != "factory":
             return self._build(goal)
