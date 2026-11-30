@@ -435,7 +435,7 @@ def trigger_cleared(crew, g: dict) -> str | None:
     base = getattr(crew, "base", None)
     site = base.get(site_id) if base is not None and site_id is not None else None
     if site_id is not None and base is not None and site is None and do in ("remove", "replace", "connect", "relink",
-                                                                            "purge", "upgrade", "repair", "feed"):
+                                                                            "purge", "upgrade", "grow", "repair", "feed"):
         return f"site {site_id} is gone"
     if do == "connect" and site is not None and site.powered and not site.health.get("no_power"):
         return f"site {site_id} has power"

@@ -37,7 +37,7 @@ SOON = ("rebuild-", "swap-", "ore-soon-", "trunk-", "modules-", "retire-", "head
 FAR_LINK = "a link reaches"     # in a link failure: only the distance stopped it (Crew._link_port), a trunk fixes it
 TRUNK_AUTO_MAX = 600            # Manhattan tiles: a farther source is better made next to the site than belted over
 GOAL_DOS = ("build", "research", "stock", "remove", "replace", "connect", "feed", "priority", "wait",
-            "link", "link_science", "scout", "upgrade", "repair", "repipe", "relink", "purge", "trunk", "modules",
+            "link", "link_science", "scout", "upgrade", "grow", "repair", "repipe", "relink", "purge", "trunk", "modules",
             "act")
 LONG_GOAL_MIN = 8.0
 
