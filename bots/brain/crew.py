@@ -29,6 +29,7 @@ from contextlib import contextmanager
 from arena_sdk import ArenaError
 
 from .knowledge import PLATES, SMELTED
+from .mall import MALL_ITEMS
 from .modules import ELECTRIC, GENERATORS, MODULES, UNPLUGGED, Base, Site, coal_belts_ready, lines_ready
 from .power import MEDIUM_REACH, REACH, route_poles
 from .upkeep import ORE_LOOK_MIN
@@ -183,6 +184,10 @@ class Crew:
         world.make_room = lambda: self.ensure_space(12, force=True) > 0   # hand-mining with a full inventory
         world.obtainable = self.can_obtain                # can the crew get n of an item (a design asks first)
         world.on_dug = self.forget_dug                    # a dig-out took buildings: their sites forget them
+        world.on_craft = self._crafted                    # every hand-craft goes into the book (mall.py)
+        self.hand_log: list = []                          # [minute, item, count, seconds]: the last game hour's
+                                                          # hand-crafts (mall.hand_crafted; saved with the crew)
+        self.mall_seen: dict = {}                         # mall chest tile -> {"n", "minute"} at the last look
 
     # ============================================================ supervisor
     # steps that place or take buildings, and designs (minutes of layout search a pause would throw away):
@@ -2326,6 +2331,14 @@ class Crew:
         znote = zones.after_build(self, site)  # once its conditions hold (never raises)
         if znote:
             msg += f"; {znote}"
+        try:                                  # the rule floor's backstop for a mall block (mall.check)
+            from . import mall
+            mnote = mall.check(self, self._minute())
+        except Exception as exc:  # noqa: BLE001 - bookkeeping never fails a build
+            mnote = ""
+            self.log(f"[mall] check skipped: {type(exc).__name__}: {str(exc)[:120]}")
+        if mnote:
+            msg += f"; {mnote}"
         if site.params.get("pumps"):
             msg += f"; {len(site.params['pumps'])} pump(s) on its long pipe line" + (
                 f", {len(unpowered)} without power: {unpowered[0]}" if unpowered else "")
@@ -7761,6 +7774,7 @@ class Crew:
 
     def _make(self, kit: dict[str, int], extra: bool = False) -> None:
         self.w.refresh()
+        kit, extra = self._mall_first(kit, extra)
         made = self.ready_items()
         if made:                       # automation first: what our cells and factories made comes out of their chests
             if extra:
@@ -7768,7 +7782,7 @@ class Crew:
                 extra = False
             for item, n in kit.items():
                 short = n - self.w.inventory.get(item, 0)
-                if short > 0 and item in made and item not in PLATES:
+                if short > 0 and item in made and item not in PLATES and item not in MALL_ITEMS:
                     self._grab(item, short)
         if self.storage_held:          # left in storage earlier (a removal, a full inventory): take it back out
             want = {k: v + (self.w.inventory.get(k, 0) if extra else 0) for k, v in kit.items()}
@@ -7792,6 +7806,73 @@ class Crew:
                 kit = {k: v + self.w.inventory.get(k, 0) for k, v in kit.items()}   # now a total
             self.w.refresh()
         raise BuildError(f"could not gather everything for {kit}")
+
+    # ------------------------------------------------------------ the mall (mall.py)
+    def _crafted(self, recipe: str, times: int, crafted: dict | None = None) -> None:
+        """FreeWorld.craft's report of a hand-craft: into the book the deciders read (mall.hand_crafted)."""
+        from .mall import record_craft
+        record_craft(self, recipe, times, crafted)
+
+    def _mall_first(self, kit: dict[str, int], extra: bool = False) -> tuple[dict[str, int], bool]:
+        """Construction items come out of the mall's chests before anything is hand-crafted: the kit's own items,
+        then the ones its hand-crafting would make on the way (the belts an underground belt is crafted from).
+        What the chests do not hold is hand-crafted as before (never waited for: a mall makes a few a minute and
+        a build may want hundreds). Run 20261130-150303: 315 belts crafted by hand in one go. Returns the kit
+        (a total from here on when anything was taken: extra=False) and extra."""
+        from .mall import MALL_ITEMS as MALL
+        stands = {what for s in self.base.sites if s.kind not in ("storage", "depot")
+                  for *_, what in s.chests if what in MALL}
+        if not stands:
+            return kit, extra
+        want = {k for k in kit if k in stands}
+        inv = self.w.inventory
+        if extra:
+            kit, extra = {k: v + inv.get(k, 0) for k, v in kit.items()}, False
+        for item in sorted(want):
+            short = kit[item] - inv.get(item, 0)
+            if short > 0:
+                self.from_mall(item, short)
+        try:
+            plan = self.kn.kit_plan(kit, self.w.inventory, supplied=self.ready_items())
+        except Exception:  # noqa: BLE001 - the kit's own items were the main part
+            return kit, extra
+        on_the_way: dict[str, int] = {}
+        for rec, times in plan.steps:
+            for it, per in self.kn.products(rec).items():
+                if it in stands and it not in kit:
+                    on_the_way[it] = on_the_way.get(it, 0) + math.ceil(per * times)
+        for it, n in sorted(on_the_way.items()):
+            self.from_mall(it, n)
+        return kit, extra
+
+    def from_mall(self, item: str, want: int) -> int:
+        """Up to `want` more of a construction item without crafting or waiting: storage first, then every chest
+        of ours booked for it (a mall block's output chest, nearest first). A chest found empty is passed over
+        for mall.EMPTY_RECHECK_MIN. Returns how many came."""
+        from . import mall
+        if want <= 0:
+            return 0
+        got = self.from_storage(item, want) if self.stored(item) > 0 else 0
+        now = self._minute()
+        spots = [(x, y) for x, y, _ in mall.chests_of(self, item) if mall.worth_a_walk(self, x, y, now)]
+        for x, y in sorted(spots, key=lambda q: math.dist(q, self.w.pos)):
+            if got >= want:
+                break
+            self.ensure_space(6)
+            ask = want - got
+            n = self.w.extract(x, y, item, ask)
+            got += n
+            st = mall.seen_stock(self, x, y)
+            if n < ask:                                  # it gave all it had
+                mall.note_stock(self, x, y, 0, now)
+            elif st is not None and st["n"] > n:         # what the last look saw, less what came out
+                mall.note_stock(self, x, y, st["n"] - n, now)
+            else:                                        # more may be in it: not known, so not passed over
+                self.__dict__.setdefault("mall_seen", {}).pop(mall.chest_key(x, y), None)
+            mall.note_taken(self, item, n)
+        if got:
+            self.log(f"[crew] took {got} {item} from the mall instead of crafting them")
+        return got
 
     def gather(self, item: str, total: int) -> None:
         """Hold `total` of a raw item."""
@@ -8619,6 +8700,11 @@ class Foreman:
                 and (e[0] != "iron-chest" or s.kind == "steam_power")})
             if not names:
                 continue
+            # a mall block's output chests too: what they hold is what the crew may take instead of crafting
+            # (mall.report shows it; Crew.from_mall passes an empty one over)
+            mall_look = s.kind == "factory" and (s.params or {}).get("item") in MALL_ITEMS and bool(s.chests)
+            if mall_look and "iron-chest" not in names:
+                names = ["iron-chest"] + names
             revisit = LEAN_REVISIT_CRITICAL if t <= 1 else LEAN_REVISIT
             if lean and math.dist(s.centre, w.pos) > LEAN_REACH and now - self._visited.get(s.id, -1e9) < revisit:
                 continue
@@ -8646,8 +8732,11 @@ class Foreman:
                     s.params["ore_look"] = round(self.crew._minute(), 1)
             except BuildError:
                 continue
+            if mall_look:
+                from .mall import patrol_look
+                patrol_look(self.crew, s, d.get("entities"))
             ents = [e for e in d.get("entities") or [] if (e["x"], e["y"]) in own]
-            if t == 0:                                    # a coal mine feeds itself from its own chests first
+            if t == 0:                                   # a coal mine feeds itself from its own chests first
                 low = sum(1 for e in ents if (e.get("inventories") or {}).get("fuel") is not None
                           and sum(((e.get("inventories") or {}).get("fuel") or {}).values()) < 5)
                 for x, y, what in s.chests:

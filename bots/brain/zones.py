@@ -1626,12 +1626,20 @@ def design_segment(z: Zones, n: int, kit, fp, growth: bool = False, skip: frozen
             prev = z.segment(n - 1)
         except Exception:  # noqa: BLE001 - no earlier segment to build on: laid out on its own
             prev = None
-    keep = {b.key: b.slot for b in (prev.blocks if prev is not None else []) if b.ok and not b.growth}
+    built_prev = ((z.opened.get(n - 1) or {}).get("built") or {}) if prev is not None else {}
+    # every block of the last era keeps its slot, and so does a copy that was built (it stands there: an extra
+    # block planned onto it would find its slot taken and go free-form)
+    keep = {b.key: b.slot for b in (prev.blocks if prev is not None else [])
+            if b.ok and (not b.growth or b.key in built_prev)}
+    # the slots the last era's copies hold, planned or built: never an extra block's (a mall block's). Run
+    # 20261130-150303, minute ~222: a transport-belt extra was planned into reserve-1, where the gear copy
+    # make-iron-gear-wheel#1 stood built; the plan reworked it and the circuit copy, and the bus was laid again
+    copy_slots = {b.slot.id for b in (prev.blocks if prev is not None else []) if b.ok and b.growth}
+    avoid = set(((z.__dict__.get("plans") or {}).get(n) or {}).get("avoid") or ())
     # a built block of the last era whose design still covers this era's rate keeps that design (it stays built,
     # nothing torn down): run 4f7178 reworked red and green science, both 15/min in either era, only because the
     # kit had moved on to faster machines. A segment opened before this rule keeps the plan it opened with
     cover = KEEP_COVER and (z.opened.get(n) or {}).get("keep_cover", n not in z.opened)
-    built_prev = ((z.opened.get(n - 1) or {}).get("built") or {}) if prev is not None else {}
     prev_by_key = {b.key: b for b in (prev.blocks if prev is not None else []) if b.ok and not b.growth}
     plan = [(s, False) for s in specs]
     if growth:                             # copies for the spare slots the era's own blocks leave free
@@ -1654,7 +1662,10 @@ def design_segment(z: Zones, n: int, kit, fp, growth: bool = False, skip: frozen
             tries = [kept_slot]
         else:
             own = [sl for sl in own if sl.id not in held] or own
-            tries = own[:1] + [sl for sl in spare if sl.id not in used and sl.id not in held]
+            free = [sl for sl in spare if sl.id not in used and sl.id not in held]
+            if extra:                      # never a copy's slot; nor one add_extra found clashing (it grew the spine)
+                free = [sl for sl in free if sl.id not in copy_slots and sl.id not in avoid]
+            tries = own[:1] + free
         best = None
         for slot in tries:
             wd, errs = place(fp, spec, slot, mem, kit)
@@ -1674,6 +1685,14 @@ def design_segment(z: Zones, n: int, kit, fp, growth: bool = False, skip: frozen
         else:
             seg.problems += best.problems
         seg.blocks.append(best)
+    # a built copy of the last era stays in the plan as it stands, also when this plan has no room or no wish for
+    # copies (an extra block took the spare count, growth off): dropping it reworked a built factory (run
+    # 20261130-150303: make-iron-gear-wheel#1 and make-electronic-circuit#1 when a transport-belt extra joined)
+    have = {b.key for b in seg.blocks}
+    for b in (prev.blocks if prev is not None else []):
+        if b.ok and b.growth and b.key in built_prev and b.key not in have and b.slot.id not in used:
+            seg.blocks.append(SegBlock(b.key, b.spec, b.slot, b.wd, n=n, growth=True))
+            used.add(b.slot.id)
     made = {b.product for b in seg.blocks if b.ok}
     need: dict[str, float] = {}
     for b in seg.blocks:
@@ -2556,47 +2575,121 @@ def add_extra(crew, z, item: str, per_min: float) -> SegBlock | None:
     block for it (its inputs bus items only), every block keeping its slot, the extra in a free one, the bus
     patched for its inputs (the take-over of an era change: adopt_bus, rework_old). Returns the block to build
     (Factory._slot_design builds it), or None: no live plan, the item already planned, no slot or no design
-    (then the factory goes free-form outside the zones, as before)."""
+    (then the factory goes free-form outside the zones, as before).
+    Expansion in place only: the extra never takes a slot a block, copy, claim or site holds, and a plan that would
+    tear anything up (extra_conflicts, replan_breaks) is not opened. With no general slot free, or with the plan
+    clashing, the spine grows past its end once (grow_for_extra) and the extra is planned into the new slot; still
+    no luck: free-form. Mall blocks come this way (mall.py; run 20261130-150303)."""
     if not ENABLED or not z.opened or item in z.planned_items():
         return None
     if not z.general_slots():
-        return None
+        now0 = crew._minute() if hasattr(crew, "_minute") else 0.0
+        if not grow_for_extra(crew, z, item, now0) or not z.general_slots():
+            return None
     cur = z.current
     nxt = cur + 1
     plans = z.__dict__.setdefault("plans", {})
-    plans[nxt] = {"era": z.era_of(cur), "extras": {**z.extras_of(cur), item: round(float(per_min), 1)}}
-    try:
-        w = crew.w
-        think = getattr(w, "think", None)
-        seg = think(f"planning the zones again with a {item} block", z.segment, nxt) if think is not None \
-            else z.segment(nxt)
-    except Exception as exc:  # noqa: BLE001
-        crew.log(f"[zones] no {item} block for the zones ({type(exc).__name__}: {str(exc)[:100]}): free-form")
-        plans.pop(nxt, None)
-        z._seg = {k: v for k, v in z._seg.items() if k[0] != nxt}
-        return None
-    blk = next((b for b in seg.blocks if b.product == item and b.ok and not b.growth), None)
-    bad = list(seg.problems) + [b.key for b in seg.blocks if not b.ok and not b.growth]
-    if blk is None or bad:
-        crew.log(f"[zones] no {item} block fits the zones ({(bad or ['no design'])[0][:120]}): free-form")
-        plans.pop(nxt, None)
-        z._seg = {k: v for k, v in z._seg.items() if k[0] != nxt}
-        return None
-    breaks = replan_breaks(crew, z, cur, seg)
-    if breaks:
-        # an extra is an expansion: it goes in where nothing stands, beside what stands, or not at all. Never a
-        # re-plan that takes up laid bus or rebuilds a standing factory (run 20261130-150303, minute ~222: a 6/min
-        # belt factory re-planned the segment, ~120 bus poles came up for a re-route and a just-built gear factory
-        # was listed for rework)
-        crew.log(f"[zones] no {item} block in the zones without moving what stands ({breaks[0][:140]}): free-form")
-        plans.pop(nxt, None)
-        z._seg = {k: v for k, v in z._seg.items() if k[0] != nxt}
-        return None
     now = crew._minute() if hasattr(crew, "_minute") else 0.0
+
+    def drop() -> None:
+        plans.pop(nxt, None)
+        z._seg = {k: v for k, v in z._seg.items() if k[0] != nxt}
+
+    grown, avoid = False, set()
+    while True:
+        plans[nxt] = {"era": z.era_of(cur), "extras": {**z.extras_of(cur), item: round(float(per_min), 1)},
+                      **({"avoid": sorted(avoid)} if avoid else {})}
+        try:
+            w = crew.w
+            think = getattr(w, "think", None)
+            seg = think(f"planning the zones again with a {item} block", z.segment, nxt) if think is not None \
+                else z.segment(nxt)
+        except Exception as exc:  # noqa: BLE001
+            crew.log(f"[zones] no {item} block for the zones ({type(exc).__name__}: {str(exc)[:100]}): free-form")
+            drop()
+            return None
+        blk = next((b for b in seg.blocks if b.product == item and b.ok and not b.growth), None)
+        bad = list(seg.problems) + [b.key for b in seg.blocks if not b.ok and not b.growth]
+        if blk is None or bad:
+            crew.log(f"[zones] no {item} block fits the zones ({(bad or ['no design'])[0][:120]}): free-form")
+            drop()
+            return None
+        clash = extra_conflicts(crew, z, cur, seg, blk)
+        if not clash:
+            break
+        drop()
+        before = {s.id for s in z.slots}
+        if not grown and grow_for_extra(crew, z, item, now):      # a fresh slot past the spine's end, then again
+            grown = True
+            avoid = before                                         # the extra goes into the new slot only
+            continue
+        # an extra is an expansion: beside what stands, or not at all (then free-form)
+        crew.log(f"[zones] no {item} block in the zones without moving what stands ({clash[0][:140]}): free-form")
+        z.warnings.append(f"{item} extra refused: {clash[0][:120]}")
+        return None
     z.open_segment(nxt, crew.w, seg.kit, minute=now, log=crew.log)
     propose_bus(crew, nxt, f"a {item} block joined the zones")
     crew.log(f"[zones] {item} joins the zones as {blk.key} in {blk.slot.id}, fed by the bus")
     return blk
+
+
+def extra_conflicts(crew, z, cur: int, seg: Segment, blk: SegBlock) -> list[str]:
+    """What a plan with an extra block would disturb (empty: nothing): the extra's slot holds a built site, a claim
+    or a block of the live plan (originals and copies, planned or built), and whatever the take-over would tear up
+    (replan_breaks: built blocks rebuilt or dropped, laid bus pieces no longer planned). Run 20261130-150303,
+    minute ~222: a transport-belt extra went into reserve-1 over the built gear copy, reworked it and the circuit
+    copy, and the re-laid bus picked up ~120 poles."""
+    out = []
+    prev = z.segment(cur)
+    live = {b.slot.id: b.key for b in prev.blocks if b.ok}
+    stood = {(s.params or {}).get("slot"): s.id for s in crew.base.sites if (s.params or {}).get("slot")}
+    claimed = z.__dict__.get("claimed") or {}
+    sid = blk.slot.id
+    if sid in live:
+        out.append(f"{sid} is {live[sid]}'s slot")
+    if sid in stood:
+        out.append(f"site {stood[sid]} stands in {sid}")
+    if sid in claimed:
+        out.append(f"{sid} is claimed by a {claimed[sid].get('item')} factory")
+    return out + replan_breaks(crew, z, cur, seg)
+
+
+EXTRA_GROW_SLOTS = 1      # general slots one growth for an extra block adds
+
+
+def grow_for_extra(crew, z, item: str, now: float) -> str:
+    """No general slot is free for an extra block (a mall block for belts, inserters...: run 20261130-150303
+    hand-crafted 315 belts in one go): the spine grows past its end for EXTRA_GROW_SLOTS more reserve slots, the
+    way ensure_room grows it before an era (Zones.plan_more / apply_more: nothing built moves, the slots already
+    planned keep their blocks). Tried once per RETRY_MIN, whatever the item. Returns a note ("" when it did not
+    grow: then the factory goes free-form as before)."""
+    tried = z.__dict__.setdefault("extend_tried", {})
+    if now - tried.get("extra", -1e9) < RETRY_MIN:
+        return ""
+    tried["extra"] = now
+    w = crew.w
+    try:
+        survey(w, crew.base)
+    except Exception:  # noqa: BLE001 - plan on what is seen
+        pass
+    try:
+        snap = z.snapshot(w, crew.base)
+        snap["yard"] = z.yard or snap["yard"]
+        think = getattr(w, "think", None)
+        args = (snap, 0, EXTRA_GROW_SLOTS)
+        spine, slots = think(f"growing the spine for a {item} block", z.plan_more, *args) if think is not None \
+            else z.plan_more(*args)
+    except Exception as exc:  # noqa: BLE001 - the zones are an aid: no growth, the factory goes free-form
+        crew.log(f"[zones] the spine could not grow for a {item} block ({type(exc).__name__}: {str(exc)[:100]})")
+        return ""
+    slots = [s for s in slots if s.zone == "reserve"]
+    n = z.apply_more(spine, slots, log=crew.log) if slots else 0
+    if not n:
+        crew.log(f"[zones] no general slot is free for a {item} block and the spine cannot grow past its end "
+                 "(land taken): free-form")
+        z.warnings.append(f"no general slot for {item}: the spine cannot grow")
+        return ""
+    return f"zones: the spine grew {n} slot(s) for a {item} block"
 
 
 def grow_check(crew, z, now: float) -> str:

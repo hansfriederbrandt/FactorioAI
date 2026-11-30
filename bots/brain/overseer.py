@@ -76,6 +76,13 @@ every bus line with what fills it and what takes from it. A line marked "empty" 
 order its maker block ({{"do": "build", "module": "factory", "item": <item>}} goes into the block's own slot) or a
 trunk for a head item. "zones.slot_growth" (when present) says how far each slot factory can grow in place.
 
+The mall: the crew takes construction items (belts, undergrounds, inserters, poles, pipes, drills, furnaces,
+assemblers) out of mall chests before it hand-crafts them. "hand_crafted" is what the character crafted by hand in
+the last game hour (per item: count and game seconds), "mall" the mall blocks that stand (item, slot, chest stock),
+"mall_wanted" items crafted by hand a lot with no block. Minutes of hand-crafting are minutes not building: order a
+mall block with {{"do": "build", "module": "factory", "item": <item>, "per_minute": n}} (a few a minute, 3-10); it
+goes into a zone slot, bus-fed, its output into a chest. The rule floor proposes one itself only after a while.
+
 You are the one who fixes the run inside the game. The code below you does not change while the run plays; its
 rules and guards are defaults written after past mistakes. When one of them stands between the run and a fix you
 are sure of, overrule it: put "override": "<why this guard is wrong here>" on that order or forbid (or on the

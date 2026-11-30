@@ -941,6 +941,12 @@ class FreeWorld(ab.World):
                 self.inventory[ing["name"]] = max(0, self.inventory.get(ing["name"], 0) - ing["amount"] * n)
             self.hands_free_tick = r["data"].get("hands_free_tick", self.now_tick())
             left -= n
+            on_craft = self.__dict__.get("on_craft")     # the crew's hand-craft book (mall.record_craft): run
+            if on_craft is not None:                     # 20261130-150303 hand-crafted 315 belts in one go
+                try:
+                    on_craft(recipe, n, r["data"].get("crafted") or {})
+                except Exception:  # noqa: BLE001 - bookkeeping never fails a craft
+                    pass
         self.wait_hands()
 
     MOVE_MAX = 5000                 # the API's most items one insert or extract moves (models.Insert/Extract)

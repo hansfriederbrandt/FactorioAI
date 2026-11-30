@@ -1056,8 +1056,10 @@ def situation(crew, alerts: list[dict], doctrine: str = "") -> dict:
     cur = crew.current
     rs = w.research or {}
     from .zones import report_of
+    from .brain import mall_view
     return {
         "zones": report_of(crew),
+        **mall_view(crew),               # hand_crafted, mall, mall_wanted (mall.report)
         "game_minute": round(w.now_tick() / 3600, 1),
         "doing_now": w.activity[:100],
         "current_goal": ({"goal": cur["goal"], "minutes": round((w.now_tick() - cur["tick"]) / 3600, 1),

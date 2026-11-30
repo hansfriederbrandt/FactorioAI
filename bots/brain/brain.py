@@ -27,6 +27,16 @@ GOAL_HELP = """Goals you may give (JSON objects, done in order by the crew):
                                                     it, wires it to power and checks it has power
 - {"do": "research", "tech": "<technology>"}        research it and any missing prerequisites
 - {"do": "stock", "item": "<item>", "count": n}      hand-craft items to keep on hand
+- {"do": "build", "module": "factory", "item": "<construction item>", "per_minute": n}
+                                                    a mall block: belts, undergrounds, inserters, poles, pipes,
+                                                    drills, furnaces, assemblers made by assemblers instead of by
+                                                    hand. It goes into a zone slot (a general slot; the spine grows
+                                                    for one when none is free), fed by the bus, its output into a
+                                                    chest the crew takes from before it crafts anything. A few a
+                                                    minute is plenty (3-10). "hand_crafted" says what the character
+                                                    crafted by hand in the last game hour (count, game seconds),
+                                                    "mall" which blocks stand with their chest stock, "mall_wanted"
+                                                    the items that want one
 - {"do": "remove", "site": <id>}                     pick a site's buildings back up into the inventory
                                                     (poles stay). Refused for the only power station, labs while
                                                     researching, the last working source of a plate, the last coal
@@ -98,6 +108,17 @@ GOAL_HELP = """Goals you may give (JSON objects, done in order by the crew):
                                                     (e.g. the mine feeding the factory you are about to build)
 Modules:
 """ + "\n".join(f"- {m.name}: {m.describe}" for m in MODULES.values())
+
+
+def mall_view(crew) -> dict:
+    """hand_crafted (per item over the last game hour: count and game seconds), the mall blocks that stand (item,
+    slot, chest stock) and the items that want one (mall.report). Run 20261130-150303: the crew hand-crafted 315
+    belts in one go and no decider ever saw how much crafting the character did."""
+    try:
+        from .mall import report as mall_report
+        return mall_report(crew)
+    except Exception as exc:  # noqa: BLE001 - a report bug never stops planning
+        return {"mall_error": f"{type(exc).__name__}: {str(exc)[:120]}"}
 
 
 def _belt_mains(crew) -> list[dict]:
@@ -173,6 +194,7 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
         "bottleneck": neck,
         "mine_upgrades": upgrades,
         "zones": report_of(crew),
+        **mall_view(crew),               # hand_crafted, mall, mall_wanted: construction items by hand or by mall
         "game_minute": round(w.now_tick() / 3600, 1),
         "minutes_left": round(w.minutes_left, 1),
         "milestones_reached": [m["name"] for m in milestones if m["id"] in reached],
