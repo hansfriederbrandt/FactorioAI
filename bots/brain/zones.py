@@ -272,9 +272,51 @@ def kit_for(world):
     kn = getattr(world, "kn", None)
     done = set(getattr(kn, "researched", ()) or ())
     try:
-        return Kit.for_research(done)
+        return cheap_belts(Kit.for_research(done))
     except Exception:  # noqa: BLE001 - names Atlas does not know: the plain red-science kit
         return Kit("assembling-machine-1", "stone-furnace", "inserter", "long-handed-inserter")
+
+
+_PEAK: dict = {}
+
+
+def peak_belt_flow() -> float:
+    """Items a minute the busiest belt of the floorplan carries at FINAL_ERA's rates, eras 1..FINAL_ERA: a bus line
+    (every block's take of one item summed) or a belt inside one block (a stage's output or input)."""
+    if "v" not in _PEAK:
+        from atlas.plan.graph import Kit
+        k = Kit("assembling-machine-2", "steel-furnace", "inserter", "long-handed-inserter")
+        peak = 0.0
+        try:
+            for era in range(1, FINAL_ERA + 1):
+                bus: dict[str, float] = {}
+                for s in segment_specs(era, k):
+                    for i, v in s.bus_in.items():
+                        bus[i] = bus.get(i, 0.0) + float(v)
+                    for st in s.stages:
+                        peak = max([peak, float(st.per_s)] + [float(v) for v in st.inputs.values()])
+                peak = max([peak] + list(bus.values()))
+            _PEAK["v"] = peak * 60.0
+        except Exception:  # noqa: BLE001 - no plan to measure: the research's own (fastest) belts stay
+            _PEAK["v"] = float("inf")
+    return _PEAK["v"]
+
+
+def cheap_belts(kit):
+    """The kit with the cheapest belt tier that carries the floorplan's busiest belt (belts.tier), not the fastest
+    researched one. Run 20261130-224114: once logistics-2 was in, every slot block and bus line was designed in
+    fast belts (a circuit block's kit: 1709 fast belts, each five hand-crafted gears plus a yellow belt) for lines
+    that carry at most 328 a minute through purple science, where a yellow belt carries 900."""
+    import dataclasses
+    from .belts import TIERS, TIER_ROOM
+    names = [t["belt"] for t in TIERS]
+    if kit.belt not in names:
+        return kit
+    need = peak_belt_flow()
+    for t in TIERS[:names.index(kit.belt)]:
+        if need <= TIER_ROOM * t["per_minute"]:
+            return dataclasses.replace(kit, belt=t["belt"], underground=t["ug"])
+    return kit
 
 
 def era_blocks(n: int, kit):

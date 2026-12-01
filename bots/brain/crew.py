@@ -8307,6 +8307,7 @@ class Crew:
                 kit, extra = want, False
                 for item, short in pulls.items():
                     self.from_storage(item, short)
+            self._stored_on_the_way(kit, extra)
         # the kit's own raw plan, from nothing: no gather asks for more than KIT_GATHER_MAX times it (plus what
         # other holds reserve). Run 20261130-103306 asked for 15,919 iron against a design preview of 694
         totals = {k: v + (self.w.inventory.get(k, 0) if extra else 0) for k, v in kit.items()}
@@ -8342,6 +8343,28 @@ class Crew:
                     self.gather(item, n + self.w.inventory.get(item, 0))
             self.w.refresh()
         raise BuildError(f"could not gather everything for {kit}")
+
+    def _stored_on_the_way(self, kit: dict[str, int], extra: bool = False) -> int:
+        """What the kit's hand-crafting would make on the way (the gears of its belts, the cables of its circuits)
+        comes out of storage before it is crafted again. Run 20261130-224114: a build crafted the gears for 1709
+        fast belts, ran out of budget, the next goal's ensure_space left them in storage, and every later kit
+        crafted them anew: 10,000+ gears went into storage, none came out, ~85 of 198 hand-crafting minutes.
+        Returns how many items came out."""
+        try:
+            plan = self.kn.kit_plan(kit, self.w.inventory, extra=extra, supplied=self.ready_items())
+        except Exception:  # noqa: BLE001 - stub knowledge in tests
+            return 0
+        want: dict[str, int] = {}
+        for rec, times in plan.steps:
+            for it, per in self.kn.products(rec).items():
+                if it not in kit and self.stored(it) > 0:
+                    want[it] = want.get(it, 0) + math.ceil(per * times)
+        got = 0
+        for it, n in sorted(want.items()):
+            got += self.from_storage(it, min(n, self.stored(it)))
+        if got:
+            self.log(f"[crew] took {got} crafted parts ({', '.join(sorted(want))}) back out of storage for the kit")
+        return got
 
     # ------------------------------------------------------------ the mall (mall.py)
     def _crafted(self, recipe: str, times: int, crafted: dict | None = None) -> None:
