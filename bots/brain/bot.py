@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "sdk"))
 from arena_sdk import ArenaClient, ArenaError, RealtimeRun, Run  # noqa: E402
 
 from .brain import ScriptedStrategist, report  # noqa: E402
-from .agenda import agenda_of  # noqa: E402
+from .agenda import agenda_of, deduplicate_goals  # noqa: E402
 from .assess import Supervisor  # noqa: E402
 from .crew import DEAD_RUN, Crew  # noqa: E402
 from .fixer import RuleFixer, apply as apply_fixes, situation as fix_situation  # noqa: E402
@@ -231,6 +231,9 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
             if action == "refresh":
                 crew.refresh_world()
             sup.overseer_soon(world.now_tick())
+            queued = deduplicate_goals(queued)
+            if action == "expand":
+                return deduplicate_goals(crew.supply_goals())
             return queued
         if action == "refresh":
             crew.refresh_world()
@@ -245,7 +248,9 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
                 return list(plan.get("goals") or [])
             return crew.supply_goals()                  # the book was planning: try supply instead
         if action == "expand":
-            return crew.supply_goals() + queued
+            # Expand replaces stale construction work: a supply probe may expose the real bottleneck, but aged
+            # copies of the old plan must not remain ahead of that probe.
+            return deduplicate_goals(crew.supply_goals())
         if action == "restart":
             crew.foreman.note(f"stalled for {st['minutes_without_progress']} min; the recovery ladder starts over")
         return queued
@@ -375,6 +380,9 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
             if crew.overseer_plan_tick != plan_seen:    # the overseer replaced the plan: carry on with its
                 plan_seen = crew.overseer_plan_tick
                 goals = crew.plan_queue
+            goals = deduplicate_goals(goals)
+            crew.urgent[:] = deduplicate_goals(getattr(crew, "urgent", []))
+            crew.closeout_queue[:] = deduplicate_goals(getattr(crew, "closeout_queue", []))
             # the supervisor's fixes, then the close-out (the planned trip back before the next tier), then the
             # plan; but the plan never waits more than upkeep.PLAN_STARVE_MIN behind the other two (aging)
             goal, source, waited = upkeep.next_goal(crew, goals, world.now_tick())
@@ -408,6 +416,20 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
             if held is not None:                        # its item's factories already starve: not a failure either
                 results.append({"goal": goal, "ok": False, "game_minutes": 0, "result": held[:400]})
                 tel.event("gate", goal=_short(goal), why=held[:200])
+                continue
+            try:
+                repeated = agenda_of(crew).repeat_attempt(crew, goal)
+            except Exception as exc:  # noqa: BLE001 - a bug in the check never stops the run
+                repeated, _ = None, crew.log(f"[bot] repeat-attempt check failed: {str(exc)[:120]}")
+            if repeated is not None:
+                target = repr(same_target(goal))
+                for q in (goals, crew.urgent, crew.closeout_queue):
+                    removed = [g for g in q if repr(same_target(g)) == target]
+                    q[:] = [g for g in q if repr(same_target(g)) != target]
+                    for g in removed:
+                        tel.event("dropped", goal=_short(g), why=repeated[:200], where="repeat budget")
+                        log(f"[bot] {_short(g)} dropped: {repeated}")
+                results.append({"goal": goal, "ok": False, "game_minutes": 0, "result": repeated[:400]})
                 continue
             try:                                        # a move ordered for a cause that is gone by now
                 stale = crew.stale_replace(goal)

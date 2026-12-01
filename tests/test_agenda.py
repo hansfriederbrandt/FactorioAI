@@ -1,7 +1,7 @@
 """The shared agenda (docs/hybrid-plan.md, section 3) and the upkeep lane (section 4): each test is one fight or
 stall seen in run 20261125-214645."""
 from brain import upkeep
-from brain.agenda import HOLD_DROPPED_MIN, agenda_of
+from brain.agenda import HOLD_DROPPED_MIN, REPEAT_GOAL_LIMIT, agenda_of, deduplicate_goals
 from brain.modules import Site
 from brain.overseer import apply_orders
 from test_upkeep_outposts import _crew as _base_crew
@@ -16,6 +16,18 @@ def _crew():
     return crew, w, minute
 
 OUTPOST = {"do": "build", "module": "outpost", "resource": "iron-ore", "count": 4, "near_base": True}
+
+
+def test_identical_goals_are_deduplicated_and_start_attempts_are_bounded():
+    crew, w, minute = _crew()
+    goal = {"do": "connect", "site": 9}
+    assert deduplicate_goals([goal, dict(goal), {"do": "connect", "site": 10}]) == [
+        goal, {"do": "connect", "site": 10}]
+    ag = agenda_of(crew)
+    for _ in range(REPEAT_GOAL_LIMIT):
+        assert ag.repeat_attempt(crew, goal) is None
+    held = ag.repeat_attempt(crew, goal)
+    assert held is not None and "bounded" in held
 
 
 def test_triage_cannot_requeue_what_the_overseer_dropped():

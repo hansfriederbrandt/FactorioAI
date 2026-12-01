@@ -32,6 +32,7 @@ FAIL_NEAR = 40.0               # ...until a site is built or removed within thes
 FAIL_HOLD_MIN = 60.0           # ...or these game minutes pass; then it gets one more try
 NEVER_HELD = ("wait", "feed", "act", None)   # fuel by hand changes minute to minute; "act" goals all share one target
 REASON_CHARS = 120             # a reason is compared on its first characters (the rest lists alternatives tried)
+REPEAT_GOAL_LIMIT = 3                      # identical targets may start this many times before being held
 UNKNOWN_RELINKS = 2            # relinks of one port that found "no measurable cause" before it gets a second trunk
 
 
@@ -52,6 +53,27 @@ def now_of(crew) -> float:
             return float(crew.w.now_tick()) / 3600
         except Exception:  # noqa: BLE001
             return 0.0
+
+
+def goal_key(goal: dict) -> str:
+    """A stable key for one queued job, excluding transient planner/reflex tags."""
+    if not isinstance(goal, dict):
+        return repr(goal)
+    return repr(sorted((k, str(v)) for k, v in goal.items() if k not in ("reflex",)))
+
+
+def deduplicate_goals(queue: list) -> list:
+    """Keep one copy of an identical goal in a queue."""
+    out, seen = [], set()
+    for goal in queue or []:
+        if not isinstance(goal, dict):
+            continue
+        key = goal_key(goal)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(goal)
+    return out
 
 
 def who_of(goal: dict, default: str = "plan") -> str:
@@ -140,6 +162,22 @@ class Agenda:
         self._book("fails").pop(t, None)          # it works now: its old failures say nothing any more
         self._book("stuck").pop(t, None)
         self.record(minute, who_of(goal), "done", goal)
+
+    def repeat_attempt(self, crew, goal: dict) -> str | None:
+        """Bound repeated starts of the same target; the fourth request is held instead of starving the queue."""
+        if not isinstance(goal, dict) or goal.get("do") in NEVER_HELD:
+            return None
+        key = repr(_target(goal))
+        now = now_of(crew)
+        attempts = self._book("attempts")
+        record = attempts.setdefault(key, {"minute": now, "count": 0})
+        record["count"] += 1
+        if record["count"] > REPEAT_GOAL_LIMIT:
+            why = (f"started {record['count']}x; bounded at {REPEAT_GOAL_LIMIT}; demote this target "
+                   "and repair an alternate supply or replacement")
+            self.record(now, "agenda", "repeat-held", goal, why)
+            return why
+        return None
 
     # ------------------------------------------------------------------ failures that repeat
     def note_failed(self, crew, goal: dict, msg) -> str | None:

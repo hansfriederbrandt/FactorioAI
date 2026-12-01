@@ -2817,6 +2817,15 @@ class Crew:
             sized = [g for g in (supply_goal(self, item, gap) for item, gap in shortfalls(self)) if g]
             if sized:
                 return sized[:2]
+        from .upkeep import depleted_fix, mine_depleted
+        depleted = []
+        for site in self.base.sites:
+            if site.kind in ("electric_mine", "burner_mine") and mine_depleted(site):
+                fix = depleted_fix(self, site)
+                if fix not in depleted:
+                    depleted.append(fix)
+        if depleted:
+            return depleted[:2]
         rate = lambda p: self.w.rate(p) or 0.0
         scarce = min(("iron-plate", "copper-plate"), key=rate)
         ore = PLATES[scarce]
@@ -2931,7 +2940,7 @@ class Crew:
 
     def burner_drills(self, resource: str | None = None) -> int:
         return sum(int(s.params.get("count", 0)) for s in self.base.of("burner_mine")
-                   if resource is None or s.params.get("resource") == resource)
+                   if not _depleted(s) and (resource is None or s.params.get("resource") == resource))
 
     def blocker(self) -> dict | None:
         """The next tier of the base that everything after it waits on (power, labs, the research that
