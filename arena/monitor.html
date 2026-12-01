@@ -310,7 +310,7 @@ td.a { font-family: var(--f-mono); overflow-wrap: anywhere; }
     <section class="agent ovcard"><h2>Overseer <small id="ovMeta"></small></h2>
       <div class="who">every few game minutes a deep-thinking model reads everything the bot knows and gives orders that run before anything else</div>
       <div class="ovgrid">
-        <div><div id="ovState"></div><div id="ovLatest"><div class="empty">No overseer in this run (it is on with --strategist openai).</div></div></div>
+        <div><div id="ovState"></div><div id="ovLatest"><div class="empty">Waiting for live overseer status.</div></div></div>
         <div><div class="muted" style="font-size:12px">Spend against its cap</div><div class="meter"><i id="ovSpend" class="llm"></i></div>
           <div class="muted" style="font-size:12px;margin-top:10px">Standing guidance for the planners</div><div class="doctrine" id="ovGuide" style="margin-top:4px">–</div>
           <div class="muted" style="font-size:12px;margin-top:10px">Forbidden for now</div><div class="chips" id="ovForbid" style="margin-top:4px"></div></div>
@@ -815,6 +815,9 @@ function renderOverseer(live) {
   if (last) $("ovLatest").innerHTML = `<div class="ovquote">${esc(last.assessment)}</div>
       <div class="muted" style="font-size:12px">minute ${last.minute}${last.seconds ? " · thought for " + last.seconds + " s" : ""} · orders</div>
       <ol class="orders">${(last.changes || []).map(c => `<li class="${hard(c) ? "hard" : ""}">${esc(c)}</li>`).join("") || "<li>no change: all is well</li>"}</ol>`;
+  else if (ov.thinking) $("ovLatest").innerHTML = '<div class="empty">The overseer is reading the base now.</div>';
+  else if (ov.model || ov.name || ov.next_minute != null) $("ovLatest").innerHTML = '<div class="empty">Waiting for the first overseer look.</div>';
+  else $("ovLatest").innerHTML = '<div class="empty">No overseer in this run (it is on with --strategist openai).</div>';
   $("ovGuide").textContent = (ov.guidance && ov.guidance.text) || "–";
   $("ovForbid").innerHTML = (ov.forbidden || []).map(f => `<span class="ov" title="${esc(f.why || "")}">${esc(Object.entries(f.match || {}).map(([k, v]) => `${k}=${v}`).join(" "))}</span>`).join("") || '<span>nothing</span>';
   $("ovNotes").innerHTML = notes.slice(0, -1).reverse().map(n => `<div class="card"><div class="h"><span>minute ${n.minute}</span><span>${(n.changes || []).length} orders</span></div>${esc(n.assessment || "")}</div>`).join("");

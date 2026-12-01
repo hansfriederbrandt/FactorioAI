@@ -39,6 +39,9 @@ def test_monitor_reads_a_run_folder(tmp_path):
 
 def test_monitor_upgrade_render_preserves_details_and_drafts():
     html = (Path(__file__).resolve().parents[1] / "arena" / "monitor.html").read_text(encoding="utf-8")
+    assert "Waiting for live overseer status." in html
+    assert "Waiting for the first overseer look." in html
+    assert "The overseer is reading the base now." in html
     assert 'details[data-upgrade-detail][open]' in html
     assert 'data-upgrade-detail="${esc(a.id)}"' in html
     assert 'openDetails.has(detail.dataset.upgradeDetail)' in html

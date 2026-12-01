@@ -42,7 +42,16 @@ To start the hosted bot run with a fixed game duration and watchdog interval:
 python .\start_bot.py --game-minutes 90 --watchdog-check-minutes 10
 ```
 
-To run with the scripted strategist instead of an AI strategist:
+To enable or disable both brain AI roles:
+
+```powershell
+python .\start_bot.py --ai
+python .\start_bot.py --no-ai
+```
+
+`--ai` (the default) enables the Copilot strategist and overseer. `--no-ai` uses the scripted strategist and disables the overseer.
+
+To run with the scripted strategist instead of an AI strategist using the dedicated launcher:
 
 ```powershell
 python .\start_bot_no_ai.py --game-minutes 90 --watchdog-check-minutes 10

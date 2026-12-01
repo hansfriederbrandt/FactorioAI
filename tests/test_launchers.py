@@ -15,20 +15,58 @@ def test_brain_launcher_arguments_preserve_run_configuration():
         "--game-length-minutes", "90",
         "--watchdog-interval-minutes", "10",
         "--model", "fusion",
+        "--overseer-model", "claude-opus-5-5",
         "--specwaittime", "0",
         "--gamespeed", "3.5",
     ])
 
     assert args.game_minutes == 90
     assert args.watchdog_check_minutes == 10
+    assert args.overseer_model == "claude-opus-5-5"
     assert args.specwaittime == 0
     assert args.gamespeed == 3.5
-    command = start_bot.run_arguments(args.game_minutes, args.model, args.specwaittime, args.gamespeed)
+    command = start_bot.run_arguments(
+        args.game_minutes,
+        args.model,
+        args.specwaittime,
+        args.gamespeed,
+        args.ai,
+        args.overseer_model,
+    )
     assert command[command.index("--task") + 1] == "freeplay-open"
     assert command[command.index("--model") + 1] == "fusion"
     assert command[command.index("--game-minutes") + 1] == "90"
     assert command[command.index("--watch") + 1] == "0"
     assert command[command.index("--clock-speed") + 1] == "3.5"
+    assert command[command.index("--overseer-model") + 1] == "claude-opus-5-5"
+
+
+def test_brain_launcher_ai_switch_controls_strategist_and_overseer():
+    ai_args = start_bot.build_parser().parse_args(["--ai"])
+    ai_command = start_bot.run_arguments(
+        ai_args.game_minutes,
+        ai_args.model,
+        ai_args.specwaittime,
+        ai_args.gamespeed,
+        ai_args.ai,
+        ai_args.overseer_model,
+    )
+    assert ai_command[ai_command.index("--strategist") + 1] == "openai"
+    assert ai_command[ai_command.index("--provider") + 1] == "copilot"
+    assert ai_command[ai_command.index("--overseer-effort") + 1] == "medium"
+    assert ai_command[ai_command.index("--overseer-model") + 1] == "mai-code-2-flash"
+
+    no_ai_args = start_bot.build_parser().parse_args(["--no-ai"])
+    no_ai_command = start_bot.run_arguments(
+        no_ai_args.game_minutes,
+        no_ai_args.model,
+        no_ai_args.specwaittime,
+        no_ai_args.gamespeed,
+        no_ai_args.ai,
+    )
+    assert no_ai_command[no_ai_command.index("--strategist") + 1] == "scripted"
+    assert "--no-overseer" in no_ai_command
+    assert "--provider" not in no_ai_command
 
 
 def test_atlas_launcher_uses_atlas_and_accepts_game_length_alias():

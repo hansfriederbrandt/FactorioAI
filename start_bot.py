@@ -5,6 +5,8 @@
 #   --game-minutes MINUTES / --game-length-minutes (default 60; range 1-10080)
 #   --watchdog-check-minutes MINUTES / --watchdog-interval-minutes (default 20; range 1-1440)
 #   --model MODEL (default mai-code-2-flash)
+#   --overseer-model MODEL (default mai-code-2-flash)
+#   --ai / --no-ai (AI strategist and overseer; default --ai)
 from __future__ import annotations
 
 import argparse
@@ -88,6 +90,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MODEL,
         help=f"Copilot model for the brain (default: {DEFAULT_MODEL})",
     )
+    parser.add_argument(
+        "--overseer-model",
+        default=DEFAULT_MODEL,
+        help=f"Copilot model for the overseer (default: {DEFAULT_MODEL})",
+    )
+    parser.add_argument(
+        "--ai",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="enable the AI strategist and overseer (use --no-ai for the scripted strategist with no overseer)",
+    )
     return parser
 
 
@@ -96,21 +109,34 @@ def run_arguments(
     model: str = DEFAULT_MODEL,
     specwaittime: int = SPECTATOR_WAIT_SECONDS,
     gamespeed: float = CLOCK_SPEED,
+    ai: bool = True,
+    overseer_model: str = DEFAULT_MODEL,
 ) -> list[str]:
-    return [
+    command = [
         "-m", "arena.cli", "local-run",
         "--backend", "factorio",
         "--task", TASK,
         "--clock-speed", format(gamespeed, "g"),
         "--bot", "brain",
-        "--strategist", "openai",
-        "--provider", "copilot",
-        "--model", model,
-        "--overseer-effort", "none",
         "--watch", str(specwaittime),
         "--game-minutes", format(game_minutes, "g"),
         "--monitor", str(MONITOR_PORT),
     ]
+    if ai:
+        command.extend([
+            "--strategist", "openai",
+            "--provider", "copilot",
+            "--model", model,
+            "--overseer-effort", "medium",
+        ])
+        if overseer_model:
+            command.extend(["--overseer-model", overseer_model])
+    else:
+        command.extend([
+            "--strategist", "scripted",
+            "--no-overseer",
+        ])
+    return command
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -120,7 +146,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Starting the Factorio server and bot; waiting up to {args.specwaittime} seconds for a spectator.")
     print(f"Game speed: {args.gamespeed:g}x")
     print(f"Game length: {args.game_minutes:g} game minutes")
-    print(f"Brain model: {args.model}")
+    if args.ai:
+        print(f"Brain AI: strategist {args.model}, overseer medium")
+        print(f"Overseer model: {args.overseer_model}")
+    else:
+        print("Brain AI: strategist and overseer disabled")
     print(f"Watchdog review interval: {args.watchdog_check_minutes} minutes")
     print("Connect in Factorio 2.1.24: Multiplayer > Connect > 127.0.0.1:34300")
     print("In game, enter /cam on in chat to spectate.")
@@ -134,7 +164,14 @@ def main(argv: list[str] | None = None) -> int:
     monitor_url = f"http://127.0.0.1:{MONITOR_PORT}"
     process = make_run_process(
         executable,
-        run_arguments(args.game_minutes, args.model, args.specwaittime, args.gamespeed),
+        run_arguments(
+            args.game_minutes,
+            args.model,
+            args.specwaittime,
+            args.gamespeed,
+            args.ai,
+            args.overseer_model,
+        ),
     )
     try:
         wait_for_monitor(process, monitor_url)
