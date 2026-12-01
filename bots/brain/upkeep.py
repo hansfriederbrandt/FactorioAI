@@ -34,7 +34,9 @@ FRONTIER_MODULES = {"pumpjack", "workshop", "silo", "factory", "research_station
 NEUTRAL_KINDS = {"poles", "storage"}           # nothing to sustain
 # frontier aging: the plan never waits longer than this behind fixes and the close-out (see next_goal)
 PLAN_STARVE_MIN = 8.0          # progress first: upkeep gets a few minutes, then the plan goes (was 20)
-QUICK_FIX_DOS = ("feed", "connect")            # rule-floor fuel/power fixes (seconds each): still before an aged goal
+OVERSEER_HOLD_MIN = 30.0       # the overseer's orders hold the plan back this long before aging lets it through
+AGED_PROTECT_MAX_MIN = 20.0    # an aged goal is safe from site-level pauses this long only (overseer.PROTECT_MAX_MIN)
+QUICK_FIX_DOS = ("feed", "connect")          # rule-floor fuel/power fixes (seconds each): still before an aged goal
 NO_RESET_DOS = ("wait", "research")            # plan goals that take no crew time: they do not end the wait
 # plan goals of a minute or less: they neither end the wait nor take an aged turn (run 20261125-214645: 5 of 11
 # aged turns went to feeds, removes and links, and the plan's real next build waited 13 minutes each time)
@@ -65,6 +67,24 @@ def _half(site, n: int) -> bool:
     return total > 0 and n >= max(1, total // 2)
 
 
+def _now(crew) -> float | None:
+    try:
+        return float(crew._minute())
+    except Exception:  # noqa: BLE001 - stub crews in tests: judged by the last look
+        return None
+
+
+def _hand_or_courier_fed(site, pt: dict) -> bool:
+    """Can this input come without a belt: the courier fills the site's workshop cells, or the port ends in a chest
+    the crew can fill by hand (Crew.from_factory)?"""
+    return any(not c.get("retired") for c in (getattr(site, "cells", None) or [])) or bool(pt.get("chest"))
+
+
+def _producing(crew, site) -> bool:
+    from .triage import produced_recently
+    return produced_recently(site, _now(crew))
+
+
 def needs(crew, site) -> list[dict]:
     """What keeps a site from running on its own: [{kind, why, fix}]. kind: hands (a person must keep doing
     it), broken (it should run but does not), courier (hands on purpose: the workshop)."""
@@ -89,9 +109,19 @@ def needs(crew, site) -> list[dict]:
         due = site in (crew.retrofit_due() if hasattr(crew, "retrofit_due") else [])
         out.append({"kind": "hands", "why": "fuelled by hand",
                     "fix": {"do": "link"} if due else None})
+    carried = []                                      # unbelted inputs the courier or hands bring while it produces
     for pt in site.params.get("ports", []):
         if pt.get("item") and not pt.get("fed"):
+            if _hand_or_courier_fed(site, pt) and _producing(crew, site):
+                carried.append(pt["item"])
+                continue
             out.append({"kind": "broken", "why": f"its {pt['item']} input is not belted", "fix": {"do": "link"}})
+    if carried:
+        # health by output (run 20261124-1208: the only blue producer, courier-fed, was removed as "broken" at its
+        # peak because its ports had no belts): a site that makes something is not broken for how it is fed
+        from .triage import makes_text
+        out.append({"kind": "courier", "why": f"{', '.join(sorted(set(carried)))} carried in by courier or hand "
+                    f"(no belt) and {makes_text(site, _now(crew))} lately: not broken", "fix": None})
     if site.electric and _half(site, _bad(site, "no_power")):
         out.append({"kind": "broken", "why": "no power", "fix": {"do": "connect", "site": site.id}})
     if site.kind == "labs" and not site.params.get("station") and not site.params.get("bus_fed"):
@@ -412,6 +442,12 @@ def prerequisite_goals(crew) -> list[dict]:
     kn = crew.kn
     if "engine" not in (getattr(kn, "researched", None) or set()):
         return []
+    try:                                  # never a factory whose chain still waits on research: its build would
+        from .modules import MODULES      # research first and block the crew (Factory.locked)
+        if MODULES["factory"].locked(kn, "engine-unit"):
+            return field_goals(crew)
+    except Exception:  # noqa: BLE001 - stub crews in tests
+        pass
     made = any(s.params.get("item") == "engine-unit" for s in crew.base.sites)
     try:
         made = made or any("engine-unit" in (c.get("item_out") or {}) for _, c in crew.cells())
@@ -453,6 +489,61 @@ def field_goals(crew) -> list[dict]:
     return out
 
 
+ORE_LOW_MIN = 60.0             # game minutes of ore left under which an outpost goes ahead even while science starves
+OUTPOST_ORES = ("iron-ore", "copper-ore", "coal", "stone")
+
+
+def science_short(crew) -> tuple[str, str] | None:
+    """The short stage of the science chain research waits on now (overseer.bottleneck_chain: from the packs the
+    current tech costs down to the deepest short input), as (item, why), or None when science is fed."""
+    try:
+        from .overseer import bottleneck_chain
+        b = bottleneck_chain(crew)
+    except Exception:  # noqa: BLE001 - stub crews, a world not read yet: nothing known to be short
+        return None
+    for p in b.get("packs") or []:
+        deepest = next((c for c in reversed(p.get("chain") or []) if c.get("short")), None)
+        if deepest is not None:
+            return deepest["item"], str(deepest["short"])
+    return None
+
+
+def _outpost_goal(g: dict) -> bool:
+    """An outpost or a dense field (or the scouting for one): a long trip away from the base."""
+    return g.get("module") == "outpost" or (g.get("do") == "scout" and g.get("resource") in OUTPOST_ORES)
+
+
+def hold_outposts(crew, goals: list[dict]) -> tuple[list[dict], list[tuple[dict, str]]]:
+    """The close-out's outposts and fields (ahead_goals, field_goals) wait while research is starved by a short
+    stage of the current science chain: an outpost takes the crew away for many minutes and adds ore nobody is
+    short of, while the short stage keeps the labs idle. One goes ahead anyway when its ore has under ORE_LOW_MIN
+    game minutes left (outposts.outlook) or that ore (or its plate) is itself the short stage. Returns (goals kept, [(goal
+    waiting, why)]). Run 4f7178: blue science blocks queued and dropped while close-out outposts ran."""
+    if not any(_outpost_goal(g) for g in goals):
+        return goals, []
+    short = science_short(crew)
+    if short is None:
+        return goals, []
+    item, why = short
+    try:
+        from .outposts import outlook
+        look = outlook(crew)
+    except Exception:  # noqa: BLE001 - stub crews: no ore numbers, nothing known to run low
+        look = {}
+    from .overseer import ORE_ITEM
+    keep, wait = [], []
+    for g in goals:
+        r = g.get("resource")
+        left = (look.get(r) or {}).get("minutes_left") if r else None
+        mine_short = r is not None and item in (r, ORE_ITEM.get(r))     # its ore or plate is the short stage
+        if not _outpost_goal(g) or mine_short or (left is not None and left < ORE_LOW_MIN):
+            keep.append(g)
+            continue
+        wait.append((g, (f"science is short at {why[:100]}; {r or 'its ore'} has "
+                         f"{'unknown' if left is None else left} game min left: the outpost waits")[:200]))
+    return keep, wait
+
+
 def closeout(crew, why: str) -> list[dict]:
     """The planned trip back before the next tier: the fixes for what this tier no longer accepts and what is
     broken, then headroom. Goals carry a reflex tag (stripped before they run) so the log says why."""
@@ -471,7 +562,21 @@ def closeout(crew, why: str) -> list[dict]:
         goals.append(fix)
     # progress first: what the next tier needs (prerequisites) before headroom; faster machines and growth are the
     # planners' call, not upkeep's (run 20261121-140755: a close-out upgrade spent 10 minutes on bricks and failed)
-    for g in prerequisite_goals(crew) + headroom_goals(crew) + ahead_goals(crew):
+    # the fields (prerequisite_goals) and the next patch (ahead_goals) wait while science starves at a short stage;
+    # headroom's supply builds answer a measured gap and never wait
+    pre, ahead = prerequisite_goals(crew), ahead_goals(crew)
+    kept, waiting = hold_outposts(crew, pre + ahead)
+    live = {id(g) for g in kept}
+    extra = [g for g in pre if id(g) in live] + headroom_goals(crew) + [g for g in ahead if id(g) in live]
+    if waiting:                                       # said to every decider: any of them may still order it
+        try:
+            from .agenda import agenda_of, now_of
+            ag = agenda_of(crew)
+            for g, w_why in waiting:
+                ag.record(now_of(crew), "close-out", "waits", g, w_why)
+        except Exception:  # noqa: BLE001 - stub crews
+            pass
+    for g in extra:
         key = json.dumps(g, sort_keys=True)
         if key not in seen:
             seen.add(key)
@@ -536,7 +641,15 @@ def may_interrupt(crew, alert_keys) -> bool:
         return True
     if any(str(k).startswith(BASE_WIDE) for k in alert_keys):
         return True
-    if cur.get("aged") or is_frontier(cur.get("goal")):
+    # an aged goal's protection lapses after AGED_PROTECT_MAX_MIN, as the overseer's does (PROTECT_MAX_MIN); past
+    # it the goal is paused like any other (and Crew._hard_capped ends it at GOAL_HARD_CAP_MIN whatever happens)
+    aged = bool(cur.get("aged"))
+    if aged and cur.get("tick") is not None:
+        try:
+            aged = crew._minute() - float(cur["tick"]) / 3600 < AGED_PROTECT_MAX_MIN
+        except Exception:  # noqa: BLE001 - stub crews: protected as before
+            pass
+    if aged or is_frontier(cur.get("goal")):
         return False
     last = crew.__dict__.get("last_interrupt", -1e9)
     return crew._minute() - last >= INTERRUPT_GAP_MIN
@@ -569,7 +682,12 @@ def next_goal(crew, goals: list[dict], now: float) -> tuple[dict, str, float]:
     if crew.urgent or crew.closeout_queue:
         if real and getattr(crew, "plan_starved_since", None) is None:
             crew.plan_starved_since = now
-        if real and waited >= PLAN_STARVE_MIN:
+        # the overseer's own orders are not aged out by the plan it put them in front of: they go first up to
+        # OVERSEER_HOLD_MIN (run 20261130-150303: it paused the AMP-2 research goal for its gear-block rebuild,
+        # and aging put the paused goal straight back in front, building the blue chain while red and green
+        # stood dead for 25 more minutes)
+        held = any(str(g.get("reflex", "")).startswith("overseer:") for g in crew.urgent)
+        if real and waited >= (OVERSEER_HOLD_MIN if held else PLAN_STARVE_MIN):
             quick = next((i for i, g in enumerate(crew.urgent) if str(g.get("reflex", "")).startswith("rules:")
                           and g.get("do") in QUICK_FIX_DOS), None)
             if quick is not None:

@@ -34,6 +34,12 @@ VEC = {"north": (0, -1), "east": (1, 0), "south": (0, 1), "west": (-1, 0)}
 INSERTERS = ("burner-inserter", "inserter", "long-handed-inserter", "fast-inserter", "filter-inserter",
              "stack-inserter", "stack-filter-inserter", "bulk-inserter")
 Tile = tuple[int, int]
+FAMILIES = ("transport-belt", "underground-belt", "splitter")
+
+
+def family(name: str) -> str:
+    """A belt, underground or splitter of any tier is the same piece for 'is it standing'."""
+    return next((f for f in FAMILIES if name.endswith(f)), name)
 
 
 def _tile(p) -> Tile:
@@ -97,6 +103,55 @@ def _look(crew, tiles: list[Tile]) -> list[dict]:
     d = crew.w.observe(r, x=(min(xs) + max(xs)) / 2 + 0.5, y=(min(ys) + max(ys)) / 2 + 0.5,
                        include=["entities", "obstacles"], belts=True)
     return d.get("entities") or []
+
+
+def look_all(crew, tiles) -> list[dict]:
+    """Look at every tile in pieces small enough for the game's observe radius."""
+    tiles = sorted({(math.floor(t[0]), math.floor(t[1])) for t in tiles})
+    if not tiles:
+        return []
+    probe = crew.w.observe(64, x=tiles[0][0] + 0.5, y=tiles[0][1] + 0.5,
+                           include=["entities"], belts=True)
+    reach = int(probe.get("radius") or 20)
+    side = max(4, int((reach - 2) * 1.4))
+    cells: dict[tuple[int, int], list[Tile]] = {}
+    for t in tiles:
+        cells.setdefault((t[0] // side, t[1] // side), []).append(t)
+    found: dict[tuple, dict] = {}
+
+    def look(chunk: list[Tile]) -> None:
+        xs, ys = [t[0] for t in chunk], [t[1] for t in chunk]
+        cx, cy = (min(xs) + max(xs) + 1) / 2, (min(ys) + max(ys) + 1) / 2
+        d = crew.w.observe(reach, x=cx, y=cy, include=["entities"], belts=True)
+        if d.get("entities_truncated"):
+            if len(chunk) <= 1:
+                raise BuildError("a look at one tile was truncated")
+            axis = 0 if max(xs) - min(xs) >= max(ys) - min(ys) else 1
+            ordered = sorted(chunk, key=lambda t: t[axis])
+            look(ordered[:len(ordered) // 2])
+            look(ordered[len(ordered) // 2:])
+            return
+        for e in d.get("entities") or []:
+            if "x" in e and "y" in e:
+                found[(e["name"], round(float(e["x"]) * 2) / 2,
+                       round(float(e["y"]) * 2) / 2)] = e
+
+    for chunk in cells.values():
+        look(chunk)
+    return list(found.values())
+
+
+def _standing(crew, g: dict) -> bool:
+    """The planned piece is already on its tile: an audit or old look was wrong."""
+    try:
+        ents = look_all(crew, [_tile((g["x"], g["y"]))])
+    except Exception:  # noqa: BLE001 - cannot tell: place it as before
+        return False
+    fam = family(g["name"])
+    return any(family(e["name"]) == fam
+               and abs(float(e["x"]) - g["x"]) <= 0.5
+               and abs(float(e["y"]) - g["y"]) <= 0.5
+               for e in ents if "name" in e and "x" in e and "y" in e)
 
 
 def holes(w, site, entities: list[dict]) -> list[dict]:
@@ -254,7 +309,7 @@ def audit(crew, force: bool = False) -> list[str]:
             continue
         tiles = [t for t, _ in _site_belts(site)] + _feed_ends(site)
         try:
-            found = holes(crew.w, site, _look(crew, tiles))
+            found = holes(crew.w, site, look_all(crew, tiles))
         except Exception:  # noqa: BLE001 - out of observe range, a stub world: no verdict, again next audit
             continue
         seen_at[site.id] = now
@@ -298,6 +353,15 @@ def repair(crew, site) -> tuple[int, list[str]]:
     todo = pending(site)
     if not todo:
         return 0, []
+    standing = [g for g in todo if not g.get("placed") and _standing(crew, g)]
+    for g in standing:
+        site.params["gaps"].remove(g)
+    todo = [g for g in todo if g not in standing]
+    done = len(standing)
+    if not todo:
+        if not site.params.get("gaps"):
+            site.params.pop("gaps", None)
+        return done, []
     w = crew.w
     need: dict[str, int] = {}
     for g in todo:
@@ -306,8 +370,12 @@ def repair(crew, site) -> tuple[int, list[str]]:
     if need:
         crew.unlock_items(list(need))
         crew.make(need, extra=True)
-    done, left = 0, []
+    left = []
     for g in sorted(todo, key=lambda g: math.dist((g["x"], g["y"]), w.pos)):
+        if not g.get("placed") and _standing(crew, g):
+            site.params["gaps"].remove(g)
+            done += 1
+            continue
         name, x, y, d = g["name"], float(g["x"]), float(g["y"]), g.get("dir") or "north"
         try:
             if not g.get("placed"):

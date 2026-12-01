@@ -445,6 +445,7 @@ def test_sulfur_draws_on_the_plastic_refinerys_spare_gas():
     kn = _kn()
     kn.unlocked.discard("advanced-oil-processing")          # as in the run: basic oil processing only
     w, base = FakeWorld(kn), PumpBase()
+    w.well_amount = {(40, -41): 300000, (44, -41): 300000}  # two "100%" wells: 600 crude a minute each
     ws = Workshop()
     d1 = ws._design(w, base, {"item": "plastic-bar", "per_minute": 30})
     dist = d1["district"]

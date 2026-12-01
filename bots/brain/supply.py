@@ -94,7 +94,8 @@ NEAR_FIELD_LEAST = 4            # drills of a near-base dense field at least (~1
                                 # 8 drills and a 13-furnace column for 33 iron/min at minute 49 took 19 minutes
 NEAR_FIELD_MOST = 16            # and at most: one 24-furnace column smelts what 15 drills mine (stone furnaces)
 SMALL_MINE = 6                  # an electric mine of this many drills or fewer is replaced by a field on a full patch
-                                # (rows built before fields were possible are 6 drills: supply.MIN_UNITS)
+                                # by the rule floor; bigger rows are the deciders' call (mine_upgrades shows them
+                                # every row a field would beat: a swap stops that mine's output while it is rebuilt)
 FIELD_RETRY_MIN = 30.0          # game minutes of mine rows after a near field failed to build
 CLEAR_RETRY_MIN = 60.0         # game minutes before another small mine is cleared for a field after one failed
 
@@ -123,12 +124,48 @@ def near_field(crew, resource: str, want: float, into: str, cleared: bool = Fals
 
 
 def small_mines(crew, resource: str) -> list:
-    """Electric mines of a few drills on this ore, smallest and oldest first: what a dense field replaces once the
-    patch near the base has no room left (the old drills and their furnaces come down first, see Crew replace
-    with clear_first)."""
-    return sorted((s for s in crew.base.of("electric_mine") if s.params.get("resource") == resource
-                   and int(s.params.get("count") or 0) <= SMALL_MINE),
-                  key=lambda s: (int(s.params.get("count") or 0), s.id))
+    """The opening's mines on this ore, smallest and oldest first: what a dense field replaces once the patch near
+    the base has no room left (the old drills and their furnaces come down first, see Crew replace with
+    clear_first): burner drill-and-furnace pairs, then electric rows of up to SMALL_MINE drills."""
+    mines = [s for s in crew.base.of("burner_mine") if s.params.get("resource") == resource] + \
+        [s for s in crew.base.of("electric_mine") if s.params.get("resource") == resource
+         and int(s.params.get("count") or 0) <= SMALL_MINE]
+    return sorted(mines, key=lambda s: (s.kind != "burner_mine", int(s.params.get("count") or 0), s.id))
+
+
+FIELD_TILES_PER_DRILL = 11      # ore tiles a dense field uses per drill (pairs 3 apart round one belt, pitch 7)
+UPGRADE_GAIN = 1.5              # a field worth suggesting holds this many times the drills on the mine's ground
+
+
+def mine_upgrades(crew) -> list[dict]:
+    """The opening's mines a dense field on the same ground would beat, for the deciders: each burner pair or
+    electric row with its drills, a rough count of the field's drills on the ore its buildings stand on and
+    around, and the order that does it (the old mine comes down first, then the field takes the ground). The
+    deciders choose when: a swap costs that mine's output while it is rebuilt. Run 20261130-103306: the 1:1
+    drill-and-furnace rows of the opening stood all game, and nobody was shown what they cost."""
+    w = crew.w
+    out = []
+    for s in list(crew.base.of("burner_mine")) + list(crew.base.of("electric_mine")):
+        r = s.params.get("resource")
+        if r not in FIELD_ORES or not s.entities:
+            continue
+        into = s.params.get("into") or ("chest" if r == "coal" else "furnace")
+        field = near_field(crew, r, 0.0, "chest" if into == "chest" else "furnace", cleared=True)
+        if field is None:
+            continue
+        xs = [e[1] for e in s.entities]
+        ys = [e[2] for e in s.entities]
+        box = (math.floor(min(xs)) - 3, math.floor(min(ys)) - 3, math.ceil(max(xs)) + 3, math.ceil(max(ys)) + 3)
+        ore = sum(1 for t in (getattr(w, "resources", None) or {}).get(r, ())
+                  if box[0] <= t[0] <= box[2] and box[1] <= t[1] <= box[3])
+        drills = sum(1 for e in s.entities if "mining-drill" in e[0])
+        est = min(NEAR_FIELD_MOST, ore // FIELD_TILES_PER_DRILL)
+        if drills <= 0 or est < max(NEAR_FIELD_LEAST, UPGRADE_GAIN * drills):
+            continue
+        out.append({"site": s.id, "kind": s.kind, "resource": r, "drills": drills, "field_drills_about": est,
+                    "order": {"do": "replace", "site": s.id, "clear_first": True,
+                              "with": {**field, "count": est}}})
+    return sorted(out, key=lambda u: -(u["field_drills_about"] - u["drills"]))
 
 
 def mining_options(crew, resource: str, want: float, into: str) -> list[dict]:

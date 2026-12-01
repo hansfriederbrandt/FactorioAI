@@ -19,6 +19,15 @@ import pytest
 
 from test_zones import FIXTURE, KN, bus_crew, fresh_zones, zones_on  # noqa: F401 - zones_on: autouse fixture
 
+
+@pytest.fixture(autouse=True)
+def _clean_factory_zone_attachment():
+    from brain.modules import MODULES
+    old = MODULES["factory"].zones
+    MODULES["factory"].zones = None
+    yield
+    MODULES["factory"].zones = old
+
 pytestmark = pytest.mark.skipif(not FIXTURE.exists(), reason="needs the Atlas submodule (git submodule update --init)")
 
 
@@ -190,6 +199,7 @@ def test_the_zones_queue_the_labs_then_the_missing_science_then_retire_the_other
     from brain import zones
     from brain.modules import Base, Site
     scan, w, z, seg = fresh_zones()
+    z.__dict__.pop("order_v", None)      # an older world: no build order (tests/test_build_order.py has the new rules)
     labs, red, green = _blocks(seg)
     base = Base()
     old = base.add(Site("labs", {"count": 2, "station": True}, (50, 50)))

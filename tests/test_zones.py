@@ -109,10 +109,11 @@ def planned(path: Path):
 @pytest.fixture(autouse=True)
 def zones_on():
     from brain import zones
-    old = zones.ENABLED
+    old = zones.ENABLED, zones.BUS_PARTIAL
     zones.ENABLED = True
+    zones.BUS_PARTIAL = False      # these tests lay whole networks; tests/test_build_order.py covers the partial lay
     yield
-    zones.ENABLED = old
+    zones.ENABLED, zones.BUS_PARTIAL = old
 
 
 # ------------------------------------------------------------------ A: reservations
@@ -258,8 +259,12 @@ def test_segment_one_puts_every_block_in_a_slot_with_ports_on_the_spine(path):
         taken |= b.slot.tiles
         for p in b.ports:                                          # every port meets the spine's tappable edge
             assert p["tile"] in sp.tiles and locate(runs, p["tile"], sp.width) is not None
-        ins = [p for p in b.ports if p["io"] == "in"]
+        ins = [p for p in b.ports if p["io"] == "in" and (p["item"] not in zones.SCIENCE_PACKS or
+                                                           p["item"] in seg.items())]
         assert len(b.taps) == len(ins)                             # each input is a bus tap
+        # the labs have every pack lane up to FINAL_ERA from the start; a pack no block makes yet has no line
+        if b.spec.kind == "labs":
+            assert {"chemical-science-pack", "production-science-pack"} <= {p["item"] for p in b.ports}
     for t in seg.head:                                             # the plates come in at the spine head
         assert t.tile in sp.tiles and t.run == 0
     assert {t.item for t in seg.head} >= {"iron-plate", "copper-plate"}
@@ -420,6 +425,9 @@ def test_the_bus_jobs_feed_every_slot_port_and_take_the_head_plates(path):
         slot = b.slot.tiles
         for p in b.ports:
             s = by_tile.get(tuple(p["tile"]))
+            if p["io"] == "in" and p["item"] in zones.SCIENCE_PACKS and p["item"] not in seg.items():
+                assert s is None                       # a later era's pack lane: no line to it yet
+                continue
             if p["io"] == "in":                        # the tap branch's last belt points into the port
                 assert s is not None and s.kind == "belt", (b.key, p)
                 dx, dy = VEC[s.direction]
@@ -667,31 +675,31 @@ def test_made_items_ride_the_bus_and_only_unused_products_get_a_chest():
 
 
 @pytest.mark.parametrize("path", _map_paths(), ids=lambda p: p.stem)
-def test_the_oil_corridor_waits_until_crude_is_known_and_keeps_off_the_head(path):
+def test_the_oil_slots_are_reserved_up_front_and_the_crude_line_comes_once_crude_is_known(path):
+    """Run 20261130-224114: the oil corridor was planned only once crude was known, 10 tiles wide all the way from
+    the field across a grown base, and never fit. Now the oil stub and its slots are reserved with the floorplan; once
+    crude is known only a narrow crude line joins it, on land nothing else holds."""
     from brain import zones
     scan, w, z, seg = fresh_zones(path)
-    assert "oil" not in z.corridors                              # lazy: nothing reserved toward oil up front
+    stub = z.corridors["oil"]
+    assert stub.joins == "spine" and not stub.serves                    # off the spine, before any crude
+    assert len([s for s in z.slots if s.zone == "oil"]) == zones.oil_slot_count(zones.kit_for(w))
+    head = set()
+    for hp in seg.head_ports(z.corridors["spine"]):
+        head |= {tuple(hp["end"]), tuple(hp["approach"])}
+    assert not stub.tiles & head and not stub.tiles & zones.rect_tiles(z.yard)
+    assert not stub.tiles & set(t for t, n in scan.ore.items() if n != "crude-oil")
     crude = any(n == "crude-oil" for n in scan.ore.values())
     before = set(z.block)
     added = z.reserve_oil(w, None)
     if not crude:
-        assert added == 0 and "oil" not in z.corridors
+        assert added == 0 and "oil-line" not in z.corridors
         return
-    if not added:                                                # no route on this map: said, nothing reserved
-        assert "no oil corridor fits yet" in z.warnings and z.block == before
-        return
-    oil = z.corridors["oil"]
-    head = set()
-    for hp in seg.head_ports(z.corridors["spine"]):
-        head |= {tuple(hp["end"]), tuple(hp["approach"])}
-    assert not oil.tiles & head and not oil.tiles & before and not oil.tiles & zones.rect_tiles(z.yard)
-    assert not oil.tiles & set(t for t, n in scan.ore.items() if n != "crude-oil")
-    assert oil.tiles <= z.block and oil.tiles <= z.belt_ok
-
-
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-q"]))
-
+    assert added, z.warnings[-2:]                                       # the narrow line finds its way
+    line = z.corridors["oil-line"]
+    assert line.width <= zones.OIL_LINE_W and line.joins == "oil" and z.oil_linked()
+    assert not line.tiles & before and not line.tiles & zones.rect_tiles(z.yard)
+    assert line.tiles <= z.block and line.tiles <= z.belt_ok
 
 
 def test_a_floorplan_with_no_slot_reserves_nothing_and_is_tried_again():
@@ -725,7 +733,11 @@ def test_deciders_may_not_route_around_the_bus():
     plain = SimpleNamespace(id=5, kind="factory", params={"item": "iron-gear-wheel"})
     sites = {s.id: s for s in (bus, slot, plain)}
     crew = SimpleNamespace(base=SimpleNamespace(get=sites.get))
-    assert floorplan_guard(crew, {"do": "trunk", "site": 21})
+    assert floorplan_guard(crew, {"do": "trunk", "site": 21}) is None             # plates into the bus head:
+    assert floorplan_guard(crew, {"do": "trunk", "site": 21, "item": "iron-plate"}) is None    # the fix itself
+    assert floorplan_guard(crew, {"do": "trunk", "site": 21}, forbid=True)        # forbidding the bus's trunks
+    assert floorplan_guard(crew, {"site": 21}, forbid=True)
+    assert floorplan_guard(crew, {"do": "remove", "site": 23}, forbid=True) is None   # agrees with the guard
     assert floorplan_guard(crew, {"do": "replace", "site": 23, "force": True, "with": {"do": "build"}})
     assert floorplan_guard(crew, {"do": "remove", "site": 23})
     assert floorplan_guard(crew, {"do": "replace", "site": 5, "with": {"do": "build"}}) is None

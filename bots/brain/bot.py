@@ -21,6 +21,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+PLAN_GAP_MIN = 10.0             # game minutes between strategist asks (5 real at clock 2; 6 cost ~$0.19 a call every 3 min), except when the plan ran out or a milestone came
+LOG_KEEP = 120                  # lines of the run's own log the overseer reads (play: log_tail)
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "sdk"))
 
@@ -69,15 +71,31 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
     speed = float(task.get("clock_speed", 1.0))
     run = run if isinstance(run, RealtimeRun) else RealtimeRun.wrap(run, speed=speed)
     kn = Knowledge(client.catalog())
+    # the run's own log, the last LOG_KEEP lines, for the overseer: it reads what the bot tried, what failed and
+    # what every part said, as a person reviewing the run does (run 20261130-103306: it saw summaries only, and
+    # the stream's viewers saw it notice the right symptoms but never their cause)
+    from collections import deque
+    log_tail: deque = deque(maxlen=LOG_KEEP)
+    outer_log = log
+
+    def log(*a, **k):  # noqa: F811 - the same log, kept as well
+        try:
+            log_tail.append(" ".join(str(x) for x in a)[:400])
+        except Exception:  # noqa: BLE001 - logging never fails the run
+            pass
+        return outer_log(*a, **k)
     world = FreeWorld(run, kn, log=log, speed=speed)
     world.scan_radius = int((task.get("limits") or {}).get("scan_radius") or 192)
     rng = (task.get("limits") or {}).get("observe_range")
     world.observe_range = int(rng) if rng is not None else 60       # how far it may look without walking
     crew = Crew(world, log=log)
+    crew.log_tail = log_tail
     factory = MODULES["factory"]
     factory.designer, factory.placer = designer, placer
     factory.case_dir = Path(telemetry_dir) / "chiplets" if telemetry_dir else None
     MODULES["workshop"].case_dir = Path(telemetry_dir) / "chiplets" if telemetry_dir else None
+    from . import zones as _zones                       # the floorplan's block memory, kept across runs
+    _zones.MEMORY_PATH = Path(telemetry_dir).parent / "designs" / "slot_blocks.json" if telemetry_dir else None
     MODULES["steam_power"].designer = chiplets          # set every run: a class attribute outlives the run
     crew.designs = chiplets.records if chiplets is not None else []
     if chiplets is not None:
@@ -140,7 +158,8 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
     last_save_tick = world.now_tick()
 
     def save_point(kind: str) -> str | None:
-        """Game, session and bot state under one name, between goals (nothing half-built in hand)."""
+        """Game, session and bot state under one name: between goals (nothing half-built in hand), or at a safe
+        point inside a long goal (Crew.safe_point), the goal in hand then riding along to go back first."""
         nonlocal last_save_tick
         if saver is None or saves_dir is None:
             return None
@@ -148,14 +167,17 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
             minute = world.now_tick() / 3600
             name = f"m{int(minute):05d}-{kind}-{time.strftime('%H%M%S')}"
             world.doing(f"saving the game ({kind})")
+            loop = persist.with_goal_in_hand({"goals": goals, "results": results, "notes": notes,
+                                              "seen_milestones": seen_milestones, "fails_in_row": fails_in_row,
+                                              "alerted": alerted, "resume": resume, "jams": jams,
+                                              "skipped": skipped, "consulted": consulted, "parked": parked}, crew)
             state = {"crew": crew, "world": world, "strategist": strategist, "supervisor": sup, "watchdog": dog,
-                     "loop": {"goals": goals, "results": results, "notes": notes,
-                              "seen_milestones": seen_milestones, "fails_in_row": fails_in_row,
-                              "alerted": alerted, "resume": resume, "jams": jams, "skipped": skipped,
-                              "consulted": consulted, "parked": parked}}
+                     "loop": loop}
+            in_hand = [loop["in_hand"]["goal"]] if loop.get("in_hand") else []
             summary = {"kind": kind, "minute": round(minute, 1), "milestones": sorted(world.milestones),
                        "sites": len(crew.base.sites), "researched": len(kn.researched),
-                       "goal_queue": [_short(g) for g in goals[:6]]}
+                       "goal_queue": [_short(g) for g in (in_hand + goals)[:6]],
+                       **({"inside_goal": _short(in_hand[0])} if in_hand else {})}
         except Exception as exc:  # noqa: BLE001 - a failed save never ends the run
             log(f"[bot] save skipped: {type(exc).__name__}: {str(exc)[:200]}")
             last_save_tick = world.now_tick()
@@ -163,6 +185,13 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
         last_save_tick = world.now_tick()          # not again at once, even when this one fails
         return name if persist.save_point(saver, saves_dir, name, state, summary, tel=tel, log=log) else None
 
+    def inside_save(why: str = "") -> str | None:
+        """The crew's safe point inside a long goal: the same autosave, when autosave_minutes have passed."""
+        if not autosave_due(saver, autosave_minutes, world.now_tick(), last_save_tick):
+            return None
+        log(f"[bot] autosave inside {_short((crew.current or {}).get('goal') or {})}: {why}"[:240])
+        return save_point("auto")
+    crew.safe_point_hook = inside_save
     if resume_from is not None and saves_dir is not None:     # carry on where a saved run stopped
         got = persist.read(saves_dir, resume_from or None)
         if got is None:
@@ -177,6 +206,11 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
         alerted, jams = set(loop.get("alerted", set())), dict(loop.get("jams", {}))
         skipped, consulted = dict(loop.get("skipped", {})), set(loop.get("consulted", set()))
         resume = loop.get("resume")
+        back = persist.put_back(loop, goals, crew)       # saved inside a goal: that goal goes back first
+        if back is not None:
+            resume = back
+        if loop.get("in_hand"):
+            log(f"[bot] the save was made inside {_short(loop['in_hand']['goal'])}: it goes back first")
         crew.target_techs = crew.target_techs or [m["tech"] for m in (task.get("score") or {}).get("milestones", [])
                                                    if m.get("tech")]
         crew.milestone_ladder = list((task.get("score") or {}).get("milestones", []))   # the task as it is now
@@ -307,8 +341,7 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
         while world.minutes_left > stop_minutes_left:
             world.enter("take-goal")
             asked = persist.take_request(telemetry_dir) if telemetry_dir else None
-            due = saver is not None and autosave_minutes and \
-                world.now_tick() - last_save_tick >= autosave_minutes * 3600
+            due = autosave_due(saver, autosave_minutes, world.now_tick(), last_save_tick)
             if asked or due:
                 saved = save_point("stop" if asked == "stop" else "manual" if asked else "auto")
                 if asked == "stop":
@@ -369,7 +402,10 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
                         log(f"[brain] forbidden by the overseer, left out of the plan: {banned_now}")
                         for t in banned_now:
                             tel.event("dropped", goal=t, why="forbidden by the overseer", where="strategist plan")
-                    kept = carry_over(crew, old_goals, goals, "strategist plan", tel.event)
+                    # its own old goals that are still valid stay too (at most overseer.CARRY_PLAN_MAX), unless
+                    # the plan's "drop" list names them (run 4f7178: 83 drops, blue blocks dropped 3x in 15 min)
+                    kept = carry_over(crew, old_goals, goals, "strategist plan", tel.event,
+                                      keep_plan=True, drop=plan.get("drop"))
                     if kept:                                    # the overseer's, the fixer's, the close-out's own
                         log(f"[brain] kept from the old queue (the new plan does not cover them): {kept}")
                     goals = goals or [{"do": "wait", "seconds": 30}]
@@ -661,6 +697,11 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
                      "paused_goals": sum(1 for r in results if r.get("paused")),
                      "stopped_for_resume": stop_requested}
     return result
+
+
+def autosave_due(saver, autosave_minutes, now_tick: float, last_save_tick: float) -> bool:
+    """A save is due: saving is on and autosave_minutes of game time passed since the last one (or its try)."""
+    return bool(saver is not None and autosave_minutes and now_tick - last_save_tick >= autosave_minutes * 3600)
 
 
 def spent_budgets(parts: dict) -> list[str]:

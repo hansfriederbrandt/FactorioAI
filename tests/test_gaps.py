@@ -6,6 +6,7 @@ ended one tile short of the factory and the factory never made a gear."""
 
 import math
 import pickle
+from types import SimpleNamespace
 
 import automation_bot as ab
 from arena_sdk import Run
@@ -279,3 +280,65 @@ def test_a_line_is_never_closed_into_a_loop():
     site = Site("factory", {"item": "iron-gear-wheel"}, (1, 1), entities=ents, id=7)
     game = TinyGame(entities=[{"name": n, "x": x, "y": y, "direction": d} for n, x, y, d in ents])
     assert gaps.holes(_world(game), site, game._described()) == []
+
+
+class LookStub:
+    def __init__(self, radius=20, entities=(), limit=None):
+        self.radius = radius
+        self.entities = list(entities)
+        self.limit = limit
+        self.asked = []
+        self.truncated_seen = False
+
+    def observe(self, radius, x, y, include=None, belts=False):
+        radius = min(radius, self.radius)
+        self.asked.append(radius)
+        if radius >= 64:
+            visible = list(self.entities)
+        else:
+            visible = [e for e in self.entities
+                       if abs(float(e["x"]) - x) <= radius and abs(float(e["y"]) - y) <= radius]
+        truncated = bool(self.limit is not None and len(visible) > self.limit and not self.truncated_seen)
+        if truncated:
+            visible = visible[:self.limit]
+            self.truncated_seen = True
+        return {"radius": radius, "entities": visible,
+                **({"entities_truncated": True} if truncated else {})}
+
+
+def test_a_look_clipped_by_the_games_radius_is_covered_in_pieces():
+    entities = [{"name": "transport-belt", "x": x + 0.5, "y": 0.5} for x in range(90)]
+    stub = LookStub(radius=20, entities=entities)
+    crew = SimpleNamespace(w=stub)
+    got = gaps.look_all(crew, [(x, 0) for x in range(90)])
+    assert len(got) == 90
+    assert len(stub.asked) > 1
+    assert all(radius <= 20 for radius in stub.asked)
+
+
+def test_a_truncated_look_is_halved_and_never_a_false_gap():
+    entities = [{"name": "transport-belt", "x": x + 0.5, "y": 0.5} for x in range(30)]
+    stub = LookStub(radius=20, entities=entities, limit=10)
+    crew = SimpleNamespace(w=stub)
+    got = gaps.look_all(crew, [(x, 0) for x in range(30)])
+    assert len(got) == 30
+
+
+def test_fast_belt_matches_a_planned_transport_belt():
+    assert gaps.family("fast-transport-belt") == gaps.family("transport-belt")
+
+
+def test_repair_removes_a_gap_whose_piece_stands_without_spending_a_try(monkeypatch):
+    site = Site("bus", {"gaps": [{"name": "transport-belt", "x": 10.5, "y": 4.5,
+                                  "dir": "north", "tries": 0}]}, (10, 4), id=3)
+    made = []
+    w = SimpleNamespace(pos=(0.0, 0.0))
+    crew = SimpleNamespace(w=w, unlock_items=lambda items: None,
+                           make=lambda need, extra=False: made.append((need, extra)))
+    monkeypatch.setattr(gaps, "look_all",
+                        lambda c, tiles: [{"name": "fast-transport-belt", "x": 10.5, "y": 4.5}])
+    placed, left = gaps.repair(crew, site)
+    assert placed == 1
+    assert not left
+    assert not made
+    assert "gaps" not in site.params

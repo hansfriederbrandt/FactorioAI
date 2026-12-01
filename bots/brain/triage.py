@@ -332,3 +332,134 @@ def route(crew, goal: dict) -> tuple[dict | None, str, list]:
     if fix is not None and not (fix.get("do") == "relink" and fix.get("site") == goal.get("site")):
         return fix, f"diagnosed ({d['cause']}): {d['why']}", d["avoid"]
     return None, f"diagnosed ({d['cause']}): {d['why']}", d["avoid"]
+
+
+# ------------------------------------------------------------------ health by output
+# Run 20261124-1208: the one workshop that made blue science (courier-fed, so its input ports had no belts) was
+# removed at its peak, 15 packs a minute, because its ports "had no belt" and so it looked broken. What a site
+# makes is the measure, not how it is wired: the foreman's looks are kept for a while (Foreman._sites calls
+# note_output), and from them a measured rate (nominal rate x the share of its machines that worked, averaged over
+# the looks of the last OUTPUT_WINDOW_MIN game minutes) and whether it produced lately.
+OUTPUT_WINDOW_MIN = 15.0       # game minutes of looks a site keeps for its measured rate
+OUTPUT_LOG_MAX = 24            # looks kept at most per site
+PRODUCED_MIN = 10.0            # a site whose machines worked within this many game minutes produced recently
+SPARSE_LOOK_MIN = 16.0         # a site looked at rarely (a sealed one: every 15 game minutes): its last look counts this long
+PRODUCER_KINDS = ("factory", "workshop")       # sites whose output is an item the deciders read a rate of
+CRAFTERS = ("assembling-machine", "furnace", "chemical-plant", "oil-refinery", "centrifuge", "rocket-silo")
+MAKING = ("working", "low_power")              # a crafting machine in one of these states is making something
+
+
+def _crafter(name: str) -> bool:
+    return any(k in name for k in CRAFTERS)
+
+
+def nominal_rates(site) -> dict[str, float]:
+    """What a site was built to make, a minute: its workshop cells' outputs, else its own item at its rate."""
+    out: dict[str, float] = {}
+    for c in getattr(site, "cells", None) or []:
+        if c.get("retired"):
+            continue
+        for it, r in (c.get("item_out") or {}).items():
+            out[it] = out.get(it, 0.0) + float(r or 0)
+    params = getattr(site, "params", None) or {}
+    if not out and params.get("item"):
+        try:
+            rate = float(params.get("per_minute") or params.get("rate") or 0)
+        except (TypeError, ValueError):
+            rate = 0.0
+        if rate > 0:
+            out[params["item"]] = rate
+    return out
+
+
+def note_output(site, minute: float, statuses: dict | None = None) -> None:
+    """Keep one look at a site (its census, by building and state) in its output log: (minute, crafting machines
+    making something, crafting machines seen, {item: share of its cells making it}). statuses: the state of
+    each building seen, by position (a workshop's cells are judged one by one, by the items they make)."""
+    census = getattr(site, "census", None) or {}
+    work = total = 0
+    for name, states in census.items():
+        if not _crafter(name):
+            continue
+        for st, n in states.items():
+            total += int(n)
+            if st in MAKING:
+                work += int(n)
+    shares: dict[str, float] = {}
+    if statuses:
+        made: dict[str, list[float]] = {}             # item -> [rate of its cells making it, rate of its cells seen]
+        for c in getattr(site, "cells", None) or []:
+            if c.get("retired"):
+                continue
+            st = statuses.get((c.get("x"), c.get("y")))
+            if st is None:
+                continue
+            for it, r in (c.get("item_out") or {}).items():
+                m = made.setdefault(it, [0.0, 0.0])
+                m[1] += float(r or 0)
+                if st in MAKING:
+                    m[0] += float(r or 0)
+        shares = {it: round(m[0] / m[1], 3) for it, m in made.items() if m[1] > 0}
+    if not total and not shares:
+        return
+    log = site.__dict__.setdefault("output_log", [])   # (old saves have none)
+    log.append((round(float(minute), 2), work, total, shares))
+    cut = float(minute) - max(OUTPUT_WINDOW_MIN, SPARSE_LOOK_MIN)
+    log[:] = [e for e in log if e[0] >= cut][-OUTPUT_LOG_MAX:]
+
+
+def _recent(site, now: float | None, within: float) -> list:
+    log = getattr(site, "output_log", None) or []
+    if not log:
+        return []
+    now = log[-1][0] if now is None else float(now)
+    recent = [e for e in log if 0 <= now - e[0] <= within + 1e-6]
+    if not recent and now - log[-1][0] <= SPARSE_LOOK_MIN:
+        recent = [log[-1]]                            # looked at rarely: the last look stands for a while
+    return recent
+
+
+def makes_per_min(site, now: float | None = None, window: float = OUTPUT_WINDOW_MIN) -> dict[str, float] | None:
+    """{item: what the site really made a minute over the last `window` game minutes} (nominal rate x the share of
+    its machines that were making something, averaged over the looks); None when nobody looked lately."""
+    recent = _recent(site, now, window)
+    if not recent:
+        return None
+    out: dict[str, float] = {}
+    for it, rate in nominal_rates(site).items():
+        vals = []
+        for e in recent:
+            per = e[3] if len(e) > 3 and isinstance(e[3], dict) else {}
+            vals.append(per[it] if it in per else (e[1] / e[2] if e[2] else 0.0))
+        out[it] = round(rate * sum(vals) / len(vals), 1)
+    return out
+
+
+def produced_recently(site, now: float | None = None, within: float = PRODUCED_MIN) -> bool:
+    """Did any of the site's crafting machines make something in the last `within` game minutes (by the looks)?"""
+    for e in _recent(site, now, within):
+        per = e[3] if len(e) > 3 and isinstance(e[3], dict) else {}
+        if e[1] > 0 or any(v > 0 for v in per.values()):
+            return True
+    return False
+
+
+def makes_brief(site, now: float | None = None):
+    """The measured rate for a report: a number for a site of one item (its own item when it makes several),
+    else {item: rate} of its top three; None when nobody looked lately."""
+    m = makes_per_min(site, now)
+    if not m:
+        return None
+    item = (getattr(site, "params", None) or {}).get("item")
+    if item in m:
+        return m[item]
+    if len(m) == 1:
+        return next(iter(m.values()))
+    return dict(sorted(m.items(), key=lambda kv: -kv[1])[:3])
+
+
+def makes_text(site, now: float | None = None) -> str:
+    m = makes_per_min(site, now)
+    if not m:
+        return "it made something"
+    return "it made " + ", ".join(f"{v:g} {k}/min" for k, v in sorted(m.items(), key=lambda kv: -kv[1])[:3])

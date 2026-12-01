@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 import tempfile
 import time
@@ -238,6 +239,9 @@ def cmd_local_run(args) -> None:
                     from brain.overseer import Overseer  # type: ignore
                     from dotenv_lite import load_env  # type: ignore
                     load_env()
+                    if args.overseer_real_minutes is not None:
+                        speed = float(s.competition.factorio.advance_speed or 1.0)
+                        args.overseer_minutes = round(args.overseer_real_minutes * speed, 1)
                     overseer = Overseer(own_copilot(openai_bot.make_client(args.provider, None, None)), overseer_model,
                                         effort=None if args.provider == "copilot" or args.overseer_effort == "none"
                                         else args.overseer_effort,
@@ -560,6 +564,8 @@ def main(argv: list[str] | None = None) -> None:
                    default="medium", help="the overseer's reasoning effort")
     p.add_argument("--overseer-minutes", type=float, default=15.0,
                    help="game minutes between the overseer's looks (it may ask for 10-30)")
+    p.add_argument("--overseer-real-minutes", type=float, default=None,
+                   help="real minutes between overseer looks; overrides --overseer-minutes")
     p.add_argument("--overseer-max-cost", type=float, default=5.0, help="the overseer's own cost cap in USD")
     p.add_argument("--no-overseer", action="store_true", help="brain bot: no overseer")
     p.add_argument("--daily-max-cost", type=float, default=None,
@@ -567,7 +573,7 @@ def main(argv: list[str] | None = None) -> None:
                         "(the stream, test games, both checkouts; default $FACTORIOAI_DAILY_CAP or 20). Past 75%% "
                         "the overseer slows and layouts go by search; past 100%% every part plays on its rules. "
                         "0: no daily cap")
-    p.add_argument("--provider", choices=["openai", "ollama", "ollama-cloud", "copilot"], default="openai",
+    p.add_argument("--provider", choices=["openai", "anthropic", "ollama", "ollama-cloud", "copilot"], default="openai",
                    help="openai bot provider; copilot uses your signed-in GitHub Copilot account")
     p.add_argument("--model", help="openai bot: model name (default: the provider's default)")
     p.add_argument("--max-cost", type=float,
@@ -617,7 +623,35 @@ def main(argv: list[str] | None = None) -> None:
     args = ap.parse_args(argv)
     if args.cmd == "local-run" and args.resume:
         args = _with_launch_args(ap, args, argv if argv is not None else sys.argv[1:])
+    if args.cmd == "local-run":
+        _claude_defaults(args)
     args.fn(args)
+
+
+CLAUDE_MODEL = "claude-opus-5-5"
+CLAUDE_FAST = "claude-haiku-5-5"
+CLAUDE_PLANNER = "claude-sonnet-5-5"
+
+
+def _claude_defaults(args) -> None:
+    """Map provider/model defaults when Anthropic is selected, while keeping existing flags intact."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bots"))
+        from dotenv_lite import load_env  # type: ignore
+        load_env()
+    except Exception:  # noqa: BLE001 - no .env: keep the flags as given
+        pass
+    env = os.environ.get("FACTORIOAI_PROVIDER", "").strip()
+    if env and "--provider" not in sys.argv:
+        args.provider = env
+    if getattr(args, "provider", None) != "anthropic":
+        return
+    for name in ("model", "assessor_model", "overseer_model", "designer_model", "fixer_model"):
+        cur = getattr(args, name, None)
+        if cur is None or str(cur).startswith("gpt-"):
+            setattr(args, name, CLAUDE_FAST if name == "assessor_model"
+                    else CLAUDE_PLANNER if name == "model"
+                    else CLAUDE_MODEL)
 
 
 def _with_launch_args(ap, args, argv: list[str]):

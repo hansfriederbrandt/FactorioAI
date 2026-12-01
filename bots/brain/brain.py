@@ -2,7 +2,11 @@
 
 Both take the same one-page report and return the same plan:
 
-    {"note": "...", "doctrine": "the standing long-term plan", "goals": [goal, ...]}
+    {"note": "...", "doctrine": "the standing long-term plan", "goals": [goal, ...], "drop": [goal, ...]}
+
+"drop" (optional, the LLM's only): goals of its last plan it no longer wants. Its last plan's goals that are still
+valid and not in the new one stay queued after it (overseer.carry_over, at most overseer.CARRY_PLAN_MAX) unless
+named here, as partial goals ({"do": "build", "module": "labs"}) or their short text from the agenda.
 
 ScriptedStrategist  a free opening book: from nothing to automated green science. Used for tests, as the
                     baseline, and as the LLM's fallback when it is unavailable or out of budget.
@@ -23,16 +27,31 @@ from typing import Any
 from .crew import Crew
 from .modules import MODULES
 
+PLAN_DROP_MAX = 8              # entries of a plan's "drop" list read at most
+
 GOAL_HELP = """Goals you may give (JSON objects, done in order by the crew):
 - {"do": "build", "module": "<module>", ...args}   build a module: the crew unlocks and crafts its kit, builds
                                                     it, wires it to power and checks it has power
 - {"do": "research", "tech": "<technology>"}        research it and any missing prerequisites
 - {"do": "stock", "item": "<item>", "count": n}      hand-craft items to keep on hand
+- {"do": "build", "module": "factory", "item": "<construction item>", "per_minute": n}
+                                                    a mall block: belts, undergrounds, inserters, poles, pipes,
+                                                    drills, furnaces, assemblers made by assemblers instead of by
+                                                    hand. It goes into a zone slot (a general slot; the spine grows
+                                                    for one when none is free), fed by the bus, its output into a
+                                                    chest the crew takes from before it crafts anything. A few a
+                                                    minute is plenty (3-10). "hand_crafted" says what the character
+                                                    crafted by hand in the last game hour (count, game seconds),
+                                                    "mall" which blocks stand with their chest stock, "mall_wanted"
+                                                    the items that want one
 - {"do": "remove", "site": <id>}                     pick a site's buildings back up into the inventory
                                                     (poles stay). Refused for the only power station, labs while
                                                     researching, the last working source of a plate, the last coal
                                                     mine; add "force": true only if you are sure
-- {"do": "replace", "site": <id>, "with": {build goal}}   build the new thing first, then remove the old site
+- {"do": "replace", "site": <id>, "with": {build goal}}   build the new thing first, then remove the old site;
+                                                    with "clear_first": true the old site comes down first (the
+                                                    new one needs its ground: "mine_upgrades" lists opening mines
+                                                    a dense field on the same ore would beat, with the order)
 - {"do": "connect", "site": <id>}                    wire a site to the power network (reuses existing poles)
 - {"do": "design", "module": "factory", "item": "<item>", "per_minute": n}
                                                     preview a chiplet without building: whether it fits the ground,
@@ -49,7 +68,9 @@ GOAL_HELP = """Goals you may give (JSON objects, done in order by the crew):
 - {"do": "relink", "site": <id>, "item"?: "<item>"}  take up the belts into one site's input ports and lay them
                                                     again (from a plate line built since, or around what walled
                                                     them in): rework one input, not the whole site. A link reaches
-                                                    at most 220 tiles: a farther source needs a trunk
+                                                    at most 220 tiles: a farther source needs a trunk. With
+                                                    "merge": true (belt_mains' could_merge) its belt of its own
+                                                    becomes a branch off a belt passing near it
 - {"do": "trunk", "site": <id>, "item": "<item>"}  one long belt (more than 220 tiles) from the nearest spare source
                                                     of the item into the site's unfed port, as a goal of its own.
                                                     Only for a far source: a nearer mine or a factory next to its
@@ -60,9 +81,21 @@ GOAL_HELP = """Goals you may give (JSON objects, done in order by the crew):
                                                     1->2->3, stone->steel furnace, fast inserters): same layout,
                                                     picked up and placed one by one; no site: the one that gains
                                                     most. Only helps a site that waits on its machines
-- {"do": "grow", "site": <id>, "count": n}             add drills to a straight electric-mine row or dense field,
-                                                    or grow a slot factory inside its slot; fields grow only as
-                                                    far as their linked smelting column can handle
+- {"do": "grow", "site": <id>, "count": n}           make a site bigger where it stands, no new site: a mine (an
+                                                    electric_mine row along its line, a dense field at its
+                                                    upstream end with its smelting column grown to match) gets
+                                                    n more drills ("can_grow" in sites / ore_outlook: how many;
+                                                    {"resource": "<ore>"} in place of "site": the mines of that
+                                                    ore near the base); a floorplan slot factory more machines in
+                                                    its own slot, same bus taps and output line (zones.slot_growth
+                                                    says how much; none left: "upgrade" or a second factory); a
+                                                    steam_power station n more engines (default 2) and their
+                                                    boilers on its own pump, coal feed and poles ("power_room" in
+                                                    its site: can_grow_engines; a steam_power build grows the
+                                                    nearest station first by itself)
+- {"do": "expand_slots", "count": n}                  the floorplan's spine grows past its end for n (up to 6) more
+                                                    reserve slots, nothing built moves: room for factories no era
+                                                    plans ("spare_slots_free" in zones says how many are left)
 - {"do": "repair", "site": <id>}                     place the pipes and buildings a build could not, and close
                                                     holes in a site's belt lines (the pipe-gap and gap alerts
                                                     name them): fluid and items stop at a gap
@@ -90,6 +123,19 @@ GOAL_HELP = """Goals you may give (JSON objects, done in order by the crew):
 Modules:
 """ + "\n".join(f"- {m.name}: {m.describe}" for m in MODULES.values())
 
+
+def mall_view(crew) -> dict:
+    """hand_crafted (per item over the last game hour: count and game seconds), the mall blocks that stand (item,
+    slot, chest stock) and the items that want one (mall.report). Run 20261130-150303: the crew hand-crafted 315
+    belts in one go and no decider ever saw how much crafting the character did."""
+    try:
+        from .mall import report as mall_report
+        return mall_report(crew)
+    except Exception as exc:  # noqa: BLE001 - a report bug never stops planning
+        return {"mall_error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+def _belt_mains(crew) -> list[dict]:
+    from .overseer import belt_mains
+    return belt_mains(crew)
 
 def _upkeep_status(crew) -> dict:
     try:
@@ -144,9 +190,28 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
     except Exception:  # noqa: BLE001 - stub crews in tests
         shared = None
     from .zones import report_of
+    try:                                         # what really holds the next science back (overseer.bottleneck_chain)
+        from .overseer import bottleneck_chain
+        neck = bottleneck_chain(crew)
+    except Exception:  # noqa: BLE001 - stub crews in tests
+        neck = None
+    try:                                         # the next science pack, stage by stage (overseer.science_frontier)
+        from .overseer import science_frontier
+        frontier = science_frontier(crew)
+    except Exception:  # noqa: BLE001 - stub crews in tests
+        frontier = None
+    try:                                         # opening mines a dense field would beat (supply.mine_upgrades)
+        from .supply import mine_upgrades
+        upgrades = mine_upgrades(crew)[:4]
+    except Exception:  # noqa: BLE001
+        upgrades = []
     return {
         "agenda": shared,
+        "bottleneck": neck,
+        **({"science_frontier": frontier} if frontier else {}),
+        "mine_upgrades": upgrades,
         "zones": report_of(crew),
+        **mall_view(crew),               # hand_crafted, mall, mall_wanted: construction items by hand or by mall
         "game_minute": round(w.now_tick() / 3600, 1),
         "minutes_left": round(w.minutes_left, 1),
         "milestones_reached": [m["name"] for m in milestones if m["id"] in reached],
@@ -155,7 +220,7 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
         "researched": sorted(t for t in kn.researched if not kn.techs.get(t, {}).get("researched_at_start")),
         "can_build_now": sorted(kn.entities[e]["type"] + ":" + e for e in kn.entities
                                 if kn.recipe_for(e, hand=True))[:60],
-        "base": [s.brief() for s in base.sites],
+        "base": [_brief_site(crew, s) for s in base.sites],
         "blocked_on": crew.blocker(),        # the next tier everything waits on (None: all of it stands)
         "burner_drills": crew.burner_drills(),
         "refactor_hints": crew.hints(),
@@ -175,6 +240,8 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
         # every input port no belt feeds, with why (nodes.py): routing, not totals, says what is short
         **_nodes(crew),
         "short_coal_belts": crew.coal_chains(),
+        # per item: separate belts, branches and side feeds, and links that could branch off a belt near them
+        "belt_mains": _belt_mains(crew),
         # belts of any item whose source makes less than their ports take (the link step feeds spare sources in)
         "short_belts": [c for c in crew.short_chains() if c["item"] != "coal"],
         # which sites run on their own (sealed: left alone), and what still needs hands or repair, with the fix
@@ -200,6 +267,20 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
                      "forbidden": [f["match"] for f in getattr(crew, "overseer_forbid", [])]},
     }
 
+
+def _brief_site(crew, s) -> dict:
+    """A site for the report; a steam station with its room to grow where it stands (steam_grow.power_room): run
+    20261130-150303 built a new 1-2 engine station each time power ran short, its pumps watering 2 boilers of 20."""
+    out = s.brief()
+    from .overseer import _makes
+    out.update(_makes(crew, s))                  # factories and workshops: what they really made lately
+    if s.kind == "steam_power":
+        try:
+            from .steam_grow import power_room
+            out["power_room"] = power_room(crew, s)
+        except Exception:  # noqa: BLE001 - a report must never fail on its extras
+            pass
+    return out
 
 def _compact_roadmap(crew) -> dict:
     try:
@@ -281,6 +362,11 @@ class ScriptedStrategist:
             if s["kind"] == kind and all(s.get(k) == v for k, v in match.items()):
                 n += int(s.get("count", 1))
         return n
+
+    @staticmethod
+    def _engines(rep: dict) -> int:
+        """Steam engines in the base: the book asks for power by engines, since a station grows in place."""
+        return sum(int(s.get("engines", 1)) for s in rep["base"] if s["kind"] == "steam_power")
 
     @staticmethod
     def _rate(rep: dict, item: str) -> float:
@@ -395,14 +481,14 @@ class ScriptedStrategist:
               "per_minute": round(max(2.0, 6 - self._rate(rep, "automation-science-pack")), 1)}),
             ("logistic-science-pack" in done or (rep["research"] or {}).get("current") == "logistic-science-pack",
              {"do": "research", "tech": "logistic-science-pack"}),
-            (self._count(rep, "steam_power") >= 2, {"do": "build", "module": "steam_power", "engines": 2}),
+            ("steel-processing" in done, {"do": "research", "tech": "steel-processing"}),
+            ("oil-processing" in done, {"do": "research", "tech": "oil-processing"}),
             ("logistic-science-pack" in done and self._rate(rep, "logistic-science-pack") >= 12,
              {"do": "build", "module": "factory", "item": "logistic-science-pack",
               "per_minute": round(max(2.0, 12 - self._rate(rep, "logistic-science-pack")), 1)}),
-            ("steel-processing" in done, {"do": "research", "tech": "steel-processing"}),
-            # oil-processing is a trigger: the crew researches oil-gathering, smelts steel and builds a pumpjack
-            ("oil-processing" in done, {"do": "research", "tech": "oil-processing"}),
             ("plastics" in done, {"do": "research", "tech": "plastics"}),
+            # four engines, not two stations: a steam_power build grows the first station in place (steam_grow.py)
+            (self._engines(rep) >= 4, {"do": "build", "module": "steam_power", "engines": 2}),
             ("chemical-science-pack" in done, {"do": "research", "tech": "chemical-science-pack"}),
         ])
         # past the opening: the rocket book, one step at a time from the computed roadmap
@@ -431,17 +517,31 @@ You never act yourself. A scripted crew carries out your goals at full speed: it
 and research), and builds the module. A foreman keeps everything fuelled and feeds the labs. The game keeps
 running while you think, so plan several steps ahead.
 
+"science_frontier": the next science pack no machine makes at its rate, every stage under it from the raw
+resources (crude oil, petroleum, plates) up to the pack, each with what the era wants, what is made, which sites
+make it and what is short. The first short stage holds back every stage after it: work on that one first.
 The floorplan (when the report has "zones"): the base grows along a main bus. A bus site carries plates from its
 head past reserved slots, and slot factories (sites with a "slot") take their inputs from the bus. When the bus
-runs short, add plates into its head ("trunk" on the bus site, or a bigger smelter feeding it). A slot factory can
-grow in place before a copy or faster machines; use {{"do": "grow", "site": id}} when asked. Do not forbid bus
-trunks or replace/remove a slot factory to route around the bus.
+runs short, the fix is plates into its head: a "trunk" into the bus site (always allowed) or a bigger smelter
+feeding it. Never replace or remove a slot factory to route around the bus (refused); a forbid of the bus's own
+trunks is refused too.
+Every factory goes into the zones: an item no floorplan era makes takes a free slot of its own (the spine grows
+for one); a factory ordered for an item a slot already makes grows that slot factory instead (more machines in its
+slot, then faster machines), never a second copy; an item a later era makes waits for that era's slot (the reply
+says which research opens it). A factory outside the zones only with an overseer "override" reason.
+"zones.build_order" is the floorplan's own build order (every slot block, the oil block, steel and bricks, in the
+order they go up): "now" is the step the base builds next, "then" the ones after it. The floorplan puts its own
+blocks up only in that order, one at a time; a factory you order yourself goes up when you order it, so order one out
+of turn only when you see the base needs it now. When "now" waits on research, that research comes first.
+A slot factory can grow in place before a copy or faster machines; use {{"do": "grow", "site": id}} when asked.
 
 One agenda, shared by every decider ("agenda" in the report): every queued goal with who asked for it, the
 overseer's vetoes, the goals the overseer dropped recently and why, and the latest decisions with their authors.
 Read it before you act. Do not ask again for something already queued or running (it is merged, not done twice),
 never re-queue what the overseer vetoed or dropped (it is refused), and build on the others' decisions instead of
-undoing them. The overseer has the final word.
+undoing them. The overseer has the final word. "agenda.refused" lists goals refused 2+ times in the last 30 game
+minutes (goal, who asked, how often, the reason): asking again unchanged is refused again, so act on the reason
+instead. "agenda.dropped_by_new_plan" lists what new plans took out of the queue and why.
 
 The task: {title}
 {summary}
@@ -480,8 +580,10 @@ already sized this way.
 Energy first: power comes before building anything else. roadmap.power.demand_kw is what the network really
 draws (demand_source: measured by the game, or estimated), not every machine at full work: do not build power
 for full_load_kw. Keep roadmap.power.headroom_kw above ~1.5 MW (each
-steam_power adds 1.8 MW, with a new offshore pump of its own when the first water line is busy); the crew also
-adds stations on its own before an electric build, and the supervisor treats low power as urgent.
+steam_power adds 1.8 MW: the nearest station grows in place first, more boilers and engines on its own pump
+(one pump waters 20 boilers, 40 engines), coal feed and poles; a new station with a pump of its own only when
+none can, see "power_room" on each station in "base"); the crew also adds power on its own before an electric
+build, and the supervisor treats low power as urgent.
 Burner drills and stone furnaces are a bootstrap: once electric-mining-drill is researched, replace every burner
 mine with an electric_mine ({{"do": "replace", "site": id, "with": {{electric_mine goal}}}}): no refuelling every
 few minutes, and the burner mine's buildings come back for kits.
@@ -594,6 +696,9 @@ its output (base_status.idle, after 45 minutes) and may then be removed for its 
 Inputs are matched by rate: a source chest gives what one drill, furnace or factory share makes, and a belt
 that feeds more than that is listed in short_belts; the link step feeds an unused source of the item into it
 from the side. When no source is spare, build more of the item, not another link.
+One main belt per material: new links branch off a belt of the item that passes near (spare sources join it from
+the side) before laying a belt of their own. "belt_mains" says per item how many separate belts there are and
+which could merge, with the relink that does it ("merge": true); order a few when an item runs on many belts.
 Grow out of hands as players do: a workshop item made in bulk (8+/min) gets a belt factory once belts can make
 it (the courier is one man and cannot carry rocket-scale amounts), and the building the crew keeps
 hand-crafting gets a small factory of its own (a mall); base_status.next_growth shows both and the close-out
@@ -631,8 +736,14 @@ around it (another module, research first, more plate supply).
 An overseer looks at the whole base every few minutes and has the last word: "overseer.guidance" is binding
 (plan along it, never against it), and never plan a goal that "overseer.forbidden" matches.
 
+Your last plan's goals that are still queued and still valid (not done, failing, forbidden or superseded) stay
+queued after your new goals, at most 4 of them, unless you name them in "drop": a list of partial goals (every key
+you give must match, e.g. {{"do": "build", "module": "labs"}}) or their text as agenda.plan shows it. Drop what you
+no longer want rather than just leaving it out; "agenda.dropped_by_new_plan" shows what new plans took out and why.
+
 Reply with JSON only:
-{{"note": "one sentence about this decision", "doctrine": "...", "goals": [goal, ...]}}   (1 to 6 goals)"""
+{{"note": "one sentence about this decision", "doctrine": "...", "goals": [goal, ...], "drop": []}}   (1 to 6 goals;
+"drop" optional)"""
 
 
 class LLMStrategist:
@@ -689,11 +800,14 @@ class LLMStrategist:
             out = {}
         goals = [g for g in out.get("goals") or [] if isinstance(g, dict) and g.get("do") in
                  ("build", "research", "stock", "remove", "replace", "connect", "design", "wait", "feed",
-                  "priority", "link", "link_science", "relink", "upgrade", "scout", "repair", "repipe", "purge", "trunk",
+                  "priority", "link", "link_science", "relink", "upgrade", "grow", "scout", "repair", "repipe", "purge",
+                  "trunk", "expand_slots",
                   "modules", "act")][:6]
         if out.get("doctrine"):
             self.doctrine = str(out["doctrine"])[:800]
+        drop = [d for d in out.get("drop") or [] if isinstance(d, (dict, str))][:PLAN_DROP_MAX] \
+            if isinstance(out.get("drop"), list) else []
         plan = {"note": str(out.get("note", ""))[:300], "doctrine": self.doctrine, "goals": goals,
-                "latency_s": self.last_latency}
+                "latency_s": self.last_latency, **({"drop": drop} if drop else {})}
         self.notes.append({"minute": rep["game_minute"], **plan})
         return plan

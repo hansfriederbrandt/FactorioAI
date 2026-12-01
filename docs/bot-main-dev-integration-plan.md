@@ -44,3 +44,12 @@ do not replace whole files or undo unrelated `dev` changes.
 - Run the focused growth, belt-integrity, fuel/link, and inventory tests first; then run the repository's full
   Python test suite if the focused tests pass.
 - Check syntax and relevant Pylance diagnostics for changed Python files. Do not change unrelated branch behavior.
+
+## Upgrade 2026-12-01
+
+Integrated upstream `main` at `53a5f7cf8957104d88f9b9164f01bccbfe17280e` into
+`integrate/upstream-2` on top of `dev` at `2053102e00fc14830841f7e6e22f2fc0809195d0`.
+The upgrade preserves `dev` repeated-attempt limiting, mine/slot in-place growth, save
+compatibility, and soft local-run shutdown behavior. It adds upstream bus and tree safety,
+bounded goals and saves, linear zones/build order, oil sizing and the oil zone, mall/depot
+throughput, blue-metrics tooling, and opt-in Claude provider support.

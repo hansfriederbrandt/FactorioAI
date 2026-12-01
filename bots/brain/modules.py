@@ -27,6 +27,17 @@ from fab.grid import Grid
 from . import design_memory
 from .world import BuildError, FreeWorld
 
+class SlotBlocked(BuildError):
+    """A floorplan slot that must hold this build has buildings on its ground. Labs and science never go
+    free-form for it: the crew takes up what it safely can there and builds again (Crew._clear_slot), and the
+    deciders see the rest in the error."""
+
+    def __init__(self, slot: str, tiles, what: str):
+        self.slot, self.tiles, self.what = slot, set(tiles), what
+        super().__init__(f"{what} must go into floorplan slot {slot}, and {len(self.tiles)} of its tiles are taken: "
+                         "clear what stands there (it stands on reserved floorplan ground), or the overseer overrides to build it "
+                         "elsewhere")
+
 Tile = tuple[int, int]
 
 
@@ -355,7 +366,8 @@ class BurnerMine(Module):
 class SteamPower(Module):
     name = "steam_power"
     describe = ("offshore pump + boiler + steam engines at the nearest water, coal chest and burner inserter for "
-                "the boiler, one pole. 900 kW per engine, at most 2 per boiler. args: {engines: 1|2}")
+                "the boiler, one pole. 900 kW per engine, at most 2 per boiler. A station that stands grows in place "
+                "first (more boilers and engines on its own pump, up to 20 boilers a pump). args: {engines: 1|2}")
 
     designer = None          # a designer.ChipletDesigner: the AI draws the station each run (None: the library)
 
@@ -502,6 +514,8 @@ class SteamPower(Module):
                     poles=list(layout.get("poles") or [pole]), powered=True if first else False)
         if tapped is not None:
             site.note = f"water from the line of site {tapped} (no new pump)"
+            site.params["water_from"] = tapped          # its boilers count against that station's pump
+        site.params["boilers"] = 1
         site.burners.append(boiler)
         site.chests.append((chest[0], chest[1], "coal-in"))        # the boiler's coal chest
         return site
@@ -572,9 +586,11 @@ class SteamPower(Module):
         return min(found, key=lambda f: f["score"]) if found else None
 
     def _first_fit(self, w: FreeWorld, land, d, out, r: int, tpl: dict, engines: int, toward,
-                   avoid_extra: set = frozenset(), keep_off: set = frozenset()) -> dict | None:
+                   avoid_extra: set = frozenset(), keep_off: set = frozenset(), accept=None) -> dict | None:
         """The nearest legal station for one water source tile `out` and rotation r. avoid_extra: tiles the
-        pipe may not use; keep_off: tiles the buildings may not cover (next to another station's fluid boxes)."""
+        pipe may not use; keep_off: tiles the buildings may not cover (next to another station's fluid boxes).
+        accept(bx, by, parts, tiles): None to pass this spot over, else (tiles the pipe must keep off, extra
+        fields for the layout); a station that grows in place asks its poles to reach the old ones by it."""
         rparts = [self._rot(dx, dy, f, r) + (name,) for name, dx, dy, f in tpl["parts"]]
         ix, iy, _ = self._rot(*tpl["inlet"], "north", r)
         clear = [self._rot(cx, cy, "north", r)[:2] for cx, cy in tpl["clear"]]
@@ -590,13 +606,19 @@ class SteamPower(Module):
                 inlet = (math.floor(bx + ix), math.floor(by + iy))
                 if land in tiles or out in tiles or inlet in tiles or not w.free(tiles | {inlet})                         or (tiles | {inlet}) & keep_off:
                     continue
+                extra, info = set(), {}
+                if accept is not None:
+                    got = accept(bx, by, rparts, tiles)
+                    if got is None or inlet in got[0]:
+                        continue
+                    extra, info = got
                 avoid = tiles | {land} | {(math.floor(bx + cx), math.floor(by + cy)) for cx, cy in clear}
-                avoid |= avoid_extra
+                avoid |= avoid_extra | extra
                 path = ab.route(w, out, inlet, avoid=avoid, margin=6)
                 if path is None or any(t in w.water for t in path):
                     continue
                 return {"land": land, "dir": d, "centre": (bx, by), "parts": rparts, "path": path,
-                        "engines": engines, "tiles": tiles,
+                        "engines": engines, "tiles": tiles, **info,
                         "score": math.dist((bx, by), toward) + 0.5 * len(path)}
         return None
 
@@ -724,6 +746,267 @@ class SteamPower(Module):
                 break
         return min(found, key=lambda f: f["score"]) if found else None
 
+    # ------------------------------------------------------------ growing where it stands
+    # Run 20261130-150303: every time power ran short another 1-2 engine station went up, each with its own pump,
+    # boiler, coal feed and pole connection, while one offshore pump waters 20 boilers (40 engines). A station
+    # grows in place first (steam_grow.py): an engine on a boiler that has steam for one more, then boiler+engine
+    # units beside it, on its own water line, its own kind of coal feed and wired to its own poles. What stands is
+    # never touched; the limits are the pump's water, the coal feed and the room beside it.
+    STEAM_KJ = 30.0              # kJ one unit of water takes to 165 C steam (0.2 kJ per degree from 15 C)
+    HAND_FED_BOILERS = 4         # boilers one hand-fed station keeps: the foreman fills every chest on one round
+    ENGINES_PER_BOILER = 2       # a boiler's 60 steam/s runs two engines (30/s each)
+    POLE_WIRE = 7.0              # a small pole wires to another 7.5 tiles away; a margin for tile rounding
+
+    @staticmethod
+    def pump_water_s(kn) -> float:
+        """Water one offshore pump gives per second (the catalog's pumping_speed is per tick: 20 -> 1200/s)."""
+        e = (getattr(kn, "entities", None) or {}).get("offshore-pump") or {}
+        return float(e.get("pumping_speed") or 20) * 60
+
+    @staticmethod
+    def boiler_kw(kn) -> float:
+        e = (getattr(kn, "entities", None) or {}).get("boiler") or {}
+        return float(e.get("max_energy_usage") or 30000) * 60 / 1000        # J per tick -> kW: 1800
+
+    @classmethod
+    def boiler_water_s(cls, kn) -> float:
+        """Water a boiler turns into steam per second at full load: 1.8 MW / 30 kJ = 60."""
+        return cls.boiler_kw(kn) / cls.STEAM_KJ
+
+    @classmethod
+    def boiler_coal_min(cls, kn) -> float:
+        """Coal a boiler burns per minute at full load: 1.8 MW / 4 MJ = 0.45/s = 27/min."""
+        fv = float(((getattr(kn, "items", None) or {}).get("coal") or {}).get("fuel_value") or 4e6)
+        return cls.boiler_kw(kn) * 1000 * 60 / fv
+
+    @staticmethod
+    def water_from(site) -> int | None:
+        """The station whose water line this one tapped (None: a pump of its own). Older saves have it in the note."""
+        src = (site.params or {}).get("water_from")
+        if src is None:
+            m = re.search(r"water from the line of site (\d+)", site.note or "")
+            src = int(m.group(1)) if m else None
+        return src
+
+    @classmethod
+    def water_root(cls, base, site):
+        """The station whose offshore pump waters this one (itself, or the one whose line it tapped)."""
+        seen = set()
+        while site.id not in seen:
+            seen.add(site.id)
+            src = cls.water_from(site)
+            nxt = base.get(src) if src is not None else None
+            if nxt is None or nxt.kind != "steam_power":
+                return site
+            site = nxt
+        return site
+
+    @staticmethod
+    def boilers(site) -> int:
+        n = sum(1 for e in site.entities if e[0] == "boiler")
+        return n or int((site.params or {}).get("boilers") or 1)
+
+    @staticmethod
+    def engines(site) -> int:
+        n = sum(1 for e in site.entities if e[0] == "steam-engine")
+        return n or int((site.params or {}).get("engines") or 1)
+
+    @staticmethod
+    def belt_fed(site) -> bool:
+        p = site.params or {}
+        return p.get("fuel") == "belt" or any(pt.get("fuel") for pt in p.get("ports") or [])
+
+    @classmethod
+    def room(cls, kn, base, site) -> dict:
+        """The limits on growing this station, from the numbers alone (no layout look): engines its boilers still
+        have steam for, boilers its pump still waters (every station on the same pump counts), boilers its coal
+        feed carries (a hand-fed one: HAND_FED_BOILERS; a belt-fed one gives each new chest a belt port of its
+        own, so the pump is its limit), and the engines that adds up to."""
+        root = cls.water_root(base, site)
+        on_pump = sum(cls.boilers(s) for s in base.of("steam_power") if cls.water_root(base, s) is root)
+        b, e = cls.boilers(site), cls.engines(site)
+        pump_left = max(0, int(cls.pump_water_s(kn) // cls.boiler_water_s(kn)) - on_pump)
+        belt = cls.belt_fed(site)
+        feed_left = pump_left if belt else max(0, cls.HAND_FED_BOILERS - b)
+        steam_left = max(0, cls.ENGINES_PER_BOILER * b - e)
+        return {"engines": e, "boilers": b, "pump_site": root.id, "pump_boilers": on_pump,
+                "pump_boilers_left": pump_left, "coal_feed": "belt" if belt else "hand",
+                "feed_boilers_left": feed_left, "engines_on_steam_left": steam_left,
+                "max_more_engines": steam_left + cls.ENGINES_PER_BOILER * min(pump_left, feed_left)}
+
+    @staticmethod
+    def fluid_block(w: FreeWorld, base: "Base") -> set[Tile]:
+        """Tiles of every pipe and fluid-carrying building of ours (any fluid): a new water pipe or engine must
+        not join one by standing beside it."""
+        out: set[Tile] = set()
+        ents = getattr(w.kn, "entities", None) or {}
+        for s in base.sites:
+            for name, x, y, d in s.entities:
+                if name in ("pipe", "pipe-to-ground") or (ents.get(name) or {}).get("fluid_ports"):
+                    out |= w.footprint(name, x, y, d)
+        return out
+
+    def engine_top_ups(self, w: FreeWorld, base: "Base", site) -> list[dict]:
+        """An engine for each boiler of the station that has steam for one more (a boiler runs two): at the free
+        end of its engine chain, in line with the last one, with a pole beside it when none of the station's
+        covers it (wired to one of them). The first station is built with one engine (Crew.blocker), so this is
+        the cheapest 900 kW there is: no boiler, no pipe, no coal feed of its own."""
+        kn = w.kn
+        occ: dict[Tile, int] = {}
+        for i, (name, x, y, d) in enumerate(site.entities):
+            for t in w.footprint(name, x, y, d):
+                occ[t] = i
+        fluid = self.fluid_block(w, base)
+        poles = [ab.centre(tuple(p)) for p in site.poles]
+        from .designer import supplied
+        out = []
+        for name, x, y, d in site.entities:
+            if name != "boiler":
+                continue
+            steam = [p for p in kn.ports("boiler", x, y, d) if p.get("filter") == "steam"]
+            if not steam:
+                continue
+            prev, t, chain = steam[0]["inside"], steam[0]["target"], []
+            while True:                                  # walk the engines the boiler's steam reaches
+                i = occ.get(t)
+                if i is None or i in chain or site.entities[i][0] != "steam-engine":
+                    break
+                ports = kn.ports(*site.entities[i])
+                mate = next((q for q in ports if q["inside"] == t and q["target"] == prev), None)
+                other = next((q for q in ports if q is not mate), None)
+                if mate is None or other is None:
+                    break
+                chain.append(i)
+                prev, t = other["inside"], other["target"]
+            if not chain or len(chain) >= self.ENGINES_PER_BOILER:
+                continue
+            _, lx, ly, ld = site.entities[chain[-1]]
+            vx, vy = t[0] - prev[0], t[1] - prev[1]
+            ex, ey = lx + 5 * vx, ly + 5 * vy
+            tiles = w.footprint("steam-engine", ex, ey, ld)
+            ports = kn.ports("steam-engine", ex, ey, ld)
+            mate = next((q for q in ports if q["inside"] == t and q["target"] == prev), None)
+            far = next((q for q in ports if q is not mate), None)
+            if mate is None or far is None or not w.free(tiles) or tiles & fluid or far["target"] in fluid \
+                    or any(q in w.water for q in tiles):
+                continue
+            pole = None
+            if not any(supplied(p) & tiles for p in poles):
+                ring = {(i + dx, j + dy) for i, j in tiles for dx in (-1, 0, 1) for dy in (-1, 0, 1)} - tiles
+                spots = sorted((min(math.dist(ab.centre(q), p) for p in poles), q) for q in ring
+                               if poles and q != far["target"] and q not in fluid and w.free({q}))
+                pole = next((q for dist, q in spots if dist <= self.POLE_WIRE), None)
+                if pole is None:
+                    continue
+            out.append({"kind": "engine", "engine": ("steam-engine", ex, ey, ld), "tiles": tiles, "pole": pole,
+                        "engines": 1})
+        return out
+
+    @staticmethod
+    def port_spot(w: FreeWorld, chest: Tile, taken: set) -> dict | None:
+        """A belt input for a coal chest (as Crew._coal_port makes it): a burner inserter beside the chest that
+        lifts coal off the end of a belt, the belt's end and the tile it comes in from, all free."""
+        for d, (dx, dy) in ab.DIRS.items():
+            ins, end, appr = ((chest[0] + k * dx, chest[1] + k * dy) for k in (1, 2, 3))
+            if {ins, end, appr} & taken or not w.free({ins, end, appr}):
+                continue
+            return {"dir": d, "inserter": ins, "end": end, "approach": appr, "chest": chest}
+        return None
+
+    def find_grow_layout(self, w: FreeWorld, base: "Base", site, engines: int, belt: bool = False) -> dict | None:
+        """A boiler unit (the station's own chiplet: boiler, coal chest and inserter, engines, poles) beside the
+        station, its water pipe starting next to the station's OWN water line (the same pump), a pole of it within
+        wire reach of one of the station's poles (the same network), and with a belt-fed station a free belt port
+        for its coal chest (fed off the station's coal line by the link step). Its pipe and buildings keep off
+        every other fluid box (find_tap_layout's rules). None: no room beside it."""
+        pipes, machines = self.fluid_tiles(w, base)
+        own = [t for t, sid in pipes.items() if sid == site.id]
+        if not own:
+            return None
+        near = lambda ts: {(x + dx, y + dy) for x, y in ts for dx, dy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1))}
+        fluid = self.fluid_block(w, base) | machines
+        near_machine = near(fluid - set(pipes))
+        keep_off = near(fluid)
+        tpl = self.template(w, engines)
+        poles = [ab.centre(tuple(p)) for p in site.poles]
+
+        def accept(bx, by, rparts, tiles):
+            new = [(bx + dx, by + dy) for dx, dy, f, name in rparts if name == "small-electric-pole"]
+            if poles and not any(math.dist(a, b) <= self.POLE_WIRE for a in new for b in poles):
+                return None
+            if not belt:
+                return set(), {}
+            chest = next(((math.floor(bx + dx), math.floor(by + dy)) for dx, dy, f, name in rparts
+                          if name == "iron-chest"), None)
+            port = self.port_spot(w, chest, tiles | keep_off) if chest is not None else None
+            if port is None:
+                return None
+            return {port["inserter"], port["end"], port["approach"]}, {"port": port}
+
+        starts = []
+        for p in own:
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                n = (p[0] + dx, p[1] + dy)
+                if n in pipes or n in near_machine or n in w.water or w.blocked(n) or n not in w.seen:
+                    continue
+                starts.append((math.dist(n, site.centre), p, n))
+        found = []
+        for _, p, n in sorted(starts)[:24]:
+            for r in range(4):
+                hit = self._first_fit(w, p, None, n, r, tpl, engines, site.centre,
+                                      avoid_extra=near_machine | set(pipes), keep_off=keep_off, accept=accept)
+                if hit:
+                    hit.update(kind="unit", site=site.id)
+                    found.append(hit)
+            if len(found) >= 6:
+                break
+        return min(found, key=lambda f: f["score"]) if found else None
+
+    @staticmethod
+    def grow_kit(plan: dict) -> dict:
+        if plan["kind"] == "engine":
+            return {"steam-engine": 1, **({"small-electric-pole": 1} if plan.get("pole") else {})}
+        kit = {"pipe": len(plan.get("path") or [])}
+        for dx, dy, f, name in plan["parts"]:
+            kit[name] = kit.get(name, 0) + 1
+        if plan.get("port"):
+            kit["burner-inserter"] = kit.get("burner-inserter", 0) + 1
+        return kit
+
+    def grow_place(self, w: FreeWorld, site, plan: dict, coal: int) -> dict:
+        """Place one growth step and book it on the site's lists (burners, coal chests, poles). The crew records
+        what goes down (Crew._grow_parts) and takes all of it back if the game refuses any part, so a refused
+        step leaves the station as it was. Returns {"engines", "boilers", "ports"} added."""
+        if plan["kind"] == "engine":
+            name, x, y, d = plan["engine"]
+            w.place(name, x, y, d, set(plan["tiles"]))
+            if plan.get("pole"):
+                t = tuple(plan["pole"])
+                w.place("small-electric-pole", t[0] + 0.5, t[1] + 0.5, "north", {t})
+                site.poles.append(t)
+            return {"engines": 1, "boilers": 0, "ports": []}
+        self._pipes_for(w, plan)
+        ab.lay(w, "pipe", plan["path"])
+        self._place_parts(w, plan, coal)
+        bx, by = plan["centre"]
+        boiler = next((bx + dx, by + dy) for dx, dy, f, name in plan["parts"] if name == "boiler")
+        chest = next((bx + dx, by + dy) for dx, dy, f, name in plan["parts"] if name == "iron-chest")
+        site.burners.append(boiler)
+        site.chests.append((chest[0], chest[1], "coal-in"))
+        site.poles += [q for q in plan["poles"] if q not in site.poles]
+        ports = []
+        pt = plan.get("port")
+        if pt:
+            ins = pt["inserter"]
+            w.place("burner-inserter", ins[0] + 0.5, ins[1] + 0.5, pt["dir"], {ins})    # picks from the belt end
+            w.fuel(ins[0] + 0.5, ins[1] + 0.5, 2)
+            ports.append({"item": "coal", "end": list(pt["end"]), "approach": list(pt["approach"]),
+                          "inserter": list(ins), "chest": list(pt["chest"]), "fuel": True, "per_minute": 30,
+                          "fed": None})
+        w.log(f"[power] site {site.id} grew by a boiler and {plan['engines']} engine(s) on its own water line "
+              f"({len(plan['path'])} pipes)")
+        return {"engines": plan["engines"], "boilers": 1, "ports": ports}
+
     @staticmethod
     def diagnose(w: FreeWorld, base: "Base", water, toward, engines: int) -> str:
         """Why no spot fit, in words the strategist can act on (and not guess from)."""
@@ -784,7 +1067,7 @@ class Labs(Module):
         anchors = base.powered_poles()
         if not anchors:
             raise BuildError("labs need power: build steam_power first")
-        why = ResearchStation.slot_labs_refusal(base)
+        why = ResearchStation.slot_labs_refusal(base) if not p.get("override") else None
         if why:
             raise BuildError(why)
         home = base.centre or w.pos
@@ -880,7 +1163,11 @@ class ResearchStation(Module):
         from . import zones as zmod
         site = zmod.labs_slot_site(base)
         if site is None:
-            return None
+            slot = zmod.planned_labs_slot(base)
+            if slot is None:
+                return None
+            return (f"the floorplan's labs go into slot {slot} (a research_station goal builds them there, fed by "
+                    "the bus): no labs elsewhere. If that slot is blocked, clear what stands on it")
         # what really holds research back: a science factory that makes nothing (run 20261127-101219: green at
         # 0/min behind a jammed circuit slot, and the deciders answered with research stations over and over)
         idle = [f"site {s.id} ({s.params.get('item')})" for s in base.of("factory")
@@ -922,9 +1209,16 @@ class ResearchStation(Module):
         d = zmod.labs_slot_design(w)
         if d is not None:                     # an open segment's science slot: Atlas's labs block, fed by the bus
             return zmod.build_labs_slot(w, d)
-        why = self.slot_labs_refusal(base)
-        if why:
-            raise BuildError(why)
+        if not p.get("override"):             # the overseer may send them elsewhere, with its reason
+            blocked = getattr(w, "labs_blocked", None)
+            if blocked:
+                slot, taken = blocked
+                raise SlotBlocked(slot, taken, "the labs")
+            why = self.slot_labs_refusal(base)
+            if why:
+                raise BuildError(why)
+        else:
+            w.log(f"[zones] labs outside the floorplan, the overseer's call: {str(p['override'])[:120]}")
         home = tuple(p.get("near") or base.centre or w.pos)   # near the science factories when known
         spot = None
         for size in range(n, 1, -1):          # its own clear ground near the base; a shorter row if need be
@@ -1069,6 +1363,12 @@ class Factory(Module):
             return None
         taken = {t for t in d.tiles() if w.blocked(t) and t not in w.movable}
         if taken:
+            if not p.get("override"):
+                # a slot item goes into its slot: what may safely come up there is cleared (Crew._clear_slot:
+                # leftovers, a removed site's poles), the rest is named for the deciders; outside the zones only by
+                # the overseer's override (run 20261130-103306: science and labs ended up outside the zone; run
+                # 20261130-150303: the gear block's rebuild went up free-form over make-1's leftover poles)
+                raise SlotBlocked(block.slot.id, taken, p["item"])
             w.log(f"[zones] slot {block.slot.id} for {p['item']} lost {len(taken)} tiles: free-form instead")
             return None
         w.log(f"[zones] {p['item']} goes into segment slot {block.slot.id} ({block.key}, "
@@ -1112,6 +1412,46 @@ class Factory(Module):
             recipes.load_catalog(kn.cat)
             self.items = sorted(i for i in recipes.RECIPES if "wood" not in recipes.inputs_needed(i))
         return self.items
+
+    def locked(self, kn, item: str, supplied=()) -> list[str]:
+        """The recipes a belt factory for `item` would run itself that are not unlocked yet (its own and its
+        chain's, not what comes in from outside). can_make lists every catalog recipe, unlocked or not: building
+        one of those researches first (Crew.unlock_recipes, research(wait=True)), which is right for a goal that
+        asks for it and wrong for a feeder or an automation goal picked on the way (a build blocked on research).
+        Empty for a knowledge without an unlock list or the game's recipes (stub crews)."""
+        unlocked = getattr(kn, "unlocked", None)
+        known = getattr(kn, "recipes", None)
+        if unlocked is None or not isinstance(known, dict) or not known:
+            return []
+        from fab import recipes as fr
+        try:
+            self.can_make(kn)                    # the catalog's recipes into fab's table
+        except Exception:  # noqa: BLE001 - a stub knowledge: fab's own table
+            pass
+        if item not in fr.RECIPES:               # a workshop item (or a furnace's): its own recipe
+            find = getattr(kn, "recipe_for", None)
+            if find is None or find(item) is not None:
+                return []
+            rec = find(item, unlocked_only=False)
+            return [rec] if rec else []
+        sup = set(supplied)
+        try:
+            chain = fr.plan(item, 1.0, supplied=sup).rate
+        except Exception:  # noqa: BLE001 - an odd chain: its own recipe decides
+            chain = {item: 1.0}
+        return sorted(k for k in chain if k in fr.RECIPES and (k == item or k not in sup) and k not in unlocked
+                      and k in known and not self._craft_unlocks(kn, k))
+
+    @staticmethod
+    def _craft_unlocks(kn, recipe: str) -> bool:
+        """Is `recipe` unlocked by crafting alone: every tech still missing on its way is a craft-item trigger
+        (electronics: craft copper cable), done in seconds by Crew.complete_tech, no labs and no research wait."""
+        try:
+            tech = kn.unlocking_tech(recipe)
+            path = kn.tech_path(tech) if tech else []
+            return bool(path) and all((kn.techs[t].get("trigger") or {}).get("type") == "craft-item" for t in path)
+        except Exception:  # noqa: BLE001 - a stub knowledge: locked as it says
+            return False
 
     PLATES = ("iron-plate", "copper-plate")
 
@@ -1913,7 +2253,15 @@ class Factory(Module):
         movable = getattr(w, "movable", None) or ()
         lanes = getattr(w, "lanes", None) or ()
         keep = getattr(w, "keepout", None) or ()
-        if any((w.blocked(t) and t not in movable) or t in keep or t in lanes for t in tiles):
+        # the floorplan's reserved ground (the spine corridor and the slots) too: a fresh design keeps off it (its
+        # Grid takes zones.refused as keepout), and a saved one moved onto it did not (run 20261130-150303: the
+        # copper-cable factory, site 63, stood on the bus corridor with 3 assemblers and their chests)
+        z = getattr(w, "zones", None)
+        try:
+            refused = z.refused() if z is not None else ()
+        except Exception:  # noqa: BLE001 - no floorplan: nothing reserved
+            refused = ()
+        if any((w.blocked(t) and t not in movable) or t in keep or t in lanes or t in refused for t in tiles):
             return "taken"
         res = getattr(w, "resources", None) or {}
         if off_ore and any(t in ts for ts in res.values() for t in tiles):
@@ -2516,10 +2864,12 @@ class Pumpjack(Module):
     describe = ("pumpjacks on the nearest crude-oil wells, each with a pole, wired to the power network. Pumping "
                 "crude oil completes the oil-processing trigger technology (refinery, chemical plant). The oil "
                 "stays in the pumpjacks: no module pipes it to a refinery yet. Needs oil-gathering researched "
-                "(red + green; the crew queues it) and 5 steel per pumpjack (the crew smelts it). args: {count: 1-8}")
+                "(red + green; the crew queues it) and 5 steel per pumpjack (the crew smelts it). Each well gives its own yield "
+                "(amount / 30000 crude a second): size the count from the crude needed. args: {count: 1-12}")
 
     WELLS_MIN = 3                # crude wells known before the pumpjacks settle on fewer (assess.OIL_WELLS_MIN)
-    MAX = 8                      # pumpjacks one goal places at most (more wells found: more of them pumped)
+    MAX = 12                     # pumpjacks one goal places at most (sized from crude demand on the wells' yields:
+                                 # blue science at 10/min draws ~800 crude, which poor wells give only 6+ of)
 
     def kit(self, w, base, p):
         n = max(1, min(self.MAX, int(p.get("count", 1))))
@@ -2572,14 +2922,19 @@ class Pumpjack(Module):
             if any(w.blocked(t) for t in tiles):
                 last = f"well at ({x}, {y}) is covered"
                 continue
+            facing = self._facing(w, (x, y), home)
             try:
-                w.place("pumpjack", x, y, "north", tiles)
+                w.place("pumpjack", x, y, facing, tiles)
             except BuildError as exc:                   # wells too close to each other, cliffs: the next one
                 last = str(exc)
                 continue
             site.params["count"] += 1
             placed.append((x, y))
-            pole = next((t for t in self._beside(tiles) if w.free({t})), None)
+            try:                                        # the pole keeps off the crude output's pipe tile
+                out = {tuple(pt["target"]) for pt in w.kn.ports("pumpjack", x, y, facing)}
+            except Exception:  # noqa: BLE001 - no catalog
+                out = set()
+            pole = next((t for t in self._beside(tiles) if t not in out and w.free({t})), None)
             if pole is not None:
                 w.place("small-electric-pole", pole[0] + 0.5, pole[1] + 0.5, "north", {pole})
                 site.poles.append(pole)
@@ -2587,6 +2942,27 @@ class Pumpjack(Module):
             raise BuildError(f"no pumpjack could be placed on {len(wells)} known crude-oil wells (last: {last[:160]})")
         site.centre = (sum(q[0] for q in placed) / len(placed), sum(q[1] for q in placed) / len(placed))
         return site                      # the crew wires it to the network and checks it has power
+
+    @staticmethod
+    def _facing(w, at, home) -> str:
+        """The direction whose crude output a pipe can take: its tile free for a pipe (no building, lane or
+        reserved land; the zones' oil corridor is fine), the side toward the base first. Run 20261130-150303: every
+        pumpjack faced north, one output tile lay on the floorplan's spine, and no crude pipe could ever start."""
+        from .world import pipe_free_fn
+        kn = getattr(w, "kn", None)
+        if kn is None or not hasattr(kn, "ports"):
+            return "north"
+        ok = pipe_free_fn(w, "crude-oil")
+        dirs = ("north", "east", "south", "west")
+        try:
+            ports = {d: [pt["target"] for pt in kn.ports("pumpjack", at[0], at[1], d)] for d in dirs}
+        except Exception:  # noqa: BLE001 - no catalog: as before
+            return "north"
+        good = [d for d in dirs if ports[d] and all(ok(t) for t in ports[d])]
+        if not good:
+            return "north"
+        hub = home or at
+        return min(good, key=lambda d: min(math.dist((t[0] + 0.5, t[1] + 0.5), hub) for t in ports[d]))
 
     @staticmethod
     def _beside(tiles: set) -> list[Tile]:
@@ -2598,8 +2974,66 @@ class Pumpjack(Module):
                 (x0 - 1, y0), (x1 + 1, y0), (x0 - 1, y1), (x1 + 1, y1)]
 
 
+class Depot(Module):
+    """The crew's construction plates: one chest by a powered pole near the base, an inserter filling it from a
+    belt that the link step lays from a source with plates to spare. The crew builds from its own inventory, and
+    by mid-game every plate the base makes leaves on a belt (lines, columns), so it had nothing to take: run
+    20261130-103306 smelted its own plates in hand-fed furnaces 173 times and hand-mined their ore 70 times, 80
+    game seconds for every 40 ore."""
+    name = "depot"
+    describe = ("a construction depot: a chest by the base that a belt fills with one plate (its port wants "
+                "RATE a minute), where the crew takes the plates its builds need. The crew builds one by itself when "
+                "it would otherwise smelt and hand-mine for a build. args: {item}")
+    RATE = 30.0                       # a minute: a share of a line, never its whole flow
+
+    def kit(self, w, base, p):
+        return {"iron-chest": 1, "inserter": 1, "small-electric-pole": 1}
+
+    @staticmethod
+    def tiles(x: int, y: int) -> dict:
+        """A north-to-south column: the belt's approach, its end, the inserter (it picks from the end, to its north)
+        and the chest."""
+        return {"approach": (x, y - 2), "end": (x, y - 1), "inserter": (x, y), "chest": (x, y + 1)}
+
+    def build(self, w, base, p):
+        item = p.get("item")
+        if not item:
+            raise BuildError("a depot needs an item")
+        poles = base.powered_poles()
+        if not poles:
+            raise BuildError("a depot's inserter needs power: build steam_power first")
+        home = base.centre or w.pos
+        free_belt = getattr(w, "free_belt", None) or (lambda t: True)
+        best = None
+        for px, py in sorted(poles, key=lambda q: math.dist(q, home))[:12]:
+            for dx in range(-2, 3):                   # the inserter inside the pole's 5x5 supply area
+                for dy in range(-2, 3):
+                    x, y = px + dx, py + dy
+                    t = self.tiles(x, y)
+                    if not w.free({t["inserter"], t["chest"]}) or not all(free_belt(q) for q in (t["end"],
+                                                                                              t["approach"])):
+                        continue
+                    d = math.dist((x, y), home)
+                    if best is None or d < best[0]:
+                        best = (d, x, y)
+            if best is not None:
+                break
+        if best is None:
+            raise BuildError(f"no room for a {item} depot by the powered poles near the base")
+        _, x, y = best
+        t = self.tiles(x, y)
+        w.place("iron-chest", t["chest"][0] + 0.5, t["chest"][1] + 0.5, "north", {t["chest"]})
+        w.place("inserter", t["inserter"][0] + 0.5, t["inserter"][1] + 0.5, "north", {t["inserter"]})
+        w.keepout |= {t["end"], t["approach"]}          # nothing walls its belt's way in
+        site = Site(self.name, {"item": item, "ports": [{
+            "item": item, "end": list(t["end"]), "approach": list(t["approach"]), "inserter": list(t["inserter"]),
+            "chest": list(t["chest"]), "per_minute": self.RATE, "fed": None}]}, (x + 0.5, y + 0.5))
+        site.chests.append((t["chest"][0] + 0.5, t["chest"][1] + 0.5, item))
+        return site
+
+
 MODULES: dict[str, Module] = {m.name: m for m in (BurnerMine(), SteamPower(), Labs(), ResearchStation(), Factory(),
-                                                  Pumpjack(), ElectricMine())}
+                                                  Pumpjack(), ElectricMine(), Depot())}
 
 import sys as _sys  # noqa: E402
 
@@ -2607,3 +3041,5 @@ if f"{__package__}.workshop" not in _sys.modules:      # workshop and silo regis
     from . import workshop as _workshop  # noqa: E402,F401
 if f"{__package__}.outposts" not in _sys.modules:      # so do the outpost and its smelting column
     from . import outposts as _outposts  # noqa: E402,F401
+if f"{__package__}.oil_zone" not in _sys.modules:      # and the oil block in the floorplan's oil slots
+    from . import oil_zone as _oil_zone  # noqa: E402,F401

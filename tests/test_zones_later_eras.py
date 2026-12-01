@@ -55,7 +55,10 @@ def test_a_later_eras_factory_waits_for_its_slot_once_the_era_is_near_then_gives
     crew = _crew_for(z, base, unlocked=set())
     minute = {"now": 100.0}
     crew._minute = lambda: minute["now"]
-    assert zones.waits_for_zone(crew, "chemical-science-pack") is None          # blue's recipes not in: as asked
+    why = zones.waits_for_zone(crew, "chemical-science-pack")                 # blue's research still coming
+    assert why and "researched" in why
+    minute["now"] += zones.ERA_WAIT_MAX + 1
+    assert zones.waits_for_zone(crew, "chemical-science-pack") is None          # that wait ran out: as asked
     crew.kn.unlocked |= zones.OPEN_RECIPES[2]
     why = zones.waits_for_zone(crew, "chemical-science-pack")
     assert why and "era 2" in why
@@ -64,6 +67,32 @@ def test_a_later_eras_factory_waits_for_its_slot_once_the_era_is_near_then_gives
     assert zones.waits_for_zone(crew, "chemical-science-pack") is None          # it could not open: free-form
 
 
+def test_an_eras_own_recipe_researched_early_waits_for_its_slot_too():
+    w, z, base = _segment1_built(FIXTURE)
+    crew = _crew_for(z, base, unlocked={"advanced-circuit"})
+    minute = {"now": 100.0}
+    crew._minute = lambda: minute["now"]
+    why = zones.waits_for_zone(crew, "advanced-circuit")                     # blue science not researched yet
+    assert why and "era 2" in why and "chemical-science-pack" in why
+    assert "era 2" in (zones.waits_for_zone(crew, "chemical-science-pack") or "")   # not researched yet: waits
+    minute["now"] += zones.ERA_WAIT_MAX + 1
+    assert zones.waits_for_zone(crew, "advanced-circuit") is None               # the era never came: free-form
+    crew.kn.unlocked |= zones.OPEN_RECIPES[2]                                  # the rest comes in much later
+    why = zones.waits_for_zone(crew, "chemical-science-pack")
+    assert why and "era 2" in why                                              # a fresh wait, not the used-up one
+
+
+def test_every_later_era_slot_item_is_one_of_its_eras_own_recipes():
+    """An item a later era puts in a slot waits for it only if it is one of OPEN_RECIPES[era] (else, researched
+    before the era, it would go up outside the zones)."""
+    from atlas.plan.graph import Kit
+    kit = Kit.for_research(set())
+    for n in sorted(zones.SEGMENTS):
+        if n == 1:
+            continue
+        earlier = {s.product for m in zones.SEGMENTS if m < n for s in zones.segment_specs(m, kit)}
+        new = {s.product for s in zones.segment_specs(n, kit)} - earlier
+        assert new <= zones.OPEN_RECIPES[n], (n, new - zones.OPEN_RECIPES[n])
 def test_the_silo_goes_into_the_floorplans_silo_slot():
     from brain.workshop import Silo
     w, z, base = _segment1_built(FIXTURE)
@@ -77,17 +106,27 @@ def test_the_silo_goes_into_the_floorplans_silo_slot():
 
 def test_a_built_block_that_still_covers_the_next_eras_rate_is_kept_not_torn_down():
     """Run 4f7178: blue's take-over reworked red and green science (15/min in both eras) only because the kit had
-    moved on to faster machines. They stay built now; the blocks whose rate grew are reworked."""
+    moved on to faster machines. Linear growth: nothing built is reworked at all, the labs included (they have
+    blue's lane from the start); a block the new era wants more of keeps its design and gets a target to grow to."""
     w, z, base = _segment1_built(FIXTURE)
     crew = _crew_for(z, base)
     assert z.ready(2, crew)[0]
     logs = []
+    built1 = set(z.opened[1]["built"])
     z.open_segment(2, w, z.segment(1).kit, log=logs.append)
     kept = set(z.opened[2]["built"])
-    reworked = {r["key"] for r in z.opened[2]["rework"]}
-    assert {"make-automation-science-pack#0", "make-logistic-science-pack#0"} <= kept
-    assert "labs#0" in reworked                                    # the labs take blue too: a new design
-    assert z.opened[2]["keep_cover"]
+    assert built1 <= kept and "labs#0" in kept
+    assert z.opened[2]["rework"] == [] and z.opened[2]["keep_all"]
+    seg1, seg2 = z.segment(1), z.segment(2)
+    old = {b.key: b for b in seg1.blocks}
+    for b in seg2.blocks:
+        if b.key in built1:
+            assert b.wd is old[b.key].wd and b.slot.id == old[b.key].slot.id      # stands as built
+    for key, t in z.opened[2]["targets"].items():
+        assert key in built1 and t > float(old[key].spec.per_s)                    # to grow toward
+        assert zones.block_target(z, z.block_by_key(key)) == t
+    labs = next(b for b in seg2.blocks if b.spec.kind == "labs")
+    assert "chemical-science-pack" in {t["item"] for t in labs.taps}              # blue's line reaches the labs
 
 
 def test_a_workshop_goal_for_a_slot_item_becomes_a_factory_goal_fluid_items_stay_workshops():

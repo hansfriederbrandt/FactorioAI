@@ -131,3 +131,17 @@ def test_a_build_still_placing_runs_past_its_budget_up_to_a_hard_cap():
     crew.w.steps = ["make"]                                   # still gathering its kit, nothing placed yet
     now["t"], crew.w.last_place_tick = 45 * MIN, 44 * MIN
     assert crew._over_budget().startswith("over budget")
+
+
+def test_the_overseers_orders_hold_the_plan_back_longer_than_other_fixes():
+    order = {"do": "replace", "site": 23, "reflex": "overseer: red and green first"}
+    crew, plan = _queues(urgent=[dict(order), dict(FIX)]), [GREEN]
+    crew.plan_starved_since = 0
+    goal, source, _ = upkeep.next_goal(crew, plan, now=20 * MIN)             # past 8 min: the order still first
+    assert source == "urgent" and goal["site"] == 23
+    goal, source, _ = upkeep.next_goal(crew, plan, now=21 * MIN)             # no order left: aging as before
+    assert source == "aged" and goal is GREEN
+    crew, plan = _queues(urgent=[dict(order)]), [GREEN]
+    crew.plan_starved_since = 0
+    goal, source, _ = upkeep.next_goal(crew, plan, now=upkeep.OVERSEER_HOLD_MIN * MIN)
+    assert source == "aged"                                                  # the hold is capped

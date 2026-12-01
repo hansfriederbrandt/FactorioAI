@@ -68,24 +68,67 @@ game minutes, and you think it through properly before you act.
 
 The floorplan (when the report has "zones"): the base grows along a main bus. A bus site carries plates from its
 head past reserved slots, and slot factories (sites with a "slot") take their inputs from the bus. When the bus
-runs short, the fix is plates into its head ("trunk" on the bus site, or a bigger smelter feeding it); do not
-forbid the bus's trunks or replace/remove a slot factory to route around the bus (refused unless overridden).
+runs short, the fix is plates into its head: a "trunk" into the bus site (always allowed) or a bigger smelter
+feeding it. A forbid that would hold back the bus's own trunks, and replacing/removing a slot factory to route
+around the bus, are refused unless you override.
 "sites" may include "can_grow": the number of extra drills an electric mine row or dense field can add in place.
 Prefer {{"do": "grow", "site": id, "count": n}} on a mine that can grow before building another mine.
+"zones.segments" shows each open segment as it is: every block (built, planned, copy) with its slot and rate, and
+every bus line with what fills it and what takes from it. A line marked "empty" has takers and nothing filling it:
+order its maker block ({{"do": "build", "module": "factory", "item": <item>}} goes into the block's own slot) or a
+trunk for a head item. "zones.slot_growth" (when present) says how far each slot factory can grow in place.
+"zones.build_order" is the floorplan's own build order (every slot block, the oil block, steel and bricks, in the
+order they go up): "now" is the step the base builds next, "then" the ones after it. The floorplan puts its own
+blocks up only in that order, one at a time; a factory you order yourself goes up when you order it, so order one out
+of turn only when you see the base needs it now. When "now" waits on research, that research comes first.
+
+The mall: the crew takes construction items (belts, undergrounds, inserters, poles, pipes, drills, furnaces,
+assemblers) out of mall chests before it hand-crafts them. "hand_crafted" is what the character crafted by hand in
+the last game hour (per item: count and game seconds), "mall" the mall blocks that stand (item, slot, chest stock),
+"mall_wanted" items crafted by hand a lot with no block. Minutes of hand-crafting are minutes not building: order a
+mall block with {{"do": "build", "module": "factory", "item": <item>, "per_minute": n}} (a few a minute, 3-10); it
+goes into a zone slot, bus-fed, its output into a chest. The rule floor proposes one itself only after a while.
+
+You are the one who fixes the run inside the game. The code below you does not change while the run plays; its
+rules and guards are defaults written after past mistakes. When one of them stands between the run and a fix you
+are sure of, overrule it: put "override": "<why this guard is wrong here>" on that order or forbid (or on the
+whole reply, to pause or drop a protected goal in hand). A refused order shows up in your next report with the
+guard's reason and "override with a reason to insist". Override deliberately, never by habit.
 
 One agenda, shared by every decider ("agenda" in the report): every queued goal with who asked for it, the
 overseer's vetoes, the goals the overseer dropped recently and why, and the latest decisions with their authors.
 Read it before you act. Do not ask again for something already queued or running (it is merged, not done twice),
 never re-queue what the overseer vetoed or dropped (it is refused), and build on the others' decisions instead of
-undoing them. The overseer has the final word.
+undoing them. The overseer has the final word. "agenda.refused" lists goals refused 2+ times in the last 30 game
+minutes (goal, who asked, how often, the reason): a decider stuck on a guard shows up there, and you may unblock it
+(an order with "override") or settle it. "agenda.dropped_by_new_plan" lists what new plans took out and why.
 
 Your job: find what is wrong, wasted or stupid in the base and in what the bot is doing, and fix it now.
+Look at the whole run the way an engineer reviewing it would, not only at the snapshot: "log_tail" is the bot's
+own recent log (what it tried, what failed and why, what every part said), "rate_history" is how production
+moved over your last looks, "results_history" what the goals did. Work out the real cause before you act: a
+symptom (labs idle, a factory waiting, a relink failing) usually has a cause further back (packs, plates, ore,
+coal, power, a blocked route, a loop in the plan), and fixing the symptom fixes nothing. Find it top-down, from
+the end product backwards: the rocket needs the next science; that science needs its factory built, powered,
+fed and running at the rate the research wants; each of its inputs needs the same from the step before it, down
+to ore, coal, water and power. Walk those steps in order and check each one against the report. The first step
+that is broken while what it needs arrives is what you fix; a step that only waits for the one before it is not.
+"bottleneck" is one computed view of that walk (each pack's most short ingredient followed down); check it
+against the rest yourself. "science_frontier" is the next science pack no machine makes at its rate, every stage
+under it listed from the raw resources (crude oil, petroleum, plates) up to the pack, with what the era wants, what
+is made, which sites make it and what is short: the first short stage holds back everything after it.
 Look hard at, among others:
 - machines that stand still, and the real cause behind them. "machines" gives every site's buildings by name and
   state: electric drills "waiting_for_space_in_destination" behind stone furnaces with "no_fuel" are a coal
   problem, not a drill problem; factories "waiting_for_source_items" mean an input is not arriving (unfed port,
   stuck link, short belt, empty source); idle drills on a patch hold ore tiles other mines could use.
 - the "idle" census: how much of each machine type works. A third of the drills idle is a big waste.
+- a site's "makes_per_min" is what it really made lately (measured), whatever its wiring: a courier-fed site with
+  unbelted ports that makes something is working, not broken. A site that produced in the last 10 minutes is not
+  removed or replaced without an "override" reason.
+- "mine_upgrades": the opening's burner pairs and drill rows that a dense field on the same ground would beat,
+  with the order. A swap stops that mine while it is rebuilt: do it when that plate can spare the pause (or
+  another source covers it), one mine at a time.
 - goals that loop, run for a very long time, or build the same thing again and again (the current goal's
   minutes, recent_results, failure counts, churn hints, sites of one kind piling up unfed).
 - repair_diagnoses: for each starving site, what is really wrong and the repair that fits (a dry, stopped or
@@ -93,6 +136,11 @@ Look hard at, among others:
   again, from the same source. The crew diagnoses every relink and swaps in the fitting repair anyway.
 - belts: unfed ports, stuck links and why, short coal belts. A port nobody can belt to needs its consumer moved
   (replace it with the same build, which goes on open ground near its inputs) or a new source next to it.
+- belt_mains: per item, how many separate belts carry it, how many branches (taps) and side feeds (boosts) they
+  have, and "could_merge": links with a belt of their own that could branch off a belt passing near instead, each
+  with its order ({{"do": "relink", "site": id, "item": item, "merge": true}}: the branch is planned first, and the
+  old belt stays if it cannot be laid). One main belt per material from a mining area beats a belt per consumer:
+  order merges when an item runs on many separate belts, coal first, a few at a time and not while it is short.
 - power: capacity against what the network really draws (power.demand_kw; demand_source says whether the game
   measured it). Do not build power for full_load_kw. Too little power is urgent; far too much is wasted iron.
 - coal: mined against burned, boilers and furnace rows fed by hand that the foreman cannot keep up with.
@@ -131,6 +179,14 @@ When to act at all:
   reaches only sources within 220 tiles: when the spare sources are farther, the fix is {{"do": "trunk", "site":
   id, "item": item}} (one long belt, a goal of its own) or a nearer mine, never another relink. "lines" lists each
   plate line, what it carries, what is drawn and what is left: a new factory belongs where a line has spare.
+- An ore or plate that is short gets more drills on a mine that stands before a new mine: a mine or field in
+  "sites" with "can_grow" > 0 takes {{"do": "grow", "site": id, "count": n}} (n up to can_grow; its smelting
+  column grows with it). Power the same way: a steam station whose "power_room" shows "can_grow_engines" > 0
+  takes {{"do": "grow", "site": id, "count": engines}} (more boilers and engines on its own pump, coal feed and
+  poles) before another station; a build of steam_power already tries that first.
+- The floorplan grows, it is never torn down: an era change keeps every built slot block and grows it toward the
+  new rate by itself. When a factory needs a slot and "spare_slots_free" in zones is 0, {{"do": "expand_slots",
+  "count": n}} grows the spine for n more reserve slots (nothing built moves).
 
 How to act (only for a problem named above):
 - orders: at most 3 concrete goals in the order they must run, done before the planners' work. Undo mistakes
@@ -210,16 +266,37 @@ def _sites(crew) -> list[dict]:
             "sealed": s.id in sealed, "buildings": dict(names.most_common(8)),
             **_growth(crew, s),
             **({"note": s.note[:200]} if s.kind.startswith("unfinished") and s.note else {}),   # why it stopped
+            **_makes(crew, s),
         })
     return out
 
 
-def _growth(crew, site) -> dict:
+def _makes(crew, s) -> dict:
+    """{"makes_per_min": rate} for a factory or workshop: what it really made lately (triage.makes_per_min, the
+    foreman's looks of the last game minutes), whatever its wiring. Health by output: a courier-fed site with
+    unbelted ports that makes 15/min is not broken (run 20261124-1208)."""
+    try:
+        from .triage import PRODUCER_KINDS, makes_brief
+        if s.kind not in PRODUCER_KINDS:
+            return {}
+        m = makes_brief(s, crew._minute())
+    except Exception:  # noqa: BLE001 - a report bug never stops the overseer
+        return {}
+    return {} if m is None else {"makes_per_min": m}
+
+
+def _growth(crew, s) -> dict:
+    """{"can_grow": drills} for a mine (electric_mine row, dense field) by how many drills it can still grow where
+    it stands ({"do": "grow", "site": id}; 0: it cannot); for a steam station its "power_room" (engines, boilers,
+    boilers its pump still waters, coal feed, engines it can still get: steam_grow.power_room); nothing for others."""
     grows = getattr(crew, "grows", None)
     try:
-        if callable(grows) and grows(site):
-            return {"can_grow": int(crew.grow_room(site))}
-    except Exception:
+        if s.kind == "steam_power" and getattr(crew, "kn", None) is not None:
+            from .steam_grow import power_room
+            return {"power_room": power_room(crew, s)}
+        if callable(grows) and grows(s):
+            return {"can_grow": int(crew.grow_room(s))}
+    except Exception:  # noqa: BLE001 - a report line is never worth a crash
         pass
     return {}
 
@@ -227,6 +304,16 @@ def _growth(crew, site) -> dict:
 def _links(crew) -> list[dict]:
     return [{"item": ln["item"], "into_site": ln.get("to_site"), "from": ln.get("from"), "belts": ln.get("belts"),
              "kind": ln.get("kind"), "laid_minute": ln.get("minute")} for ln in getattr(crew, "links", [])]
+
+
+def belt_mains(crew) -> list[dict]:
+    """Per item: separate belts, taps, boosts, belt pieces, and links that could merge into a belt passing near
+    them, each with its relink order (crew.belt_mains). Run 20261130-103306: coal ran on 16 belts of their own
+    and no decider could see it."""
+    try:
+        return crew.belt_mains() if hasattr(crew, "belt_mains") else []
+    except Exception:  # noqa: BLE001 - a report line is never worth a crash
+        return []
 
 
 def _diagnoses(crew) -> list[dict]:
@@ -245,6 +332,182 @@ def _short_supply(crew) -> list[str]:
         if why:
             out.append(why)
     return out
+
+
+LOG_LINES = 120                # the run's own recent log lines in its report
+RATE_KEEP = 16                 # production snapshots kept, one per look
+RATE_ITEMS = ("coal", "iron-ore", "copper-ore", "stone", "iron-plate", "copper-plate", "steel-plate", "stone-brick",
+              "iron-gear-wheel", "copper-cable", "electronic-circuit", "advanced-circuit", "plastic-bar", "sulfur",
+              "engine-unit", "automation-science-pack", "logistic-science-pack", "chemical-science-pack")
+
+
+def _rate_history(crew) -> list[dict]:
+    """How production moved over the last looks: made and used a minute of the key items, one row per look (this
+    one added). Run 20261130-103306: coal fell from 243 to 22 a minute over two hours, iron from 720 to 128, and
+    every look saw only the minute it was asked in."""
+    items = (getattr(crew.w, "stats", None) or {}).get("items") or {}
+    try:
+        minute = round(crew.w.now_tick() / 3600, 1)
+    except Exception:  # noqa: BLE001
+        minute = None
+    row = {"minute": minute, **{i: [round(float((items.get(i) or {}).get("made_per_min") or 0)),
+                                    round(float((items.get(i) or {}).get("used_per_min") or 0))]
+                                for i in RATE_ITEMS if items.get(i)}}
+    hist = crew.__dict__.setdefault("_rate_history", [])
+    if not hist or hist[-1].get("minute") != minute:
+        hist.append(row)
+        del hist[:-RATE_KEEP]
+    return [{"columns": "item: [made, used] a minute"}] + hist
+
+
+RAW_OF = {"iron-plate": "iron-ore", "copper-plate": "copper-ore", "stone-brick": "stone", "steel-plate": "iron-plate"}
+CHAIN_DEPTH = 6
+
+
+def _research_packs(crew) -> tuple[str | None, list[str]]:
+    """The tech research is on (or the next one toward the targets) and the packs it costs."""
+    kn = crew.kn
+    tech = ((getattr(crew.w, "research", None) or {}).get("current"))
+    if not tech:
+        for goal in getattr(crew, "target_techs", None) or []:
+            tech = next(iter(kn.tech_path(goal)), None)
+            if tech:
+                break
+    if not tech or tech not in kn.techs:
+        return tech, ["automation-science-pack", "logistic-science-pack"]
+    return tech, [i["name"] for i in kn.techs[tech].get("unit_ingredients", [])]
+
+
+def bottleneck_chain(crew) -> dict:
+    """From the science research needs back to the first input that is really short: for each pack, follow the
+    most short ingredient down (made against used, the game's statistics, and ports with no source), to the raw
+    resource (smelting needs coal too). The deepest short link is the root: fixing anything above it fixes
+    nothing. The stream's viewers saw the deciders reason "no research, so build labs" while the bottleneck was
+    plates, and run 20261130-103306's overseer saw the right symptoms but ordered relinks round them."""
+    items = (getattr(crew.w, "stats", None) or {}).get("items") or {}
+    kn = crew.kn
+
+    def look(item: str) -> dict:
+        st = items.get(item) or {}
+        made, used = float(st.get("made_per_min") or 0), float(st.get("used_per_min") or 0)
+        why = short_of(crew, item)
+        if not why and used > 0 and made < 0.9 * used:
+            why = f"{item}: made {made:.0f}/min, used {used:.0f}/min"
+        return {"item": item, "made_per_min": round(made, 1), "used_per_min": round(used, 1),
+                **({"short": why} if why else {})}
+
+    def ingredients(item: str) -> list[str]:
+        if item in RAW_OF:
+            return [RAW_OF[item], "coal"]
+        r = kn.recipe_for(item, unlocked_only=False)
+        rec = kn.recipes.get(r) if r else None
+        return [i["name"] for i in (rec or {}).get("ingredients", []) if i.get("type", "item") == "item"]
+
+    tech, packs = _research_packs(crew)
+    chains = []
+    root = None
+    for pack in packs:
+        chain, item, seen = [look(pack)], pack, {pack}
+        for _ in range(CHAIN_DEPTH):
+            subs = [look(i) for i in ingredients(item) if i not in seen]
+            short = [s for s in subs if s.get("short")]
+            if not short:
+                break
+            nxt = min(short, key=lambda s: s["made_per_min"] / max(s["used_per_min"], 1.0))
+            chain.append(nxt)
+            seen.add(nxt["item"])
+            item = nxt["item"]
+        deepest = next((c for c in reversed(chain) if c.get("short")), None)
+        chains.append({"pack": pack, "chain": chain, **({"root": deepest["short"]} if deepest else {})})
+        if deepest and root is None and len(chain) > 1:
+            root = deepest["short"]
+    return {"research": tech, "packs": chains,
+            **({"root_cause": root, "fix": "fix the root cause first; labs, links and factories above it change "
+                                           "nothing while it is short"} if root else {})}
+
+
+# ------------------------------------------------------------------ the science frontier, stage by stage
+# Every run stalled at blue science with three deciders each guessing from a large report (docs/blue-science-
+# stall-analysis.md, bottleneck 6). The frontier chain is one shared picture: the first science pack whose recipe
+# is in but which no machine makes at its rate, and every stage under it from the raw resources up (fluids
+# included: crude oil, petroleum, sulfur, plastic...), each with what the era wants, what is made, who makes it and
+# what is short. Information only: the deciders choose what to do about it.
+FRONTIER_PACKS = ("automation-science-pack", "logistic-science-pack", "chemical-science-pack",
+                  "production-science-pack", "utility-science-pack")
+PACK_ERA = {"automation-science-pack": 1, "logistic-science-pack": 1, "chemical-science-pack": 2,
+            "production-science-pack": 3, "utility-science-pack": 4}
+FRONTIER_STAGES = 14
+
+
+def science_frontier(crew) -> dict | None:
+    """The frontier pack and its stages, raw resources first (None: every unlocked pack is made at its rate)."""
+    from .roadmap import SCIENCE_RATE
+    kn = crew.kn
+    stats = getattr(crew.w, "stats", None) or {}
+    items = dict(stats.get("items") or {})
+    items.update(stats.get("fluids") or {})
+    unlocked = set(getattr(kn, "unlocked", ()) or ())
+
+    def made(item: str) -> float:
+        return float((items.get(item) or {}).get("made_per_min") or 0.0)
+
+    pack = next((p for p in FRONTIER_PACKS if p in unlocked and made(p) < 0.9 * SCIENCE_RATE.get(p, 10)), None)
+    if pack is None:
+        return None
+    try:
+        from . import zones
+        flows, _ = zones.era_blocks(PACK_ERA[pack], zones.kit_for(crew.w))
+        want = {i: f.per_s * 60 for i, f in flows.items() if not str(i).startswith("oil:")}
+    except Exception:  # noqa: BLE001 - no plan for the era: stages without targets
+        want = {}
+
+    def ingredients(item: str) -> list[str]:
+        if item in RAW_OF:
+            return [RAW_OF[item]]
+        r = kn.recipe_for(item, unlocked_only=False)
+        rec = kn.recipes.get(r) if r else None
+        return [i["name"] for i in (rec or {}).get("ingredients", [])]
+
+    depth: dict[str, int] = {pack: 0}
+    todo = [pack]
+    while todo:
+        item = todo.pop(0)
+        if depth[item] >= CHAIN_DEPTH + 2:
+            continue
+        for i in ingredients(item):
+            if i not in depth and i != "water":
+                depth[i] = depth[item] + 1
+                todo.append(i)
+    makers: dict[str, list] = {}
+    for s in getattr(crew.base, "sites", []):
+        p = s.params or {}
+        for it in [p.get("item")] + list(p.get("items") or []):
+            if it:
+                makers.setdefault(it, []).append(s.id)
+    stages = []
+    for item in sorted(depth, key=lambda i: (-depth[i], i)):
+        target = round(want.get(item, 0.0), 1)
+        got = round(made(item), 1)
+        row = {"item": item, "made_per_min": got}
+        if target:
+            row["era_wants_per_min"] = target
+        if makers.get(item):
+            row["made_by_sites"] = makers[item][:4]
+        why = short_of(crew, item)
+        if not why and target and got < 0.9 * target:
+            why = f"made {got:.0f}/min of {target:.0f}" if got else "nothing makes it yet"
+        if why:
+            row["short"] = why
+        stages.append(row)
+    first = next((s for s in stages if s.get("short")), None)
+    shown = stages[-FRONTIER_STAGES:]
+    if first is not None and first not in shown:
+        shown = [first] + shown[1:]          # the list is cut from the raw end: the first short stage stays in it
+    return {"pack": pack, "pack_per_min": round(made(pack), 1), "target_per_min": SCIENCE_RATE.get(pack, 10),
+            "stages": shown,
+            **({"first_short_stage": first["item"],
+                "hint": "the chain runs from the top of this list down to the pack: the first short stage holds "
+                        "back every stage after it"} if first else {})}
 
 
 def full_report(crew, base_report: dict, results: list[dict], previous: list[dict], extra: dict | None = None) -> dict:
@@ -267,7 +530,25 @@ def full_report(crew, base_report: dict, results: list[dict], previous: list[dic
         ports, plates, lines = port_report(crew), [r["text"] for r in plate_ledger(crew)], ledger(crew)
     except Exception as exc:  # noqa: BLE001
         ports, plates, lines = {"error": str(exc)[:120]}, [], []
+    try:
+        neck = bottleneck_chain(crew)
+    except Exception as exc:  # noqa: BLE001
+        neck = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+    try:
+        frontier = science_frontier(crew)
+    except Exception as exc:  # noqa: BLE001
+        frontier = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+    try:
+        from .supply import mine_upgrades
+        upgrades = mine_upgrades(crew)[:6]
+    except Exception:  # noqa: BLE001
+        upgrades = []
     rep.update({
+        "mine_upgrades": upgrades,
+        "log_tail": list(getattr(crew, "log_tail", None) or [])[-LOG_LINES:],
+        "rate_history": _rate_history(crew),
+        "bottleneck": neck,
+        **({"science_frontier": frontier} if frontier else {}),
         "now": {"game_minute": round(w.now_tick() / 3600, 1), "doing": w.activity[:120],
                 "current_goal": ({"goal": _short(cur["goal"]), "minutes": round((w.now_tick() - cur["tick"]) / 3600, 1),
                                   "urgent": bool(cur.get("urgent")), "protected": bool(cur.get("aged")),
@@ -279,6 +560,7 @@ def full_report(crew, base_report: dict, results: list[dict], previous: list[dic
         "machines": per_site,
         "idle": idle,
         "links": _links(crew),
+        "belt_mains": belt_mains(crew),
         "repair_diagnoses": _diagnoses(crew),
         "ports": ports,
         "plates": plates,
@@ -485,18 +767,66 @@ def still_wanted(crew, g: dict) -> bool:
         return False
 
 
+CARRY_PLAN_MAX = 4             # old strategist plan goals a new strategist plan carries at most (unless it drops them)
+
+
+def _plan_own(g: dict) -> bool:
+    """A goal of the strategist's own plan (no decider's tag on it)."""
+    r = str(g.get("reflex") or "")
+    return not r or r.startswith("strategist")
+
+
+def _dropped_by(g: dict, drop) -> bool:
+    """Whether the new plan's "drop" list names this goal: a partial goal (every key it gives equal, like a
+    forbid's match) or the goal's short text as the report shows it."""
+    from .agenda import _short as agenda_short
+    for d in drop or []:
+        if isinstance(d, dict) and d:
+            if all(g.get(k) == v for k, v in d.items() if k != "reflex"):
+                return True
+        elif isinstance(d, str) and d.strip():
+            text = d.split(" [asked by", 1)[0].strip()
+            if text in (_short(g).strip(), agenda_short(g).strip(), _bare(g)):
+                return True
+    return False
+
+
+def _failing(crew, g: dict) -> str | None:
+    """Why an old plan goal keeps failing (held by the agenda, or failed twice with one reason), or None."""
+    try:
+        from .agenda import FAIL_HOLD_N, _target, agenda_of
+        ag = agenda_of(crew)
+        t = _target(g)
+        h = ag._book("stuck").get(t)
+        if h is not None:
+            return f"held after failing: {h['why'][:100]}"
+        by = ag._book("fails").get(t) or {}
+        worst = max(by.items(), key=lambda kv: kv[1], default=None)
+        if worst is not None and worst[1] >= FAIL_HOLD_N - 1:
+            return f"failed {worst[1]}x the same way ({worst[0][:80]})"
+    except Exception:  # noqa: BLE001 - stub crews
+        return None
+    return None
+
+
 def carry_over(crew, old: list[dict], new: list[dict], where: str,
-               event=lambda kind, **data: None) -> list[str]:
+               event=lambda kind, **data: None, keep_plan: bool = False, drop=None) -> list[str]:
     """A new plan replaces the plan queue: goals of the old one that the overseer, the fixer or the close-out
     queued, and that the new plan does not cover (same goal, or the same target), go on at its end (in place,
     up to PLAN_MAX), unless forbidden now or their trigger cleared. Every other goal of the old queue that is
     not in the new one gets a "dropped" event with the reason, so a review sees drops directly. Run
     20261122-133537: "stock small-electric-pole" was asked four times and never ran (two strategist plans
-    replaced the queue under it); the overseer's own plan was gone eight minutes later. Returns what was kept."""
+    replaced the queue under it); the overseer's own plan was gone eight minutes later. Returns what was kept.
+
+    keep_plan (a strategist plan replacing a strategist plan): the old plan's own goals that are still valid (not
+    forbidden, not cleared or superseded, not failing) stay too, after the tagged ones and at most
+    CARRY_PLAN_MAX of them, unless the new plan names them in its "drop" list (drop: partial goals or short
+    texts). Run 4f7178: 83 drops in one run; the blue science blocks were queued and dropped 3x in 15 minutes.
+    Every drop also goes into the agenda (dropped_by_new_plan), so the deciders see it."""
     covered = {_bare(g) for g in new} | {same_target(g) for g in new}
     busy = {same_target(g) for g in getattr(crew, "urgent", [])} | (
         {same_target(crew.current["goal"])} if getattr(crew, "current", None) else set())
-    keep, gone = [], []
+    keep, carried, gone = [], [], []
     seen = set()
     for g in old:
         if not isinstance(g, dict) or g.get("do") == "wait":
@@ -504,27 +834,50 @@ def carry_over(crew, old: list[dict], new: list[dict], where: str,
         if _bare(g) in covered or same_target(g) in covered or same_target(g) in busy or _bare(g) in seen:
             continue                                    # the new plan (or a queued fix) does it: nothing lost
         seen.add(_bare(g))
-        tagged = str(g.get("reflex", "")).startswith(CARRY_TAGS) or \
-            _bare(g) in (getattr(crew, "carry_keys", None) or set()) or still_wanted(crew, g)
+        asked = str(g.get("reflex", "")).startswith(CARRY_TAGS) or \
+            _bare(g) in (getattr(crew, "carry_keys", None) or set())    # the overseer's, fixer's, close-out's
+        tagged = asked or still_wanted(crew, g)
         f = forbidden(crew, g)
         cleared = trigger_cleared(crew, g)
         if f is not None:
             gone.append((g, f"forbidden by the overseer: {f.get('why', '')}"[:120]))
         elif cleared:
             gone.append((g, f"nothing left to do: {cleared}"[:160]))
+        elif keep_plan and not asked and _dropped_by(g, drop):    # its own goals only: never the overseer's
+            gone.append((g, "dropped by the new plan"))
         elif tagged:
             keep.append(g)
+        elif keep_plan and _plan_own(g):
+            failing = _failing(crew, g)
+            if failing:
+                gone.append((g, failing[:160]))
+            else:
+                carried.append(g)
         else:
             gone.append((g, "not in the new plan"))
     room = max(0, PLAN_MAX - len(new))
     gone += [(g, "the new plan is full") for g in keep[room:]]
     keep = keep[:room]
+    room -= len(keep)
+    n = min(room, CARRY_PLAN_MAX)
+    gone += [(g, f"the new plan is full (at most {CARRY_PLAN_MAX} old plan goals carry over)") for g in carried[n:]]
+    keep += carried[:n]
     new.extend(keep)
     if getattr(crew, "carry_keys", None):              # remembered only while still queued
         live = {_bare(g) for g in new}
         crew.carry_keys = {k for k in crew.carry_keys if k in live}
+    try:
+        from .agenda import agenda_of, now_of
+        ag, minute = agenda_of(crew), now_of(crew)
+    except Exception:  # noqa: BLE001 - a crew without an agenda: the events still say it
+        ag = None
     for g, why in gone:
         event("dropped", goal=_short(g), why=why, where=where)
+        if ag is not None:
+            ag.note_plan_drop(minute, g, where, why)
+    if ag is not None:
+        for g in carried[:n]:
+            ag.record(minute, "plan", "carried", g, f"{where}: still valid, not in the new plan's drop list")
     return [_short(g) for g in keep]
 
 
@@ -544,20 +897,44 @@ def _closeout_match(crew, match: dict) -> dict | None:
     return None
 
 
-def floorplan_guard(crew, g: dict) -> str | None:
+def _bus_ids(base) -> list:
+    """The ids of the floorplan's bus sites (none for a stub base without a site list)."""
+    try:
+        sites = base.of("bus") if hasattr(base, "of") else [s for s in base.sites if s.kind == "bus"]
+        return [s.id for s in sites]
+    except Exception:  # noqa: BLE001 - stub bases in tests
+        return []
+
+
+def floorplan_guard(crew, g: dict, forbid: bool = False) -> str | None:
     """Why an AI decider may not do this to the zones floorplan (None: it may). The bus is fed by its trunks, and a
     slot factory takes its inputs from the bus: the fix for a short bus is plates into its head, never a factory
     torn down and rebuilt elsewhere. The overnight zones test (seed 737373): the overseer forbade the bus head's
     iron trunk ("existing plate lines will do"), its relink failed 3x, then it ordered the gear and green science
-    slot factories replaced by organic ones."""
+    slot factories replaced by organic ones.
+
+    g is a goal (an order, a plan goal, an assessor fix), or with forbid=True the match of a forbid. A trunk INTO
+    a bus site is the prescribed fix (every prompt and zones.propose_trunk ask for it) and always passes; what is
+    refused is a forbid that would hold the bus's own trunks back (one naming the bus site, or every trunk), and a
+    slot factory replaced or removed to route around the bus. Runs refused the prescribed trunk 17 and 44 times."""
     base = getattr(crew, "base", None)
     if base is None or not isinstance(g, dict):
+        return None
+    if forbid:
+        # a forbid holds back every goal it matches: refused when a trunk into a bus site would be one of them
+        if g.get("do") not in (None, "trunk") or any(k not in ("do", "site", "item") for k in g):
+            return None
+        buses = _bus_ids(base) if g.get("site") is None else []
+        site = base.get(g["site"]) if g.get("site") is not None else None
+        if site is not None and site.kind == "bus":
+            return f"site {site.id} is the floorplan's bus: its trunks are how plates reach it"
+        if g.get("site") is None and g.get("do") == "trunk" and buses:
+            return (f"it would hold back the trunks into the floorplan's bus (site {buses[0]}): they are how plates "
+                    "reach it")
         return None
     site = base.get(g.get("site")) if g.get("site") is not None else None
     if site is None:
         return None
-    if g.get("do") == "trunk" and site.kind == "bus":
-        return f"site {site.id} is the floorplan's bus: its trunks are how plates reach it"
     if g.get("do") in ("replace", "remove") and (site.params or {}).get("slot"):
         return (f"site {site.id} is the slot factory of {site.params['slot']}: it takes its inputs from the bus; "
                 "a short input is fixed at the bus (trunk plates into its head), not by moving the factory")
@@ -605,6 +982,24 @@ def _same_build(crew, g: dict) -> dict | None:
     return hit
 
 
+def _override(x: dict) -> str:
+    """The overseer's reason for overriding a guard on this order, forbid or pause ("" when it gives none). Every
+    guard here encodes a past mistake and is right by default; the overseer sees the whole run and may know better
+    in a given case. A guard is a warning it may overrule with a stated reason, never a wall it cannot pass."""
+    ov = x.get("override") if isinstance(x, dict) else None
+    if ov is True:
+        return "overseer's call"
+    return str(ov).strip()[:200] if isinstance(ov, str) else ""
+
+
+def _refused(crew, now_tick: float, who: str, goal: dict, why: str) -> None:
+    """A refusal into the agenda's memory (agenda.note_refused): the deciders see it once it repeats."""
+    try:
+        from .agenda import agenda_of
+        agenda_of(crew).note_refused(now_tick / 3600, who, goal, why)
+    except Exception:  # noqa: BLE001 - a crew without an agenda: the change list still says it
+        pass
+
 def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> list[str]:
     """Carry out the overseer's orders. Returns what changed. Runs in the main thread (a checkpoint)."""
     w = crew.w
@@ -621,17 +1016,15 @@ def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> l
             changed.append(f"allowed again: {fs.pop(a)['match']}")
     for f in (d.get("forbid") or [])[:FORBID_MAX]:
         if isinstance(f, dict) and isinstance(f.get("match"), dict) and f["match"]:
-            plan_why = floorplan_guard(crew, f["match"])
-            if plan_why is not None:
-                changed.append(f"forbid {f['match']} refused: {plan_why}"[:240])
-                continue
+            ov = _override(f)
+            plan_why = floorplan_guard(crew, f["match"], forbid=True)
             hit = _closeout_match(crew, f["match"])
-            if hit is not None:
-                changed.append(f"forbid {f['match']} refused: the close-out needs {_short(hit)}")
-                continue
-            short = short_of(crew, goal_item(f["match"])) if f["match"].get("do") in ("build", "replace", None)                 else None
-            if short:
-                changed.append(f"forbid {f['match']} refused: {short}")
+            short = short_of(crew, goal_item(f["match"])) if f["match"].get("do") in ("build", "replace", None) \
+                else None
+            guard = plan_why or (f"the close-out needs {_short(hit)}" if hit is not None else None) or short
+            if guard and not ov:
+                changed.append(f"forbid refused (override with a reason to insist): {f['match']}: {guard}"[:260])
+                _refused(crew, now, "overseer forbid", f["match"], guard)
                 continue
             try:
                 mins = max(1.0, min(FORBID_MAX_MIN, float(f.get("minutes") or FORBID_DEFAULT_MIN)))
@@ -663,20 +1056,34 @@ def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> l
     for g in (d.get("orders") or []):
         if not (isinstance(g, dict) and g.get("do") in GOAL_DOS) or len(orders) >= ORDER_MAX:
             continue
-        g, refused = _guard_force(crew, {k: v for k, v in g.items() if k != "reflex"})
-        if refused:
-            changed.append(refused)
+        ov = _override(g)
+        g = {k: v for k, v in g.items() if k not in ("reflex", "override")}
+        if not ov:
+            g, refused = _guard_force(crew, g)
+            if refused:
+                changed.append("(override with a reason to insist) " + refused)
         plan_why = floorplan_guard(crew, g)
-        if plan_why is not None:
-            changed.append(f"not ordered: {_short(g)}: {plan_why}"[:240])
+        if plan_why is not None and not ov:
+            changed.append(f"not ordered (override with a reason to insist): {_short(g)}: {plan_why}"[:260])
+            _refused(crew, now, "overseer", g, plan_why)
             continue
+        if plan_why is not None:
+            changed.append(f"override: {_short(g)} despite \"{plan_why}\": {ov}"[:260])
         if _bare(g) in busy:                                 # already running or queued: not twice (run
             changed.append(f"already under way: {_short(g)}")    # 20261120-084046: a second coal mine at minute 1)
             continue
-        twin = _same_build(crew, g)
+        twin = _same_build(crew, g) if not ov else None
         if twin is not None:                                 # the same kind of thing is already being built
             changed.append(f"not ordered: {_short(twin)} is already queued or running")   # (run 20261125-214645:
             continue                                                                       # 7 research stations)
+        if ov:                                               # an override passes the crew's own guards too
+            g = {**g, "force": True} if g.get("do") in ("remove", "replace") else g
+            # and the modules' own (a labs or science build may then go elsewhere than its blocked floorplan
+            # slot): run 20261130-103306, research stalled 50 minutes while the overseer's overridden relocations
+            # of the labs were sent back into their obstructed slot three times
+            g = {**g, "override": ov}
+            if isinstance(g.get("with"), dict):
+                g["with"] = {**g["with"], "override": ov}
         busy.add(_bare(g))
         orders.append(g)
     if orders:
@@ -692,8 +1099,17 @@ def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> l
     if isinstance(plan, list) and not str(d.get("plan_why") or "").strip():
         changed.append("plan kept: no plan_why given")
     elif isinstance(plan, list):
-        goals = [g for g in plan if isinstance(g, dict) and g.get("do") in GOAL_DOS
-                 and floorplan_guard(crew, g) is None][:PLAN_MAX]
+        goals = []
+        for g in plan:
+            if not (isinstance(g, dict) and g.get("do") in GOAL_DOS):
+                continue
+            plan_why = floorplan_guard(crew, g)
+            if plan_why is not None:                    # said, not left out silently
+                changed.append(f"left out of the plan: {_short(g)}: {plan_why}"[:260])
+                _refused(crew, now, "overseer", g, plan_why)
+                continue
+            goals.append(g)
+        goals = goals[:PLAN_MAX]
         drop_forbidden(crew, goals)
         # remembered by key (not tagged: an untagged goal is the plan's own, which pauses and ages as such), so
         # a strategist plan after this one keeps what it does not cover
@@ -734,6 +1150,7 @@ def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> l
             drop = False                                # its work is kept: paused and resumed after the orders
             changed.append(f"not dropped ({ran:.1f} min of work in it): paused instead")
         crew.request_pause(tag, force=True, drop=drop)
+        crew.plan_starved_since = None                  # its orders first: the plan's wait starts over after them
         changed.append("drop the goal in hand" if crew.drop_current else "pause the goal in hand")
         if crew.drop_current:                           # no other decider queues it again for a while
             from .agenda import agenda_of

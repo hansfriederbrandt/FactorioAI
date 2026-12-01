@@ -177,7 +177,7 @@ def test_resume_keeps_the_runs_flags_and_never_grows_them():
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("local-run")
     for f in ("--backend", "--task", "--bot", "--strategist", "--clock-speed", "--resume", "--monitor",
-              "--overseer-minutes"):
+              "--overseer-minutes", "--overseer-real-minutes"):
         p.add_argument(f)
     p.add_argument("--no-overseer", action="store_true")
     stored = ["local-run", "--backend", "factorio", "--task", "freeplay-open", "--bot", "brain",

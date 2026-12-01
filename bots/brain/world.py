@@ -36,6 +36,96 @@ class Preempted(Exception):
 Tile = tuple[int, int]
 HAND_MINE_TICKS = 120          # mining time 1 at hand-mining speed 0.5: two seconds an ore
 
+# ---------------------------------------------------------------- crude oil a well gives
+# A pumpjack on a well of `amount` pumps amount / 30000 crude a second (300000 is a "100%" well: 10/s, 600/min),
+# never less than the resource's minimum (60000, 20%: 120/min); atlas/design/oilfield.py says the same. A well
+# not looked at yet counts as CRUDE_UNKNOWN_PER_MIN: a careful guess, so the pumpjacks are not too few.
+WELL_NORMAL = 300000
+WELL_MINIMUM = 60000
+CRUDE_UNKNOWN_PER_MIN = 300.0
+
+
+def well_tile(q) -> Tile:
+    """A well's tile from its tile or a pumpjack's centre (x.5, y.5)."""
+    return (math.floor(q[0]), math.floor(q[1]))
+
+
+def well_amount(w, q) -> int | None:
+    """What the game last said a well holds (oil_wells' scan, a look), None when nobody has seen it yet."""
+    t = well_tile(q)
+    a = (getattr(w, "well_amount", None) or {}).get(t)
+    if a is None and t in ((getattr(w, "resources", None) or {}).get("crude-oil") or ()):
+        a = (getattr(w, "ore_amount", None) or {}).get(t)
+    return int(a) if a is not None else None
+
+
+def crude_per_min(w, tiles) -> float:
+    """Crude a minute pumpjacks on these wells give (tiles or pumpjack centres), from each well's own amount; a
+    well of unknown amount counts CRUDE_UNKNOWN_PER_MIN."""
+    total = 0.0
+    for q in tiles:
+        a = well_amount(w, q)
+        total += CRUDE_UNKNOWN_PER_MIN if a is None else max(a, WELL_MINIMUM) / (WELL_NORMAL / 10) * 60
+    return round(total, 1)
+
+
+def pumped_wells(base) -> set[Tile]:
+    """The wells our pumpjacks stand on."""
+    return {well_tile((x, y)) for s in base.of("pumpjack") for n, x, y, *_ in s.entities if n == "pumpjack"}
+
+
+def free_wells(w, base, home=None) -> list[tuple[float, float]]:
+    """Known crude-oil wells with no pumpjack of ours (centres), nearest `home` first: the order Pumpjack.build
+    takes them in."""
+    taken = pumped_wells(base)
+    home = home or getattr(base, "centre", None) or getattr(w, "pos", (0.0, 0.0))
+    wells = [(t[0] + 0.5, t[1] + 0.5) for t in ((getattr(w, "resources", None) or {}).get("crude-oil") or ())
+             if well_tile(t) not in taken]
+    return sorted(wells, key=lambda q: math.dist(q, home))
+
+
+def pipe_free_fn(w, fluid: str = "", need_seen: bool = True):
+    """A tile test for a pipe of `fluid`: free for buildings (world.free: no lane, no reserved land), and for
+    crude oil also the zones' oil corridor, which is reserved for exactly that line (belts may cross it as well).
+    Run 20261130-150303: the floorplan's land refused every crude pipe tile it covered. need_seen=False: ground
+    nobody has looked at yet counts as free (a pumpjack's output before the line is surveyed)."""
+    oil: set = set()
+    z = getattr(w, "zones", None)
+    if fluid == "crude-oil" and z is not None:
+        try:
+            oil = set().union(*[set(c.tiles) for c in (getattr(z, "corridors", None) or {}).values()
+                                if getattr(c, "kind", None) == "oil"]) - set(z.refused_slots())
+        except Exception:  # noqa: BLE001 - the zones are an aid
+            oil = set()
+    seen = getattr(w, "seen", None)
+    lanes = getattr(w, "lanes", None) or set()
+
+    def ok(t) -> bool:
+        if not need_seen and seen is not None and t not in seen:      # unseen: only what we know is against it
+            if w.blocked(t) or t in w.keepout:
+                return False
+            return t in oil or not (t in lanes or (z is not None and hasattr(z, "blocks") and z.blocks({t})))
+        if w.free({t}):
+            return True
+        return t in oil and not w.blocked(t) and t not in w.keepout and (seen is None or t in seen)
+    return ok
+
+
+def pumpjacks_for(w, base, crude: float, home=None) -> int:
+    """Pumpjacks that give `crude` a minute: the free wells in the order they are taken, each at its own yield;
+    past the wells we know, CRUDE_UNKNOWN_PER_MIN each (a field not found yet). At least one."""
+    if crude <= 0:
+        return 1
+    got, n = 0.0, 0
+    for q in free_wells(w, base, home):
+        if got >= crude:
+            break
+        got += crude_per_min(w, [q])
+        n += 1
+    if got < crude:
+        n += math.ceil((crude - got) / CRUDE_UNKNOWN_PER_MIN - 1e-9)
+    return max(1, n)
+
 
 class FreeWorld(ab.World):
     def __init__(self, run, kn: Knowledge, log=print, speed: float = 1.0):
@@ -66,6 +156,9 @@ class FreeWorld(ab.World):
         # the search for crude oil, kept across goals: rings walked around a fixed home, so each try goes farther
         self.oil_home: tuple[float, float] | None = None
         self.oil_rings = 0
+        # crude each well holds (tile -> amount), as the scan and the last look said: pumpjacks are sized on it
+        # (crude_per_min). Saved with the world (persist.py); a save from before keeps this empty dict
+        self.well_amount: dict[Tile, int] = {}
         self.observe_range = 60       # tiles from the character an observe may be centred (the level's limit)
         # storage chests are in nobody's way: layouts may plan over them, and clearing a tile to build on moves
         # the chest there first (set by the crew: the tiles, and the call that empties and moves a chest)
@@ -205,6 +298,9 @@ class FreeWorld(ab.World):
         if not r["ok"]:
             if r["code"] == "inventory_full":
                 raise BuildError("inventory full while removing")
+            if r["code"] == "no_entity":          # already gone: its ground is free (run 20261130-150303: a pole
+                self.used -= self.footprint(name, x, y, direction)    # gone before its stub was taken up kept
+                self.entities.pop((x, y), None)   # one make-1 tile "taken" for good, and the gear block failed)
             return False                          # already gone
         self.hands_free_tick = r["data"].get("hands_free_tick", self.now_tick())
         for k, v in (r["data"].get("picked_up") or {}).items():
@@ -264,6 +360,8 @@ class FreeWorld(ab.World):
             for x, y, *rest in tiles:            # the game says how much each tile holds: mines plan on it
                 if rest and isinstance(rest[0], (int, float)):
                     amounts[ab.tile(x, y)] = int(rest[0])
+                    if name == "crude-oil":      # kept apart: a well is never mined out, only slower
+                        self.__dict__.setdefault("well_amount", {})[ab.tile(x, y)] = int(rest[0])
         self.water.update(ab.tile(x, y) for x, y in d.get("water") or [])
         for x, y, kind in d.get("obstacles") or []:
             if kind == "cliff":
@@ -421,8 +519,13 @@ class FreeWorld(ab.World):
                     self.log(f"[world] no crude oil within ~{self.oil_searched()} tiles of the base yet")
         here = near or self.pos
         crude = self.resources.setdefault("crude-oil", set())
+        amounts = self.__dict__.setdefault("well_amount", {})
         for f in fields:                                  # a well is a patch of its own: the scan names its tile
-            crude.add(ab.tile(f["nearest"]["x"], f["nearest"]["y"]))
+            t = ab.tile(f["nearest"]["x"], f["nearest"]["y"])
+            crude.add(t)
+            # and its amount (the patch's: one well, or wells a tile or two apart shared out); a look says it exactly
+            if f.get("amount") and (int(f.get("tiles") or 1) == 1 or t not in amounts):
+                amounts[t] = int(float(f["amount"]) / max(1, int(f.get("tiles") or 1)))
         # a full look at the nearest two FIELDS, new ones first. Run 20261127-101219: every scan saw a second field
         # (-235, -125), but each well is its own patch, so "the nearest two patches" were the two wells already
         # known; the new field was never looked at, the scout reported "0 of 5 rings searched" three times and
@@ -913,9 +1016,20 @@ class FreeWorld(ab.World):
             t = min(near, key=lambda q: math.dist(ab.centre(q), self.pos))
             pos = self.trees.pop(t)
             self.obstacles.remove(pos)
+            mine = self._ours_at(pos)
+            if mine is not None:
+                continue                  # a stale tree: one of our buildings stands there now (see below)
             self.near(*pos, dist=8)
             self.wait_hands()
             r = self.act({"type": "pickup", "x": pos[0], "y": pos[1]})
+            if r["ok"] and not r["data"].get("cleared"):
+                # the game's pickup takes a building at the point before any tree: the tree was long gone and
+                # this was one of ours. Run 20261130-150303: a stale tree record at (-87.6, 6.7) took the bus
+                # belt that turned the iron line up to the gear factory; gears, then red and green science,
+                # stopped for 100+ minutes and nothing saw the hole. Put it straight back
+                self.hands_free_tick = r["data"].get("hands_free_tick", self.now_tick())
+                self._put_back(pos, r["data"].get("picked_up") or {})
+                continue
             if r["ok"]:
                 g = (r["data"].get("picked_up") or {}).get("wood", 0)
                 got += g
@@ -923,6 +1037,39 @@ class FreeWorld(ab.World):
                 self.hands_free_tick = r["data"].get("hands_free_tick", self.now_tick())
         self.wait_hands()
         return got
+
+    def _ours_at(self, pos) -> dict | None:
+        """One of our buildings known to cover this point (a tree remembered there is stale), or None."""
+        x, y = pos
+        for (ex, ey), e in self.entities.items():
+            if abs(ex - x) > 3 or abs(ey - y) > 3:
+                continue
+            w, h = self.kn.size(e.get("name", "")) if e.get("name") else (1, 1)
+            if e.get("direction") in ("east", "west"):
+                w, h = h, w
+            if abs(ex - x) <= w / 2 and abs(ey - y) <= h / 2:
+                return e
+        return None
+
+    def _put_back(self, pos, picked: dict) -> None:
+        """A building taken by a pickup meant for a tree goes back where it stood (its last known record)."""
+        for name, n in picked.items():
+            self.inventory[name] = self.inventory.get(name, 0) + n
+            rec = min(((k, e) for k, e in self.entities.items() if e.get("name") == name
+                       and math.dist(k, pos) <= 1.5), key=lambda ke: math.dist(ke[0], pos), default=None)
+            if rec is None:
+                self.log(f"[world] cutting a tree at ({pos[0]:.1f}, {pos[1]:.1f}) took up our {name} instead; "
+                         "where it stood is not known: the gap audits must find it")
+                continue
+            (ex, ey), e = rec
+            self.entities.pop((ex, ey), None)
+            try:
+                self.place(name, ex, ey, e.get("direction") or "north")
+                self.log(f"[world] cutting a tree at ({pos[0]:.1f}, {pos[1]:.1f}) took up our {name} instead: "
+                         "put back")
+            except BuildError as exc:
+                self.log(f"[world] cutting a tree took up our {name} at ({ex}, {ey}) and it could not go back: "
+                         f"{str(exc)[:100]}")
 
     def craft(self, recipe: str, times: int) -> None:
         left = times
@@ -939,6 +1086,12 @@ class FreeWorld(ab.World):
                 self.inventory[ing["name"]] = max(0, self.inventory.get(ing["name"], 0) - ing["amount"] * n)
             self.hands_free_tick = r["data"].get("hands_free_tick", self.now_tick())
             left -= n
+            on_craft = self.__dict__.get("on_craft")     # the crew's hand-craft book (mall.record_craft): run
+            if on_craft is not None:                     # 20261130-150303 hand-crafted 315 belts in one go
+                try:
+                    on_craft(recipe, n, r["data"].get("crafted") or {})
+                except Exception:  # noqa: BLE001 - bookkeeping never fails a craft
+                    pass
         self.wait_hands()
 
     MOVE_MAX = 5000                 # the API's most items one insert or extract moves (models.Insert/Extract)

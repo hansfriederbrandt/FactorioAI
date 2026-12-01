@@ -29,6 +29,7 @@ from contextlib import contextmanager
 from arena_sdk import ArenaError
 
 from .knowledge import PLATES, SMELTED
+from .mall import MALL_ITEMS
 from .modules import ELECTRIC, GENERATORS, MODULES, UNPLUGGED, Base, Site, coal_belts_ready, lines_ready
 from .power import MEDIUM_REACH, REACH, route_poles
 from .upkeep import ORE_LOOK_MIN
@@ -63,6 +64,9 @@ STALL_MIN = 15.0           # a goal that builds, crafts and moves nothing for th
 # its cells would have become an unfinished site nobody counts, and a rebuild would hit the same 40 minutes.
 BUILD_OVERRUN_MAX = 2.5
 PLACE_GRACE_MIN = 8.0
+# Whatever the budgets, feeders and overruns add up to, no goal runs past this many game minutes unless the overseer
+# ordered it with an override (Crew._hard_capped); a module whose own budget is longer keeps its own
+GOAL_HARD_CAP_MIN = 60.0
 # Game minutes a goal may take before it is stopped (at a moment nothing is half-placed) and recorded as a
 # failure with the step it was stuck in, so the planners and the overseer see it and decide again. Run
 # 20261119-202811: five goals took 86% of 114 game minutes (a pumpjack 34+, a mine replacement 28, a link pass 18).
@@ -70,17 +74,22 @@ EXPECTED_LOAD = 0.7     # share of their full load the sites with every input fe
 GOAL_BUDGET_MIN = {"build": 25.0, "replace": 30.0, "remove": 8.0, "link": 10.0, "link_science": 10.0, "stock": 8.0,
                    "act": 15.0,
                    "modules": 15.0,
-                   "feed": 4.0, "connect": 6.0, "upgrade": 20.0, "repair": 8.0, "repipe": 8.0, "scout": 20.0, "design": 4.0,
-                   "priority": 1.0, "purge": 10.0, "relink": 12.0, "trunk": 40.0,
+                   "feed": 4.0, "connect": 6.0, "upgrade": 20.0, "grow": 20.0, "repair": 8.0, "repipe": 8.0, "scout": 20.0, "design": 4.0,
+                   "priority": 1.0, "purge": 10.0, "relink": 12.0, "trunk": 40.0, "expand_slots": 6.0,
                    "bus": 30.0}                 # a zone segment's bus (zones.BUS_BUDGET_MIN)
 RESEARCH_BUDGET_MIN = 25.0
 ELECTRIC_SWAP_EXTRA_MIN = 15.0   # an electric furnace swap's budget on top: crafting its furnaces (advanced circuits)
 # (scout: 20 minutes, so one oil search ring ~700 tiles out is walked whole; a ring cut short is walked again)
 MODULE_BUDGET_MIN = {"outpost": 45.0, "workshop": 40.0, "silo": 60.0, "factory": 30.0, "steam_power": 15.0,
                      "research_station": 15.0, "electric_mine": 12.0, "burner_mine": 8.0, "pumpjack": 15.0,
-                     "smelter_column": 15.0, "labs": 8.0}
+                     "smelter_column": 15.0, "labs": 8.0, "oil_zone": 90.0}   # oil_zone: ~1000-2400 pieces
 COURIER_GAP_S = 45         # game seconds between the courier's rounds of the workshop
 COURIER_BUFFER_MIN = 8.0   # each cell's input chest holds this many minutes of its inputs
+# while a build runs the courier still comes round (lean patrols), to cells near the character only, and only when
+# one of them runs dry: courier-fed chains ran in bursts, filled every 20-40 minutes between builds (the blue stall
+# analysis, run 20261124-1208: three fills in 40 minutes)
+COURIER_LEAN_REACH = 100   # tiles from the character a lean courier round goes
+COURIER_STARVED = 0.25     # a cell input estimated below this share of its buffer is starved
 HAND_LIMIT_S = 120         # crafting by hand beats building a factory only below this many game seconds of
                            # crafting (10 red packs ~ 55 s: by hand; 100 green ~ 750 s: a factory first)
 AUTO_RETRY_MIN = 15        # after an automation build fails, hand-craft that item for this long, then try again
@@ -183,6 +192,10 @@ class Crew:
         world.make_room = lambda: self.ensure_space(12, force=True) > 0
         world.obtainable = self.can_obtain                # can the crew get n of an item (a design asks first)
         world.on_dug = self.forget_dug                    # a dig-out took buildings: their sites forget them
+        world.on_craft = self._crafted                    # every hand-craft goes into the book (mall.py)
+        self.hand_log: list = []                          # [minute, item, count, seconds]: the last game hour's
+                                                          # hand-crafts (mall.hand_crafted; saved with the crew)
+        self.mall_seen: dict = {}                         # mall chest tile -> {"n", "minute"} at the last look
 
     # ============================================================ supervisor
     # steps that place or take buildings, and designs (minutes of layout search a pause would throw away):
@@ -200,6 +213,25 @@ class Crew:
         20261119-202811: 66 game minutes of walking between coal chests with a full inventory)."""
         if getattr(self, "supervisor", None) is not None:
             self.supervisor.tick(self)
+        z = getattr(self, "zones", None)
+        if z is not None and hasattr(z, "prune_built") and getattr(z, "opened", None):
+            now = self._minute()
+            if now - self.__dict__.get("_prune_at", -1e9) >= 5.0:
+                self.__dict__["_prune_at"] = now
+                try:
+                    freed = z.prune_built(self.w, self.base)
+                    if freed:
+                        self.log(f"[zones] slot block(s) {freed} stood empty with no site: free for their item again")
+                    late = z.unbuilt_long(now, self.UNBUILT_MIN) if hasattr(z, "unbuilt_long") else []
+                    if freed or late:
+                        self._rebuild_slot_blocks(z, list(dict.fromkeys(list(freed) + list(late))))
+                except Exception as exc:  # noqa: BLE001 - the floorplan never fails a goal
+                    self.log(f"[zones] built check skipped: {type(exc).__name__}: {str(exc)[:100]}")
+        try:                                            # filler research gives way to the roadmap (once a minute)
+            self.research_road_check()
+        except Exception as exc:  # noqa: BLE001 - research never fails a goal
+            self.__dict__["_filler_research"] = None
+            self.log(f"[crew] research road check skipped: {type(exc).__name__}: {str(exc)[:100]}")
         if getattr(self, "_in_lane", False):            # an upkeep job inside a goal: no pause, no lane in a lane
             return
         if not getattr(self, "current", None):          # between goals (or a bare crew in a test): no pause
@@ -297,6 +329,33 @@ class Crew:
     def clear_pause(self) -> None:
         self.preempt, self.preempt_for, self.preempt_force, self.drop_current = None, None, False, False
 
+    def safe_point(self, why: str = "") -> str | None:
+        """A moment inside a long goal where a save may be made: a feeder factory, a pack factory or the labs just
+        stood (recorded as a site), or a research wait. The bot's hook (bot.py: safe_point_hook) saves when its
+        autosave interval has passed, with the goal in hand put back first in the queue (persist.with_goal_in_hand),
+        so a resume does it again from here. Run 20261130: one goal ran 185 minutes without a save, and two crashes
+        replayed 163 game minutes each. Never while anything is half-placed or recorded (a build step, the
+        recorder on), inside a nested build or helper (the crew's own in-progress flags), or once the goal's own
+        buildings went down (a resume would build them twice). Returns the save's name, if one was made."""
+        hook = getattr(self, "safe_point_hook", None)
+        cur = getattr(self, "current", None)
+        if hook is None or not cur or cur.get("placed") or int(cur.get("builds") or 0) > 1:
+            return None
+        d = getattr(self, "__dict__", {})
+        if d.get("_intermediate_depth") or d.get("_replacing") is not None \
+                or any(k.startswith("_in_") and v for k, v in d.items()):
+            return None
+        w = getattr(self, "w", None)
+        pinned = getattr(self, "PINNED", ())
+        if w is not None and (getattr(w, "recorder", None) is not None
+                              or any(s in pinned for s in (getattr(w, "steps", None) or ()))):
+            return None
+        try:
+            return hook(why)
+        except Exception as exc:  # noqa: BLE001 - a save never fails a goal
+            self.log(f"[crew] safe-point save skipped: {type(exc).__name__}: {str(exc)[:120]}")
+            return None
+
     def _safe_now(self) -> bool:
         """Nothing is half-placed right now: the innermost step is crafting, gathering or waiting, not placing.
         The overseer's interrupts stop here (run 20261119-202811: its pauses waited out a 28-minute replace and
@@ -323,6 +382,9 @@ class Crew:
 
     def _over_budget(self) -> str | None:
         cur = self.current or {}
+        capped = self._hard_capped(cur)
+        if capped:
+            return capped
         budget = self.goal_budget(cur.get("goal") or {})
         if budget is None:
             return None
@@ -341,6 +403,24 @@ class Crew:
         step = "/".join(self.w.steps) or "-"
         return (f"over budget: ran {mins:.0f} game minutes (budget {budget:.0f}), stuck in step {step}: "
                 f"{self.w.activity[:120]}")
+
+    def _hard_capped(self, cur: dict) -> str | None:
+        """The absolute cap: past GOAL_HARD_CAP_MIN game minutes (feeders, overruns and protection included) any
+        goal ends at its next safe moment, unless the overseer ordered it with an override; the deciders see the
+        failure and may order it again (with an override to let it run long). Run 20261130: one advanced-circuit
+        goal ran ~185 minutes (30 + 30 a feeder, then 2.5 times that while still placing)."""
+        goal = cur.get("goal") or {}
+        if not goal or goal.get("override") or (goal.get("with") or {}).get("override"):
+            return None
+        mins = (self.w.now_tick() - cur.get("tick", self.w.now_tick())) / 3600
+        own = self.goal_budget({k: v for k, v in goal.items() if k != "reflex"}) or 0.0
+        cap = max(GOAL_HARD_CAP_MIN, own)
+        if mins <= cap:
+            return None
+        step = "/".join(self.w.steps) or "-"
+        return (f"over budget: ran {mins:.0f} game minutes, past the hard cap of {cap:.0f} for any goal (feeders "
+                f"included), in step {step}: ended so the deciders choose again (an overseer order with an "
+                f"override may run longer): {self.w.activity[:100]}")
 
     def _stalled(self) -> bool:
         goal = (self.current or {}).get("goal") or {}
@@ -391,6 +471,11 @@ class Crew:
                     else "foreman priority cleared")
         if do == "build":
             return self.build(goal)
+        if do == "grow":
+            return self.grow(goal)
+        if do == "expand_slots":          # more reserve slots: the floorplan's spine grows past its end
+            from . import zones as _zones
+            return _zones.expand_slots(self, self.zones, goal.get("count", 2), goal.get("reflex", ""))
         if do in ("link", "link_science"):
             return self.link()
         if do == "relink":
@@ -432,6 +517,9 @@ class Crew:
             old = self.base.get(goal.get("site"))
             if old is None:
                 raise BuildError(f"there is no site {goal.get('site')}")
+            producing = None if goal.get("override") else self.producing_blocker(old)
+            if producing:                                 # health by output: only an overseer override replaces it
+                raise BuildError(f"not replacing site {old.id} ({old.kind}): {producing}")
             self._sealed_guard(old.id, goal)
             new = goal.get("with") or {}
             if new.get("do") != "build":
@@ -765,12 +853,21 @@ class Crew:
         no other small mine of the ore is cleared for a while (supply.CLEAR_RETRY_MIN)."""
         r = old.params.get("resource")
         back = {"do": "build", "module": old.kind, "resource": r, "count": int(old.params.get("count") or 2),
-                **({"into": old.params["into"]} if old.params.get("into") else {})}
+                "no_grow": True, **({"into": old.params["into"]} if old.params.get("into") else {})}
+        if old.params.get("item") and not r:
+            # a factory (or workshop) cleared first: it goes back up as it was, into its own slot when it had one
+            # (Zones.unmark_built). Run 20261130-150303: red and green science were cleared for rebuilds whose gear
+            # feeder failed, and "putting it back" asked for a mine of resource None, so both were simply lost
+            back = {"do": "build", "module": old.kind.replace("unfinished ", ""), "item": old.params["item"],
+                    "per_minute": float(old.params.get("per_minute") or old.params.get("rate") or 10),
+                    **({"inputs": old.params["inputs"]} if old.params.get("inputs") else {})}
         self._replaced = old.id                          # cleared on purpose: the sole-maker guard steps aside
+        self._keep_parts = True                          # its parts stay on hand: the rebuild comes right after
         try:
             gone = self.remove(old.id, force=True)
         finally:
             self._replaced = None
+            self._keep_parts = False
         self._patch_full.pop(r, None)                    # its ground is free now
         if old.kind.startswith("unfinished"):            # a half-built site (assess.unfinished_alerts): the same
             from .assess import unfinished_key           # build again from its parts (once), nothing to put back
@@ -789,7 +886,8 @@ class Crew:
                 again = self.build(back)
             except BuildError as exc2:
                 again = f"putting it back failed too: {str(exc2)[:120]}"
-            raise BuildError(f"cleared site {old.id} for a dense {r} field, which did not fit "
+            raise BuildError(f"cleared site {old.id} for {'a dense ' + r + ' field' if r else 'a new ' + str(new.get('item') or new.get('module'))}, "
+                             "which did not fit "
                              f"({str(exc)[:160]}); {again}") from None
 
     ACT_OPS = ("insert", "take", "craft", "go", "place", "pickup", "mine", "wait")
@@ -1060,6 +1158,44 @@ class Crew:
                 for s in self.base.of("pumpjack"):
                     d.pumpjacks_joined |= {(x, y) for name, x, y, _ in s.entities if name == "pumpjack"}
 
+    def grow(self, goal: dict) -> str:
+        """{"do": "grow", "site": id, "count": k}: a site made bigger where it stands, by its kind. A floorplan slot
+        factory gets more of its machines inside its own slot (zones.grow_in_place: its strips made longer, the same
+        bus taps and output line, nothing that stands touched; zones.grow_check orders it too when one runs flat
+        out). A mine (an electric_mine row, a dense field) gets up to k more drills (default 4): a row along its
+        line, a field at its upstream end with its smelting column grown to match (grow_site). {"do": "grow",
+        "resource": ore, "count": k}: the mines of that ore near the base, dense fields first. Any decider may order
+        it; a build of a new mine near the base tries it first by itself (_grow_mine_instead). A steam station gets
+        up to k more engines (default 2): on its boilers' spare steam, then boiler units beside it on its own pump,
+        coal feed and poles (steam_grow.py; run 20261130-150303 built a new 1-2 engine station each time instead);
+        a build of steam_power tries that first by itself."""
+        k = max(1, int(goal.get("count") or 4))
+        if goal.get("site") is not None:
+            site = self.base.get(goal.get("site"))
+            if site is None:
+                raise BuildError(f"there is no site {goal.get('site')}")
+            if site.kind == "steam_power":
+                from .steam_grow import grow_power
+                return grow_power(self, site, max(1, int(goal.get("count") or 2)))
+            if (site.params or {}).get("segment_block"):
+                from . import zones as zmod
+                with self.w.step("build"):
+                    return zmod.grow_in_place(self, site.id)
+            if site.kind in ("electric_mine", "outpost"):
+                return self.grow_site(site, k)[1]
+            raise BuildError(f"site {site.id} ({site.kind}) cannot grow in place: floorplan slot factories, "
+                             "steam stations, electric_mine rows and dense fields do; \"upgrade\" makes a site faster, a second "
+                             "build makes more")
+        r = goal.get("resource")
+        name = getattr(self.kn, "resource_name", None)
+        r = (name(r) if callable(name) else None) or r
+        if r not in self.GROW_ORES:
+            raise BuildError(f"grow needs a site or a resource (one of {', '.join(self.GROW_ORES)})")
+        added, msgs, why = self._grow_ore(r, goal.get("into") == "chest" and r != "coal", k)
+        if not added:
+            raise BuildError(f"no {r} mine near the base can grow: " + ("; ".join(why)[:300] or "none stands"))
+        return "; ".join(msgs)
+
     def upgrade(self, site_id=None) -> str:
         """Faster machines where the old ones stand (upgrade.py). No site: the one that gains most."""
         from .upgrade import upgradable_sites, upgrade_site
@@ -1207,7 +1343,10 @@ class Crew:
             rate *= 2
         n = max(1, min(24, math.ceil(outposts.DRILL_PER_MIN * drills / rate)))
         try:
-            out = dict(MODULES["smelter_column"].kit(self.w, self.base, {"resource": r, "count": n, "into": into}))
+            # a field joining the head column's trunk (_head_join) builds no column: its furnaces, if the column
+            # must grow, are made when it does
+            out = {} if params.get("join_column") is not None else \
+                dict(MODULES["smelter_column"].kit(self.w, self.base, {"resource": r, "count": n, "into": into}))
         except Exception:  # noqa: BLE001 - an estimate: the column's own build makes what is missing
             out = {}
         beside = params.get("near_base") or ((params.get("field") or d <= outposts.FIELD_SMELT_MAX) and into == "furnace")
@@ -1247,6 +1386,10 @@ class Crew:
     def _finish_outpost_once(self, site: Site) -> str:
         from . import outposts
         r = site.params["resource"]
+        if site.params.get("join_column") is not None:
+            joined = self._join_head_column(site)     # its trunk into the side of the head column's own
+            if joined is not None:
+                return joined
         col = next((s for s in self.base.of("smelter_column") if s.params.get("outpost") == site.id), None)
         if col is None:
             per = float(site.params.get("per_minute") or 30.0 * site.params.get("count", 2))
@@ -1296,12 +1439,222 @@ class Crew:
             if col is None:
                 return "its smelting column did not show up in the base; the link step tries again"
             col.params["outpost"] = site.id
+        if site.params.get("for_head") and outposts.column_into(site.params) == "furnace":
+            col.params["for_head"] = site.params["for_head"]     # the bus head's column (zones.head_chain)
         try:
             with self.w.step("build"):
                 rec = outposts.lay_trunk(self, site, col)
         except BuildError as exc:
             return f"column site {col.id} stands; the trunk failed for now ({str(exc)[:140]}); the link step retries"
-        return f"column site {col.id} and a {rec['belts']}-belt trunk from the outpost"
+        msg = f"column site {col.id} and a {rec['belts']}-belt trunk from the outpost"
+        if col.params.get("for_head"):
+            msg += self._feed_head(col)
+        return msg
+
+    # ------------------------------------------------------------ ore fields into the bus head
+    # Run 20261130-103306: 8 smelter columns, 6 outposts and 9 mine rows; 5 iron-ore trunks into 5 columns, each
+    # by its own patch, and their plates reached the bus head through 3 separate links. Once the floorplan's bus
+    # exists, a field of a head plate's ore (while the head wants more) smelts in a column beside the head port
+    # (zones.head_route, outpost_probe), whose line is a few belts into the port (_feed_head); a second field of
+    # that ore runs its trunk into the first one's side and the column grows at its foot (_join_head_column).
+    def _feed_head(self, col: Site) -> str:
+        """A head column's plates into its bus head port: an unfed port gets a link from the column's line (a
+        few belts: the column stands by the head); a fed one that gets less than the era takes gets the line
+        joined into its belt's side (_second_trunk from this source only). Returns a note ("; ...")."""
+        from . import zones
+        item = col.params.get("for_head")
+        hit = zones.head_port_for(self, item) if item else None
+        if hit is None:
+            return ""
+        bus, pt = hit
+        srcs = [q for q in self.outputs(item) if q[2] is col]
+        if not srcs:
+            return ""
+        if not pt.get("fed"):
+            try:
+                with self.w.step("build"):
+                    rec, how = self._link_port(pt, bus, srcs, [], kind="item")
+            except BuildError as exc:
+                self._note_link_fail(tuple(pt["end"]), item, bus, str(exc))
+                return f"; its plates into the bus head failed for now ({str(exc)[:100]}); the link step retries"
+            self._link_fails.pop(tuple(pt["end"]), None)
+            return f"; its plates go straight into the bus head ({rec['belts']} belts{how})"
+        try:
+            if zones.head_got(self, pt) >= zones.HEAD_FULL * zones.head_want(pt):
+                return "; the bus head gets what it takes: its line is spare for other links"
+            done = self._second_trunk(bus, item, only=srcs)
+        except BuildError as exc:
+            return f"; joining its plates into the head's belt failed for now ({str(exc)[:100]})"
+        return f"; {done}" if done else "; its plates join the head's belt from the side once a route opens (boost)"
+
+    def _head_trunk(self, col: Site | None) -> dict | None:
+        """The trunk that brings a column its ore from its first outpost (not a joined one)."""
+        if col is None:
+            return None
+        return next((ln for ln in self.links if ln.get("kind") == "trunk" and ln.get("to_site") == col.id
+                     and ln.get("joins") is None), None)
+
+    def _head_link_of(self, col: Site) -> tuple[dict | None, str | None]:
+        """(the one link that takes a column's line on into a bus head port, why the line is held otherwise).
+        Only such a link may be taken up while the column grows at its foot and laid again after: a tapped line,
+        a belt others feed into, or a link to anything else stays as it is."""
+        ln = col.params.get("line")
+        if not ln:
+            return None, None
+        src = tuple(ln["source"])
+        outs = [q for q in self.links if tuple(q.get("source") or ()) == src]
+        if ln.get("taps"):
+            return None, "its plate line is tapped by other links"
+        if not outs:
+            return None, None
+        if len(outs) > 1 or outs[0].get("taps") or not (outs[0].get("port") or {}).get("bus_head") \
+                or any(q.get("boost_into") is outs[0] for q in self.links):
+            return None, "its plate line is belted on to more than the bus head"
+        return outs[0], None
+
+    def _join_furnaces(self, col: Site, per: float) -> int:
+        """Furnaces a column needs on top for `per` more ore a minute (what its furnaces smelt beyond the ore its
+        outposts bring first)."""
+        from . import outposts
+        cm = MODULES["smelter_column"]
+        ore = sum(float(o.params.get("per_minute") or outposts.DRILL_PER_MIN * int(o.params.get("count") or 0))
+                  for o in self.base.of("outpost") if o.params.get("trunk_to") == col.id)
+        need = per - (cm.ore_in(col) - ore)
+        return 0 if need <= 0.5 else math.ceil(need / cm.ore_in(col, 1))
+
+    def _join_why(self, col: Site, trunk: dict, per: float) -> str | None:
+        """Why a field mining `per` ore a minute cannot join this head column (None: it can): the lane of the
+        trunk it runs into carries the rest (a side-load fills one lane: the first field's share of it, every
+        joined field, and this one), and the column smelts it, grown at its foot where needed (grow_why; the one
+        link from its foot into the head counts as movable)."""
+        from . import belts
+        cm = MODULES["smelter_column"]
+        first = self.base.get(trunk.get("outpost"))
+        fp = float((first.params.get("per_minute") if first is not None else 0) or 0)
+        lane = fp / 2 if first is not None and first.params.get("dense") else fp
+        lane += sum(float(o.params.get("per_minute") or 0) for o in self.base.of("outpost")
+                    if o.params.get("trunk_to") == col.id and (first is None or o.id != first.id))
+        cap = belts.TIER_ROOM * belts.tier_of(trunk.get("belt_tier"))["per_minute"] / 2
+        if lane + per > cap:
+            return f"one lane of its trunk carries {cap:.0f} ore/min, {lane:.0f} on it already"
+        furn = self._join_furnaces(col, per)
+        if not furn:
+            return None
+        moved, held = self._head_link_of(col)
+        if held:
+            return held
+        ignore = set(belts.tiles_of(moved["steps"])) if moved is not None and moved.get("steps") else set()
+        return cm.grow_why(self.w, col, furn, ignore=ignore)
+
+    def _head_join(self, params: dict) -> str:
+        """A field for the bus head (for_head) joins the head column of its plate already there when one can take
+        it (_join_why): params["join_column"]. Returns a note."""
+        from . import outposts
+        plate = params.get("for_head")
+        if not plate or params.get("join_column") is not None or outposts.column_into(params) != "furnace":
+            return ""
+        per = outposts.DRILL_PER_MIN * MODULES["outpost"]._n(params, getattr(self.kn, "unlocked", None))
+        whys = []
+        for col in self.base.of("smelter_column"):
+            if col.params.get("for_head") != plate or col.params.get("resource") != params.get("resource"):
+                continue
+            trunk = self._head_trunk(col)
+            if trunk is None:
+                continue
+            try:
+                why = self._join_why(col, trunk, per)
+            except Exception as exc:  # noqa: BLE001 - a column of its own then, as before
+                why = f"{type(exc).__name__}: {str(exc)[:60]}"
+            if why is None:
+                params["join_column"] = col.id
+                return f"its trunk joins head column site {col.id}'s"
+            whys.append(f"site {col.id}: {why}")
+        if whys:
+            self.log(f"[crew] no {plate} head column takes another field ({'; '.join(whys)[:200]}): a column of its own")
+        return ""
+
+    def _join_head_column(self, site: Site) -> str | None:
+        """Finish a field that joins a head column: the column grows at its foot when it must (the drills' ore never
+        waits on furnaces), then the trunk runs into its first trunk's side. None when it cannot (the column or
+        its trunk gone, the column cannot grow): the keys are dropped and the caller builds a column of its own."""
+        from . import outposts
+        col = self.base.get(site.params.get("join_column"))
+        trunk = self._head_trunk(col)
+        per = float(site.params.get("per_minute") or outposts.DRILL_PER_MIN * int(site.params.get("count") or 0))
+
+        def give_up(why: str) -> None:
+            self.log(f"[crew] outpost {site.id} does not join head column site {site.params.get('join_column')}: "
+                     f"{why}; a column of its own")
+            for k in ("join_column", "join_at"):
+                site.params.pop(k, None)
+        if col is None or trunk is None:
+            give_up("the column or its trunk is gone")
+            return None
+        note = ""
+        furn = self._join_furnaces(col, per)
+        if furn:
+            try:
+                note = self._grow_head_column(col, furn) + "; "
+            except BuildError as exc:
+                give_up(str(exc)[:120])
+                return None
+        targets = [site.params["join_at"]] if site.params.get("join_at") else []
+        targets += [t for t, _ in sorted(self._sideload_ports([trunk], site.params["resource"]),
+                                         key=lambda q: math.dist(q[0]["end"], site.params["head"]))[:3]
+                    if not targets or tuple(t["end"]) != tuple(targets[0]["end"])]
+        errors = []
+        for tgt in targets:
+            try:
+                with self.w.step("build"):
+                    rec = outposts.lay_trunk(self, site, col, target=tgt, joins=trunk)
+            except BuildError as exc:
+                errors.append(str(exc)[:100])
+                continue
+            return (note + f"a {rec['belts']}-belt trunk into the side of head column site {col.id}'s trunk (one ore "
+                    f"belt home, {col.params.get('count')} furnaces)")
+        give_up("no trunk route into its trunk's side: " + ("; ".join(errors) or "no side spot")[:100])
+        return note + "its trunk found no way into the head column's trunk; the next try builds a column of its own"
+
+    def _grow_head_column(self, col: Site, furn: int) -> str:
+        """`furn` more furnaces at a head column's foot. Its one link into the bus head (from its foot) is taken up
+        while it grows and laid again from the new foot; it goes back as it was when the column cannot grow."""
+        from . import belts
+        cm = MODULES["smelter_column"]
+        moved, held = self._head_link_of(col)
+        if held:
+            raise BuildError(held)
+        ignore = set(belts.tiles_of(moved["steps"])) if moved is not None and moved.get("steps") else set()
+        why = cm.grow_why(self.w, col, furn, ignore=ignore)
+        if why is not None:
+            raise BuildError(f"column site {col.id} cannot grow: {why}")
+        self._grow_make(cm.grow_kit(col, furn))       # made first: the head is never without its belt for long
+        port = bus = None
+        if moved is not None:
+            port, bus = moved["port"], self.base.get(moved["to_site"])
+            self._unlink(moved)
+        try:
+            why = cm.grow_why(self.w, col, furn)
+            if why is not None:
+                raise BuildError(f"column site {col.id} cannot grow: {why}")
+            self.w.doing(f"growing column site {col.id} for a second field")
+            with self._margins_lifted(col):
+                self._grow_parts(col, lambda: cm.grow_place(self.w, col, furn))
+        except BuildError:
+            if moved is not None:
+                self._restore(moved)
+            raise
+        msg = f"column site {col.id} grew by {furn} furnaces to {col.params['count']}"
+        if moved is not None and bus is not None:
+            srcs = [q for q in self.outputs(moved["item"]) if q[2] is col]
+            try:
+                with self.w.step("build"):
+                    rec, _ = self._link_port(port, bus, srcs, [], kind="item")
+                msg += f", its plates belted into the bus head again ({rec['belts']} belts)"
+            except BuildError as exc:
+                self._note_link_fail(tuple(port["end"]), moved["item"], bus, str(exc))
+                msg += f"; its belt into the bus head is not laid again yet ({str(exc)[:80]}): the link step retries"
+        self.log(f"[crew] {msg}")
+        return msg
 
     def _outpost_trunk(self, col: Site, port: dict) -> str:
         """A trunk goal into a column's ore port: from its outpost's head (outposts.lay_trunk, routed by plan_trunk
@@ -1330,8 +1683,35 @@ class Crew:
     def outpost_probe(self, p: dict, head: tuple, start: tuple, taken: set, drills: int):
         """Before an outpost places anything (outposts.Outpost.trunk_probe): where its smelting column would go
         and whether a trunk route joins its head to the column's ore port. Returns (why not or None, the
-        column's spot (bx, by) or None)."""
+        column's spot (bx, by) or None).
+        A field for the bus head (zones.head_route, head_plates_goal) first tries to join the trunk of the head
+        column already there (join_column: its trunk then runs into that trunk's side, no column at all), then a
+        column of its own whose foot is a few belts from the head port. A field routed to the head on its own
+        (head_auto) falls back to today's placement when neither fits; the keys are dropped from p then, so the
+        built site says what was really planned."""
         from . import outposts
+        if p.get("join_column") is not None:
+            why = self._probe_join(p, tuple(start), set(taken))
+            if why is None:
+                return None, None
+            self.log(f"[crew] outpost probe: no join into head column site {p['join_column']} ({why}): a column "
+                     "of its own")
+            p.pop("join_column", None)
+            p.pop("join_at", None)
+        if p.get("column_near") is not None and outposts.column_into(p) == "furnace":
+            why, at = self._probe_column(p, head, start, taken, drills, at_head=True)
+            if why is None or not p.get("head_auto"):
+                return why, at
+            self.log(f"[crew] outpost probe: no column beside the bus head ({why}): placed as before")
+            for k in ("column_near", "for_head", "head_auto"):
+                p.pop(k, None)
+        return self._probe_column(p, head, start, taken, drills)
+
+    def _probe_column(self, p: dict, head: tuple, start: tuple, taken: set, drills: int, at_head: bool = False):
+        """outpost_probe for a column of its own: (why not or None, its spot or None). `at_head`: beside the bus
+        head port at p["column_near"], spots whose foot is within zones.HEAD_COLUMN_REACH of it first; a field
+        routed there on its own (head_auto) takes no other spot."""
+        from . import outposts, zones
         r = p["resource"]
         col = MODULES["smelter_column"]
         per = outposts.DRILL_PER_MIN * max(1, drills)
@@ -1345,14 +1725,29 @@ class Crew:
         if p.get("near_base") or ((p.get("field") or math.dist(head, home) <= outposts.FIELD_SMELT_MAX)
                                   and into == "furnace"):
             cp["near"] = list(head)
-        if p.get("column_near") and into == "furnace":    # the bus head's own field: its column by the head
+        spots: list = []
+        if at_head:                                        # the bus head's field: its column by the head
             cp["near"] = cp["toward"] = list(p["column_near"])
+            hp = zones.head_port_for(self, p.get("for_head")) if p.get("for_head") else None
+            avoid = {tuple(hp[1]["end"]), tuple(hp[1]["approach"])} if hp is not None else set()
+            try:
+                spots = col.spots_near(self.w, self.base, cp, p["column_near"], zones.HEAD_COLUMN_REACH, limit=3,
+                                       avoid=avoid)
+            except BuildError:
+                spots = []
         skip: list = []
-        for _ in range(3):
-            found = col.find_spot(self.w, self.base, cp, skip=skip)
-            if found is None:
-                return (f"no clear ground for its {n}-furnace smelting column", None)
-            bx, by, size = found
+        tries = 0
+        while tries < 3 + len(spots):
+            tries += 1
+            if spots:
+                bx, by, size = spots.pop(0)
+            else:
+                if at_head and p.get("head_auto"):
+                    break                                  # routed to the head on its own: nowhere else there
+                found = col.find_spot(self.w, self.base, cp, skip=skip)
+                if found is None:
+                    return (f"no clear ground for its {n}-furnace smelting column", None)
+                bx, by, size = found
             area = col.tiles(bx, by, size, col.layout(self.w, cp), col.electric(self.w, cp))
             port = {"item": r, "end": [bx, by - 1], "approach": [bx, by - 2]}
             appr = (bx, by - 2)
@@ -1368,11 +1763,32 @@ class Crew:
                                         block=(set(taken) | set(area)) - {(bx, by - 1), appr})
             if steps:
                 self.log(f"[crew] outpost probe: a {len(steps)}-step trunk from {list(start)} reaches a column "
-                         f"at ({bx}, {by})")
+                         f"at ({bx}, {by})" + (" beside the bus head" if at_head else ""))
                 return None, (bx, by)
             skip.append((bx, by))
+        if at_head and not skip:
+            return (f"no clear ground for its {n}-furnace column within {zones.HEAD_COLUMN_REACH} tiles of the "
+                    "bus head", None)
         return (f"no trunk route from its head at {list(start)} to any of {len(skip)} column spots "
                 f"({round(math.dist(start, home))} tiles from the base)", None)
+
+    def _probe_join(self, p: dict, start: tuple, taken: set) -> str | None:
+        """Can this field's trunk run into the side of the head column's trunk (p["join_column"])? Sets p["join_at"]
+        to the side spot that a route reaches. Returns why not, or None."""
+        from . import outposts
+        col = self.base.get(p.get("join_column"))
+        trunk = self._head_trunk(col) if col is not None else None
+        if trunk is None:
+            return "its head column or that column's trunk is gone"
+        targets = sorted(self._sideload_ports([trunk], p["resource"]), key=lambda q: math.dist(q[0]["end"], start))
+        for tgt, _ in targets[:4]:
+            if outposts.plan_trunk(self, start, tgt, block=set(taken)):
+                p["join_at"] = tgt
+                self.log(f"[crew] outpost probe: its trunk runs into the side of head column site {col.id}'s trunk "
+                         f"at {tgt['end']}")
+                return None
+        return ("its trunk has no straight stretch to join from the side" if not targets else
+                f"no trunk route to the side of its trunk ({len(targets[:4])} spots tried)")
 
     def _new_column(self, before: set) -> Site | None:
         """The smelter column a build just added (None: it added none)."""
@@ -1411,7 +1827,8 @@ class Crew:
         raise BuildError(f"site {site.id} ({site.kind}) is sealed: it has run on its own since minute "
                          f"{self.sealed[site.id]:.0f}, so it stays as it is. To make it faster use "
                          '{"do": "upgrade", "site": ' + str(site.id) + '} (better machines in place); to make '
-                         "more of the same, replace it with a bigger build of the same thing; otherwise build "
+                         "more of the same, build a second one beside it (a producing factory or workshop is not "
+                         "replaced without an override); otherwise build "
                          "elsewhere (force: true only if it really must go)")
 
     def _undo_replacement(self, new: dict, before: set, old: Site, exc: Exception) -> str:
@@ -1619,8 +2036,9 @@ class Crew:
         the start yard while the blue era's slots stood empty."""
         z = getattr(self, "zones", None)
         item = goal.get("item")
-        if z is None or not item or goal.get("free_form") or getattr(self, "_intermediate_depth", 0):
-            return None
+        if z is None or not item or goal.get("free_form") or goal.get("override") \
+                or getattr(self, "_intermediate_depth", 0):
+            return None                               # an overseer override builds it now, where it fits
         try:
             from . import zones as zmod
             why = zmod.waits_for_zone(self, item)
@@ -1643,22 +2061,455 @@ class Crew:
         item = goal.get("item")
         if z is None or not item or goal.get("free_form") or not getattr(z, "opened", None):
             return None
-        # science packs only: they reach the slot's labs by the bus whichever slot factory makes them. Gears or
-        # circuits asked for by a free-form factory (a feeder, a close-out port) must reach that factory: extra on
-        # the bus would not, so those stay free-form beside their consumer
-        if not item.endswith("science-pack") or getattr(self, "_intermediate_depth", 0):
+        # science packs: they reach the slot's labs by the bus whichever slot factory makes them. Any other item
+        # a slot makes, when a decider orders a factory of it as a goal of its own: more of it on the bus, so its
+        # slot factory grows (one slot factory per item; a second one outside the zones only by override). Gears
+        # or circuits asked for by a free-form factory (a feeder, a close-out port, a replace of a free-form
+        # factory) must reach that factory: extra on the bus would not, so those stay free-form beside it
+        if getattr(self, "_intermediate_depth", 0):
             return None
+        cur = (self.current or {}).get("goal") or {}
+        own_order = cur.get("do") == "build" and cur.get("item") == item and not goal.get("for_inputs") \
+            and not str(goal.get("reflex") or cur.get("reflex") or "").startswith("close-out")
+        if not (item.endswith("science-pack") or own_order):
+            return None
+        override = goal.get("override") or cur.get("override")
         try:
             from . import zones as zmod
             return zmod.grow_slot(self, z, item, why=str(goal.get("reflex") or "a factory goal")[:80])
         except BuildError as exc:
-            self.log(f"[zones] the {item} slot factory cannot grow ({str(exc)[:120]}): free-form as asked")
-            return None
+            if override or not own_order:
+                self.log(f"[zones] the {item} slot factory cannot grow ({str(exc)[:120]}): free-form as asked")
+                return None
+            raise BuildError(f"the floorplan already makes {item} in a slot and it cannot grow ({str(exc)[:120]}): "
+                             f"no second {item} factory outside the zones without an override (overseer: an order "
+                             "with an \"override\" reason builds it free-form)") from None
         except Exception as exc:  # noqa: BLE001 - the floorplan never breaks a build
             self.log(f"[zones] grow check skipped: {type(exc).__name__}: {str(exc)[:120]}")
             return None
 
+    # ================================================================ mines grow where they stand
+    # Run 20261130-103306: no mine ever got another drill once built. Each time more of an ore was wanted another
+    # mine went up (rows, a field with a column of its own, at last an outpost 340 tiles out), each with its own
+    # ground under furnaces, belts and poles and its own walks. A dense field grows at its upstream end (its
+    # column at its foot when the field outgrows it), a row along its line away from the tail. The deciders order
+    # it ({"do": "grow", ...}); a build of a new mine of the ore near the base tries it first by itself.
+    GROW_ORES = ("iron-ore", "copper-ore", "coal", "stone")
+    GROW_LEAST = 2                  # drills a growth must add for a new mine's build to stand down
+
+    def grows(self, site: Site) -> bool:
+        """A kind of site that can grow: an electric mine row, or a dense field whose column and trunk stand."""
+        if site.kind == "electric_mine":
+            return True
+        return site.kind == "outpost" and bool(site.params.get("dense")) and site.params.get("trunk_to") is not None
+
+    def grow_candidates(self, resource: str, raw: bool = False) -> list[Site]:
+        """Mines of this ore near the base that may grow, dense fields first, nearest first. `raw`: the ore itself
+        is wanted (chests), not its plates. Mines whose ore is mostly gone are left out."""
+        from . import outposts
+        if getattr(self, "base", None) is None:       # a crew stub without a base: nothing stands to grow
+            return []
+        home = self.base.centre or self.w.pos
+        chest = raw or resource == "coal"
+        out = []
+        for s in self.base.sites:
+            if s.params.get("resource") != resource or not self.grows(s) or _depleted(s) \
+                    or math.dist(s.centre, home) > outposts.NEAR_FIELD_MAX:
+                continue
+            if s.kind == "outpost":
+                ok = (outposts.column_into(s.params) == "chest") == chest
+            else:
+                ok = ((s.params.get("into") or MODULES["electric_mine"]._into(s.params)) == "chest") == chest
+            if ok:
+                out.append(s)
+        return sorted(out, key=lambda s: (s.kind != "outpost", math.dist(s.centre, home)))
+
+    def _line_taken(self, site: Site) -> bool:
+        """Does a belt take this site's line on from its tail, or a consumer tap it?"""
+        ln = site.params.get("line")
+        if not ln:
+            return False
+        src = tuple(ln["source"])
+        return bool(ln.get("taps")) or any(tuple(rec.get("source") or ()) == src for rec in getattr(self, "links", []))
+
+    @contextmanager
+    def _margins_lifted(self, *sites):
+        """The sites' own one-tile margins (lanes kept for belts) lifted while they grow into them; put back
+        after around what stands then (a field's trunk sides it had too)."""
+        saved = {s.id: set(map(tuple, getattr(self, "site_lanes", {}).get(s.id, []))) for s in sites}
+        for s in sites:
+            self._release_margin(s)
+        try:
+            yield
+        finally:
+            for s in sites:
+                if s.kind in self.MARGIN_KINDS:
+                    self._reserve_margin(s)
+                    self._reserve_margin(s, set(map(tuple, getattr(self, "site_lanes", {}).get(s.id, []))) | saved[s.id])
+                elif saved[s.id]:
+                    self._reserve_margin(s, saved[s.id])
+
+    def _grow_parts(self, site: Site, place) -> int:
+        """place() with the world recording: its buildings join the site; on a refusal they are taken up again
+        and the site's lists are as they were (a half-grown mine is no mine)."""
+        keep = {k: list(getattr(site, k)) for k in ("chests", "burners", "plate_furnaces", "poles")}
+        rec: list = []
+        self.w.recorder = rec
+        try:
+            with self.w.step("build"):
+                out = place()
+        except BuildError:
+            self.w.recorder = None
+            self._undo(rec)
+            for k, v in keep.items():
+                setattr(site, k, v)
+            raise
+        except BaseException:
+            site.entities.extend(rec)                 # paused mid-way: what stands stays known
+            raise
+        finally:
+            self.w.recorder = None
+        site.entities.extend(rec)
+        return out
+
+    def _grow_make(self, kit: dict) -> None:
+        kit = {k: v for k, v in kit.items() if v}
+        fuel = 10 * (kit.get("stone-furnace", 0) + kit.get("steel-furnace", 0))
+        if fuel:
+            item = self.fuel_item()
+            kit[item] = kit.get(item, 0) + fuel * (2 if item == "wood" else 1)
+        with self.w.step("unlock"):
+            self.unlock_items(list(kit))
+        with self.w.step("make"):
+            self.make(kit)
+
+    def _field_growth(self, site: Site, add: int) -> tuple[dict | None, int, str]:
+        """(the field's grow plan, furnaces its column gets, why it is smaller or None) for up to `add` drills,
+        never more than one belt carries nor than its column smelts (grown at its foot where it can be)."""
+        from . import outposts
+        om, cm = MODULES["outpost"], MODULES["smelter_column"]
+        col = self.base.get(site.params.get("trunk_to"))
+        if col is None or col.kind != "smelter_column":
+            return None, 0, "its smelting column is not known"
+        drills = sum(1 for e in site.entities if e[0] == "electric-mining-drill") or int(site.params.get("count") or 0)
+        room = outposts.field_room(getattr(self.kn, "unlocked", None)) - drills
+        if room <= 0:
+            return None, 0, f"its {drills} drills fill its belt"
+        per = outposts.DRILL_PER_MIN
+        spare = int((cm.ore_in(col) - per * drills) // per)       # drills its column smelts on top
+        with self._margins_lifted(site, col):
+            plan = om.grow_plan(self.w, site, min(add, room))
+            if plan is None:
+                return None, 0, "no free ore across its belt or at its upstream end"
+            k, furn, why = len(plan["drills"]), 0, ""
+            if k > spare:
+                unit = cm.ore_in(col, 1)
+                furn = min(math.ceil((k - spare) * per / unit), cm.COLUMN_MAX - int(col.params.get("count") or 0))
+                colwhy = cm.grow_why(self.w, col, furn, self._line_taken(col)) if furn > 0 else \
+                    f"it has {cm.COLUMN_MAX} furnaces"
+                if colwhy is not None:
+                    furn = 0
+                fit = spare + int(furn * unit // per)
+                if fit < k:
+                    why = f"its column smelts {max(0, fit)} more ({colwhy or 'at its full size'})"
+                    if fit < 1:
+                        return None, 0, f"its column cannot smelt more ore: {colwhy or 'at its full size'}"
+                    plan = om.grow_plan(self.w, site, fit)
+                    if plan is None:
+                        return None, 0, "no free ore across its belt or at its upstream end"
+                    k = len(plan["drills"])
+                    furn = min(furn, math.ceil(max(0, k - spare) * per / unit))
+        return plan, furn, why
+
+    def grow_room(self, site: Site) -> int:
+        """Drills this mine could still get where it stands (a dry look, nothing placed): for the deciders'
+        reports. Cached for a game minute."""
+        if not self.grows(site):
+            return 0
+        cache = self.__dict__.setdefault("_grow_room", {})
+        minute = round(self._minute())
+        hit = cache.get(site.id)
+        if hit is not None and hit[0] == minute:
+            return hit[1]
+        try:
+            if site.kind == "outpost":
+                plan, _, _ = self._field_growth(site, 30)
+                n = len(plan["drills"]) if plan else 0
+            else:
+                em = MODULES["electric_mine"]
+                with self._margins_lifted(site):
+                    plan = em.grow_plan(self.w, site, em.ROW_MAX)
+                n = len(plan["units"]) if plan else 0
+        except Exception:  # noqa: BLE001 - a report line is never worth a crash
+            n = 0
+        cache[site.id] = (minute, n)
+        return n
+
+    def grow_site(self, site: Site, add: int) -> tuple[int, str]:
+        """Up to `add` more drills for this mine where it stands: (drills added, what was done). Raises when it
+        cannot grow (and says why)."""
+        if site.kind == "outpost":
+            return self._grow_field(site, add)
+        if site.kind == "electric_mine":
+            return self._grow_row(site, add)
+        raise BuildError(f"site {site.id} is a {site.kind}: only electric mines and dense fields grow")
+
+    def _grow_field(self, site: Site, add: int) -> tuple[int, str]:
+        om, cm = MODULES["outpost"], MODULES["smelter_column"]
+        if not self.grows(site):
+            raise BuildError(f"outpost site {site.id} is no dense field with its column and trunk standing")
+        plan, furn, why = self._field_growth(site, add)
+        if plan is None:
+            raise BuildError(why)
+        col = self.base.get(site.params["trunk_to"])
+        kit = {"electric-mining-drill": len(plan["drills"]), "transport-belt": len(plan["belt"]),
+               "small-electric-pole": len(plan["poles"])}
+        if furn:
+            for k, v in cm.grow_kit(col, furn).items():
+                kit[k] = kit.get(k, 0) + v
+        self._grow_make(kit)
+        self.w.doing(f"growing field site {site.id}")
+        with self._margins_lifted(site, col):
+            if furn:                                  # the column first: never drills whose ore nobody smelts
+                self._grow_parts(col, lambda: cm.grow_place(self.w, col, furn))
+            n = self._grow_parts(site, lambda: om.grow_place(self.w, site, plan))
+        msg = (f"grew field site {site.id} by {n} drills to {site.params['count']} "
+               f"({site.params['per_minute']:.0f} ore/min)"
+               + (f", its column site {col.id} by {furn} furnaces to {col.params['count']}" if furn else "")
+               + (f"; {why}" if why else ""))
+        self.log(f"[crew] {msg}")
+        self._after_grow(site if not furn else col)
+        return n, msg
+
+    def _grow_row(self, site: Site, add: int) -> tuple[int, str]:
+        em = MODULES["electric_mine"]
+        with self._margins_lifted(site):
+            plan = em.grow_plan(self.w, site, add)
+        if plan is None:
+            raise BuildError("no free ore beside its open end (or its drills are no straight row)")
+        self._grow_make(em.grow_kit(site, plan))
+        self.w.doing(f"growing mine site {site.id}")
+        try:
+            with self._margins_lifted(site):
+                n = self._grow_parts(site, lambda: em.grow_place(self.w, site, plan))
+        except BuildError:
+            if plan.get("strip_end") is not None and getattr(self.w, "keepout", None) is not None:
+                self.w.keepout |= {tuple(plan["strip_end"])}     # its strip's dead end stays guarded
+            raise
+        if site.params.get("fuel") == "hand" and hasattr(self, "reserve_strips"):
+            self.release_strip(site.id)               # the coal strip a retrofit lays later: its new units too
+            self.reserve_strips()
+        msg = f"grew electric_mine site {site.id} by {n} units to {site.params['count']}"
+        self.log(f"[crew] {msg}")
+        self._after_grow(site)
+        return n, msg
+
+    def _after_grow(self, site: Site) -> None:
+        """New chests are new sources: belted to the ports that wait for what they hold, as after a build."""
+        made = {what for *_, what in site.chests if what not in self.TAGS}
+        try:
+            if made and any(pt["item"] in made for s, pt in self.unfed_ports() if s is not site):
+                self.link()
+        except BuildError as exc:
+            self.foreman.note(f"site {site.id} grew; linking its new chests failed for now: {str(exc)[:100]}")
+
+    def _grow_ore(self, resource: str, raw: bool, asked: int) -> tuple[int, list[str], list[str]]:
+        added, msgs, why = 0, [], []
+        for s in self.grow_candidates(resource, raw):
+            if added >= asked:
+                break
+            try:
+                n, msg = self.grow_site(s, asked - added)
+            except BuildError as exc:
+                why.append(f"site {s.id}: {str(exc)[:90]}")
+                continue
+            added += n
+            msgs.append(msg)
+        return added, msgs, why
+
+    def _grow_mine_instead(self, goal: dict) -> str | None:
+        """A new mine of an ore near the base was asked for: the mines of that ore grow first, and only what they
+        cannot take is built anew. None: build as asked (not a bulk ore mine, a planned or rebuilt one, or no
+        mine of the ore could grow enough)."""
+        mod, r = goal.get("module"), goal.get("resource")
+        if mod not in ("electric_mine", "outpost") or r not in self.GROW_ORES:
+            return None
+        if any(goal.get(k) for k in ("box", "field_key", "for_head", "column_near", "no_grow")):
+            return None                               # a field set aside for a big build, the bus head's own
+        if getattr(self, "_replacing", None) is not None or getattr(self, "_in_row_field", False):
+            return None                               # a rebuild or swap: the new site is what is wanted
+        into = goal.get("into") or ("chest" if r == "coal" else "furnace")
+        asked = max(1, int(goal.get("count") or 4))
+        added, msgs, why = self._grow_ore(r, into == "chest" and r != "coal", asked)
+        if not added:
+            if why:
+                self.log(f"[crew] no {r} mine grows ({'; '.join(why)[:200]}): a new one as asked")
+            return None
+        head = "; ".join(msgs)
+        if added >= min(asked, max(self.GROW_LEAST, (asked + 1) // 2)):
+            return head + (f" ({asked - added} fewer than asked: no room for more where they stand)"
+                           if added < asked else "")
+        rest = {**goal, "count": asked - added, "no_grow": True}
+        try:
+            return f"{head}; " + self.build(rest)
+        except BuildError as exc:
+            return f"{head}; a new mine for the other {asked - added} failed: {str(exc)[:160]}"
+
+    def _mine_or_field(self, goal: dict) -> str:
+        """An electric mine row; where no row fits on the patches near the base, a dense field on the ore they
+        left before the patch counts as full. A row needs seven free rows (its drills plus the furnace, inserter
+        and chest above them), so a worked patch is left in strips no row fits while a field's one-sided band
+        (drills and a belt, four rows) still does. Run 20261130-103306, minute 129: the copper patch had ~120 ore
+        tiles free in strips four and five rows deep, a row found no room, the patch was marked full and an
+        outpost went to a patch 340 tiles out (a 184-tile trunk)."""
+        try:
+            return self._build(goal)
+        except BuildError as exc:
+            r = goal.get("resource")
+            if "no room" not in str(exc) or getattr(self, "_in_row_field", False):
+                raise
+            from .supply import near_field
+            field = near_field(self, r, MODULES["electric_mine"].PLATE_RATE * max(2, int(goal.get("count") or 4)),
+                               goal.get("into") or ("chest" if r == "coal" else "furnace"))
+            if field is None:
+                raise
+            if goal.get("reflex"):
+                field["reflex"] = goal["reflex"]
+            full = self._patch_full.pop(r, None)       # a row found no room: the field may still
+            self.log(f"[crew] no room for a {r} row ({str(exc)[:80]}): a dense field on the ore the rows left")
+            self._in_row_field = True
+            try:
+                return self._build(field)
+            except BuildError as exc2:
+                if r not in self._patch_full and full is not None:
+                    self._patch_full[r] = full          # the field failed for another reason: full as the row said
+                raise BuildError(f"{exc}; a dense field did not fit either: {str(exc2)[:160]}") from exc2
+            finally:
+                self._in_row_field = False
+
+    SLOT_CLEARABLE = ("labs", "research_station")   # storage chests are movable already (make_way)
+    # the poles a removed site left standing (a "poles" stub): its slot's rebuild takes them up and powers itself
+    # (run 20261130-150303: the gear block's replacement found make-1's old poles and went up free-form)
+    SLOT_CLEARABLE_STUBS = ("poles",)
+
     def build(self, goal: dict) -> str:
+        """Build a module (_build_slot_cleared). The goal in hand counts the builds open inside it, so a safe point
+        (safe_point) knows a nested build (a column inside an outpost) from the goal's own."""
+        cur = getattr(self, "current", None)
+        cur = cur if isinstance(cur, dict) else None
+        if cur is not None:
+            cur["builds"] = int(cur.get("builds") or 0) + 1
+        try:
+            return self._build_slot_cleared(goal)
+        finally:
+            if cur is not None:
+                cur["builds"] = max(0, int(cur.get("builds") or 1) - 1)
+
+    def _build_slot_cleared(self, goal: dict) -> str:
+        """Build a module (_build_one); a floorplan slot it must go into that has buildings on it is cleared of what
+        may safely come up, and the build tried once more (SlotBlocked)."""
+        from .modules import SlotBlocked
+        try:
+            return self._build_one(goal)
+        except SlotBlocked as exc:
+            if self._clear_slot(exc):
+                try:
+                    return self._build_one(goal)
+                except SlotBlocked as exc2:
+                    exc = exc2
+            what = str(exc.what)
+            if what == "the labs" or what.endswith("science-pack") or goal.get("free_form"):
+                raise                                 # science and labs: the slot or nothing (the deciders clear it)
+            # anything else: free-form rather than nothing. Run 20261130-150303: one leftover tile on make-1 failed
+            # the gear block every time, and with it the red and green science rebuilds that needed its gears
+            self.log(f"[zones] slot {exc.slot} for {what} stays blocked ({len(exc.tiles)} tile(s) taken): "
+                     "built free-form for now")
+            return self._build_one({**goal, "free_form": True})
+
+    def _clear_slot(self, exc) -> list:
+        """Take up what stands on a slot's tiles when it is a leftover there: the remains of a build that stopped
+        half-way, labs outside the floorplan's own. Anything else is
+        left for the deciders, named in the log. Returns the removed site ids. Run 20261130-103306: the labs slot's
+        rebuild stopped half-way (site 66) and every retry found its ground taken and built the labs elsewhere."""
+        from . import zones as zmod
+        sites = zmod.slot_blockers(self.w, self.base, exc.tiles)
+        gone, kept = [], []
+        for s in sites:
+            ok = s.kind.startswith("unfinished") or (s.kind in self.SLOT_CLEARABLE
+                                                     and not (s.params or {}).get("segment_block"))                 or (s.kind in self.SLOT_CLEARABLE_STUBS and (s.params or {}).get("from_site") is not None)
+            if not ok:
+                kept.append(f"site {s.id} ({s.kind})")
+                continue
+            try:
+                self.remove(s.id, force=True, keep_poles=False)
+                gone.append(s.id)
+            except BuildError as e:
+                kept.append(f"site {s.id} ({s.kind}: {str(e)[:60]})")
+        if not sites:                                 # no site stands there: leftover pieces nobody owns, on the
+            z = getattr(self, "zones", None)          # slot's own ground only (a link belt beside a port stays)
+            slot = z.slot_of(exc.slot) if z is not None and hasattr(z, "slot_of") else None
+            inside = set(exc.tiles) & set(getattr(slot, "tiles", ()) or ())
+            if inside:
+                gone += self._clear_orphans(inside)
+        if not sites:                                 # no site stands there: leftover pieces nobody owns
+            gone += self._clear_orphans(exc.tiles)
+        self.log(f"[zones] slot {exc.slot} for {exc.what}: cleared site(s) {gone or 'none'}"
+                 + (f"; still on it: {', '.join(kept)} (the deciders' call)" if kept else ""))
+        return gone
+
+    UNBUILT_MIN = 10.0              # game minutes a live segment's own make block may stand unbuilt before it is queued
+
+    def _rebuild_slot_blocks(self, z, keys) -> None:
+        """Make blocks of the floorplan found standing empty are built again in their own slots (the agenda merges
+        a goal already queued and keeps the overseer's vetoes): the plan's other blocks and the labs take their
+        product off the bus. Run 20261130-150303: make-1's gear block stood empty, red and green science starved
+        for gears, and the deciders hand-fed plates instead of building it."""
+        for key in keys:
+            blk = z.block_by_key(key)
+            if blk is None or blk.spec.kind != "make":
+                continue
+            goal = {"do": "build", "module": "factory", "item": blk.product,
+                    "per_minute": round(float(blk.spec.per_s) * 60, 1),
+                    "reflex": f"zones: slot block {key} ({blk.slot.id}) stands empty: built again in its slot"}
+            try:
+                from .agenda import agenda_of
+                _ok, what = agenda_of(self).propose(self, goal, who="rules")
+            except Exception:  # noqa: BLE001 - a crew without an agenda
+                self.urgent.append(goal)
+                what = "queued"
+            self.log(f"[zones] {blk.product} back into {blk.slot.id}: {what}")
+    ORPHAN_MAX = 6                  # leftover pieces on a slot taken up at once (more: the deciders' call)
+
+    def _clear_orphans(self, tiles) -> list:
+        """Our buildings on these slot tiles that no site lists (the remains of a removal or a half-done link): taken
+        up, so the slot build can go on. Returns the names taken ("name@x,y"), for the log."""
+        tiles = set(tiles)
+        owned = {(round(x * 2) / 2, round(y * 2) / 2) for s in self.base.sites for _n, x, y, *_ in s.entities}
+        found = []
+        for (x, y), e in list(getattr(self.w, "entities", {}).items()):
+            name = e.get("name")
+            if not name or (round(x * 2) / 2, round(y * 2) / 2) in owned:
+                continue
+            try:
+                fp = set(self.w.footprint(name, x, y, e.get("direction") or "north"))
+            except Exception:  # noqa: BLE001
+                fp = {(math.floor(x), math.floor(y))}
+            if fp & tiles:
+                found.append((name, x, y, e.get("direction") or "north"))
+        if not found or len(found) > self.ORPHAN_MAX:
+            if found:
+                self.log(f"[zones] {len(found)} unowned buildings on the slot: too many to take up unasked")
+            return []
+        out = []
+        for name, x, y, d in found:
+            try:
+                if self.w.pickup(name, x, y, d):
+                    out.append(f"{name}@{x},{y}")
+            except BuildError:
+                continue
+        return out
+
+    def _build_one(self, goal: dict) -> str:
         """Build a module. A belt factory whose layout fits nowhere as one block is split: its biggest made-here
         intermediate gets a factory of its own (built first by _intermediates_first) and this one takes it by
         belt, up to SPLIT_MAX times. Run 20261124-120854: advanced circuits from plates (4 circuit and 6
@@ -1675,6 +2526,16 @@ class Crew:
             grown = self._grow_mine_instead(goal)
             if grown is not None:
                 return grown
+        if goal.get("module") == "electric_mine":
+            return self._mine_or_field(goal)
+        if goal.get("module") == "steam_power":
+            if goal.get("no_grow"):
+                return None
+            from .steam_grow import grow_power_instead
+            grown = grow_power_instead(self, goal)         # the stations that stand grow on their own pump first
+            if grown is not None:
+                return grown
+        goal = self._slot_not_workshop(goal)
         if goal.get("module") != "factory":
             return self._build(goal)
         waiting = self._wait_for_zone(goal)
@@ -1694,22 +2555,38 @@ class Crew:
             raw = goal.get("inputs") or []
             raw = [raw] if isinstance(raw, str) else list(raw)
             goal = {**goal, "inputs": raw + [q for q in planned if q not in raw]}
+            rec = (getattr(self, "_fab_memory", None) or {}).get(str(goal.get("item"))) or {}
+            if rec.get("stages"):             # it was built per stage (_to_stages): its stages are again
+                goal["stages"] = list(planned)
             split += planned
             self.log(f"[crew] planned ahead: the {goal.get('item')} factory takes {', '.join(planned)} by belt "
                      "from feeder factories, as it had to before")
+        fails = self.__dict__.setdefault("_fit_fails", {})
+        if int(fails.get(goal.get("item")) or 0) >= self.STAGE_AFTER_FAILS and not goal.get("stages"):
+            staged = self._to_stages(goal, split, int(fails[goal.get("item")]))
+            if staged is not None:
+                goal = staged
         try:
             while True:
                 # a big chain gets two tries as one block, then it is split (Modules.Factory.quick)
                 fac.quick = len(split) < self.SPLIT_MAX and (self._big_chain(goal) or any(split))
                 try:
                     out = self._build(goal)
+                    fails.pop(goal.get("item"), None)
                     if split:
-                        self._remember_split(goal, split)
+                        self._remember_split(goal, split, staged=bool(goal.get("stages")))
                     return out
                 except BuildError as exc:
                     item = goal.get("item")
                     no_fit = f"no {item} factory fits" in str(exc)
                     near = "beyond a link's reach of an input" not in str(exc)     # a split brings it no nearer
+                    if no_fit:                        # counted across goals: the third time it goes per stage
+                        fails[item] = int(fails.get(item) or 0) + 1
+                    if no_fit and near and fails[item] >= self.STAGE_AFTER_FAILS and not goal.get("stages"):
+                        staged = self._to_stages(goal, split, fails[item])
+                        if staged is not None:
+                            goal = staged
+                            continue
                     if not (no_fit and near) or len(split) >= self.SPLIT_MAX:
                         raise
                     part = self._split_candidate(goal)
@@ -1731,6 +2608,40 @@ class Crew:
             fac.quick = False
 
     QUICK_SPLIT_ASM = 10           # a chain this big gets two tries as one block before it is split
+    STAGE_AFTER_FAILS = 3          # "no <item> factory fits" this often (any goals): built per stage from then on
+
+    def _to_stages(self, goal: dict, split: list[str], fails: int) -> dict | None:
+        """A factory whose design failed to fit STAGE_AFTER_FAILS times is built per stage instead of trying the
+        monolith again: every intermediate it makes (advanced circuits: copper cable, electronic circuits) comes
+        by belt from a factory of its own, each stage taking the stages below it by belt too
+        (_intermediates_first). `split` gets the new inputs. Said in the log, the foreman's notes and the
+        agenda, so the deciders see the split. Returns the new goal, or None when there is nothing to split."""
+        item = goal.get("item")
+        stages = self._stage_items(goal)
+        new = [q for q in stages if q not in split]
+        if not new:
+            return None
+        split += new
+        raw = goal.get("inputs") or []
+        raw = [raw] if isinstance(raw, str) else list(raw)
+        allst = [q for q in split if q]
+        goal = {**goal, "inputs": raw + [q for q in new if q not in raw], "stages": allst}
+        why = (f"no {item} factory fit {fails} times: built per stage instead, {', '.join(allst)} from factories "
+               f"of their own feeding the {item} factory by belt")
+        self.log(f"[crew] {why}")
+        try:
+            self.foreman.note(why)
+        except Exception:  # noqa: BLE001 - stub crews
+            pass
+        try:
+            from .agenda import agenda_of
+            agenda_of(self).record(self._minute(), "rules", "split", goal, why)
+        except Exception:  # noqa: BLE001 - bookkeeping never fails a build
+            pass
+        if self.current is not None:          # the stages' time on top of the goal's budget (the hard cap holds)
+            self.current["extra_min"] = (float(self.current.get("extra_min") or 0.0)
+                                         + len(new) * MODULE_BUDGET_MIN.get("factory", GOAL_BUDGET_MIN["build"]))
+        return goal
 
     def _big_chain(self, goal: dict) -> bool:
         """Does this factory's own chain (what it makes itself) have QUICK_SPLIT_ASM assemblers or more, with
@@ -1770,10 +2681,12 @@ class Crew:
             return []
         if not rec or rate < 0.6 * float(rec.get("per_minute") or 0):
             return []
-        return [q for q in rec.get("split") or [] if q and q in makeable]
+        return [q for q in rec.get("split") or [] if q and q in makeable
+                and not MODULES["factory"].locked(self.kn, q)]       # a feeder never waits on research
 
-    def _remember_split(self, goal: dict, split: list[str]) -> None:
-        """A factory that had to be split: the next one at about this rate (any run) is split from the start."""
+    def _remember_split(self, goal: dict, split: list[str], staged: bool = False) -> None:
+        """A factory that had to be split: the next one at about this rate (any run) is split from the start
+        (per stage again when it was built per stage: _to_stages)."""
         import json
         parts = [q for q in split if q]
         if not parts:
@@ -1782,7 +2695,8 @@ class Crew:
         old = mem.get(str(goal.get("item"))) or {}
         rate = float(MODULES["factory"].rate(goal))
         mem[str(goal.get("item"))] = {"split": parts,
-                                      "per_minute": min(rate, float(old.get("per_minute") or rate))}
+                                      "per_minute": min(rate, float(old.get("per_minute") or rate)),
+                                      **({"stages": True} if staged else {})}
         self._fab_memory = mem
         p = self._memory_path()
         if p is None:
@@ -1806,8 +2720,32 @@ class Crew:
             return None
         item = goal.get("item")
         cands = [(n, k) for k, n in (getattr(pl, "machines", None) or {}).items()
-                 if k != item and k not in supplied and k in fr.RECIPES and k in makeable and k not in self.PLATE_ORE]
+                 if k != item and k not in supplied and k in fr.RECIPES and k in makeable and k not in self.PLATE_ORE
+                 and not fac.locked(self.kn, k)]           # its feeder would research first: never split off
         return max(cands)[1] if cands else None
+
+    def _stage_items(self, goal: dict) -> list[str]:
+        """Every intermediate a factory makes itself that an assembler makes (not a plate, not already an input,
+        unlocked), deepest first: what a per-stage build takes by belt from factories of their own."""
+        try:
+            fac = MODULES["factory"]
+            params = {k: v for k, v in goal.items() if k not in ("do", "module")}
+            supplied, pl = fac.supplied_for(self.kn, params)
+            from fab import recipes as fr
+            makeable = set(fac.can_make(self.kn))
+        except Exception:  # noqa: BLE001 - nothing to stage by
+            return []
+        item = goal.get("item")
+        out = [k for k in (getattr(pl, "machines", None) or {})
+               if k != item and k not in supplied and k in fr.RECIPES and k in makeable and k not in self.PLATE_ORE
+               and not fac.locked(self.kn, k)]
+        # fab's order walks the recipe table: sort by how many of the others each one's chain holds, fewest first
+        def depth(k):
+            try:
+                return sum(1 for q in fr.plan(k, 1.0).rate if q in out and q != k)
+            except Exception:  # noqa: BLE001
+                return 0
+        return sorted(out, key=lambda k: (depth(k), k))
 
     def _build(self, goal: dict) -> str:
         self._check_forbidden({"do": "build", **{k: v for k, v in goal.items() if k != "do"}})
@@ -1851,6 +2789,14 @@ class Crew:
         first += self._plates_first(mod.name, params)
         from . import zones as _zones          # a slot factory: the bus lines it draws on and plates into the head
         first += _zones.bus_first(self, mod.name, params)
+        if mod.name == "outpost":             # a head plate's ore: its column by the bus head, or the head column's
+            try:
+                notes = [q for q in (_zones.head_route(self, params), self._head_join(params)) if q]
+            except Exception as exc:  # noqa: BLE001 - placed as before
+                notes = []
+                self.log(f"[crew] head routing skipped: {type(exc).__name__}: {str(exc)[:100]}")
+            if notes:
+                first += "for the bus head: " + ", ".join(notes) + "; "
         if mod.name == "factory" and not params.get("supply_at"):
             spots = self.supply_spots(params)              # after plates first: its new rows count too
             if spots:
@@ -1886,6 +2832,12 @@ class Crew:
                 self.make(kit)
             self.kit_hold = dict(kit)
             self.w.doing(f"building {mod.name}")
+            cur = getattr(self, "current", None)
+            # the goal's own buildings go down from here: no save puts it back in the queue (safe_point), or a
+            # resume would build them twice. A research goal's labs or pack factory are found again on a resume
+            if isinstance(cur, dict) and int(cur.get("builds") or 0) <= 1 \
+                    and (cur.get("goal") or {}).get("do") != "research":
+                cur["placed"] = True
             rec: list = []
             self.w.recorder = rec
             try:
@@ -1941,6 +2893,14 @@ class Crew:
         znote = zones.after_build(self, site)  # once its conditions hold (never raises)
         if znote:
             msg += f"; {znote}"
+        try:                                  # the rule floor's backstop for a mall block (mall.check)
+            from . import mall
+            mnote = mall.check(self, self._minute())
+        except Exception as exc:  # noqa: BLE001 - bookkeeping never fails a build
+            mnote = ""
+            self.log(f"[mall] check skipped: {type(exc).__name__}: {str(exc)[:120]}")
+        if mnote:
+            msg += f"; {mnote}"
         if site.params.get("pumps"):
             msg += f"; {len(site.params['pumps'])} pump(s) on its long pipe line" + (
                 f", {len(unpowered)} without power: {unpowered[0]}" if unpowered else "")
@@ -2039,6 +2999,29 @@ class Crew:
             spare = self.spare_rate(it)
             if want - spare > 0.5:
                 todo.append((it, want, spare))
+        # a feeder whose chain is not unlocked yet would research first (unlock_recipes -> research(wait=True)):
+        # the build would block on research for as long as it takes. It fails now instead, naming the research,
+        # which is queued as a goal of its own (the labs work on it while the crew does other things)
+        for it, want, _ in todo:
+            locked = fac.locked(self.kn, it)
+            if locked:
+                find = getattr(self.kn, "unlocking_tech", None)
+                techs = sorted({t for t in (find(r) if find else None for r in locked) if t})
+                queued = ""
+                try:
+                    from .agenda import agenda_of
+                    for t in techs:
+                        ok, _why = agenda_of(self).propose(self, {"do": "research", "tech": t,
+                                                                  "reflex": f"rules: {it} for a {item} factory"},
+                                                           "rules")
+                        queued = queued or (" (research goal queued)" if ok else "")
+                except Exception:  # noqa: BLE001 - stub crews: the failure below still says what to research
+                    pass
+                self.log(f"[crew] intermediates first: {item} takes {want:.0f} {it}/min, but {', '.join(locked)} "
+                         f"is not unlocked: no feeder that waits on research")
+                raise BuildError(f"not building {item}: its {it} input needs {', '.join(locked)} unlocked first "
+                                 f"(research {', '.join(techs) or '?'}){queued}; build it once that is researched")
+        stages = [q for q in (params.get("stages") or ()) if q]
         notes = []
         for it, want, spare in todo:
             rate = round((want - spare) * self.FEEDER_HEADROOM, 1)
@@ -2047,16 +3030,28 @@ class Crew:
             if self.current is not None:      # the goal in hand gets the feeder's time on top of its own budget
                 self.current["extra_min"] = float(self.current.get("extra_min") or 0.0) + \
                     MODULE_BUDGET_MIN.get("factory", GOAL_BUDGET_MIN["build"])
+            # a per-stage build (Crew._build_one, STAGE_AFTER_FAILS): each stage's factory takes the stages below it
+            # by belt too, as long as their feeders can still be built (INTERMEDIATE_DEPTH)
+            sub = []
+            if stages and it in stages and depth + 1 < self.INTERMEDIATE_DEPTH:
+                try:
+                    from fab import recipes as fr
+                    chain = fr.plan(it, 1.0).rate
+                except Exception:  # noqa: BLE001
+                    chain = {}
+                sub = [q for q in stages if q != it and q in chain]
             self._intermediate_depth = depth + 1
             try:
                 others = sorted(q for q in supplied if q not in (it, item) and q not in self.PLATE_ORE)
                 notes.append(self.build({"do": "build", "module": "factory", "item": it, "per_minute": rate,
-                                         **({"for_inputs": others} if others else {})}))
+                                         **({"for_inputs": others} if others else {}),
+                                         **({"inputs": sub, "stages": sub} if sub else {})}))
             except BuildError as exc:
                 raise BuildError(f"not building {item}: its {it} input ({want:.0f}/min) has no supplier, and the "
                                  f"{rate}/min {it} factory it needs first failed: {str(exc)[:160]}") from None
             finally:
                 self._intermediate_depth = depth
+            Crew.safe_point(self, f"the {it} feeder of the {item} factory stands")    # (stub crews too)
         return "".join(f"first {n}; " for n in notes)
 
     def _plates_first(self, module: str, params: dict) -> str:
@@ -2509,12 +3504,26 @@ class Crew:
 
     def _coal_port(self, site: Site) -> None:
         """A belt input for a power station's coal chest: a burner inserter (it needs no power and burns a little
-        of the coal it moves) lifts coal off the end of a link's belt into the chest."""
-        from . import belts
-        chest = next(((x, y) for x, y, what in site.chests if what == "coal-in"), None)
-        if chest is None or site.params.get("ports"):
+        of the coal it moves) lifts coal off the end of a link's belt into the chest. A station grown in place
+        (steam_grow.py) has a coal chest per boiler: each gets a port of its own."""
+        ported = {tuple(pt["chest"]) for pt in site.params.get("ports") or [] if pt.get("chest")}
+        chests = [(math.floor(x), math.floor(y)) for x, y, what in site.chests if what == "coal-in"]
+        todo = [c for c in chests if c not in ported]
+        if not todo or (site.params.get("ports") and not ported):
             return
-        c = (math.floor(chest[0]), math.floor(chest[1]))
+        failed = 0
+        for c in todo:
+            if not self._chest_port(site, c):
+                failed += 1
+        if failed and not site.params.get("ports"):
+            site.params["fuel"] = "hand"
+            raise BuildError("no free side of the coal chest for a belt")
+        if failed:
+            raise BuildError(f"no free side of {failed} of its coal chests for a belt (the foreman fills those)")
+
+    def _chest_port(self, site: Site, c: tuple[int, int]) -> bool:
+        """One coal chest's belt port (see _coal_port). False: no side of it is free."""
+        from . import belts
         for d, (dx, dy) in belts.VEC.items():
             ins, end, appr = (c[0] + dx, c[1] + dy), (c[0] + 2 * dx, c[1] + 2 * dy), (c[0] + 3 * dx, c[1] + 3 * dy)
             if not self.w.free({ins, end, appr}):
@@ -2529,13 +3538,13 @@ class Crew:
             finally:
                 self.w.recorder = None
             self.w.fuel(ins[0] + 0.5, ins[1] + 0.5, 2)
-            site.params["ports"] = [{"item": "coal", "end": list(end), "approach": list(appr), "inserter": list(ins),
-                                     "chest": list(c), "fuel": True, "per_minute": 30, "fed": None}]
+            site.params["ports"] = list(site.params.get("ports") or []) + [
+                {"item": "coal", "end": list(end), "approach": list(appr), "inserter": list(ins),
+                 "chest": list(c), "fuel": True, "per_minute": 30, "fed": None}]
             site.params["fuel"] = "belt"
             self.w.keepout |= {end, appr}
-            return
-        site.params["fuel"] = "hand"
-        raise BuildError("no free side of the coal chest for a belt")
+            return True
+        return False
 
     # Electric smelting: the furnace a column or row gets is decided once per build (the kit and the build agree),
     # electric once advanced-material-processing-2 is in and the furnaces can be made, and only with the power for
@@ -2584,7 +3593,7 @@ class Crew:
         return f"{fallback}s (power short by {short:.0f} kW for electric ones); "
 
     ELECTRIC_MODULES = {"factory", "workshop", "electric_mine", "labs", "research_station", "pumpjack", "silo",
-                        "smelter_column"}
+                        "smelter_column", "oil_zone"}
     POWER_MARGIN_KW = 500
     POWER_HEADROOM = 1.3          # capacity kept over what the network draws with the new module (assess.py)
 
@@ -2682,8 +3691,26 @@ class Crew:
                 time.sleep(max(0.5, 3 / self.w.speed))
         return f"waited {seconds:.0f} game seconds"
 
+    def research_goal(self, goal: dict) -> str:
+        """{"do": "research", "tech": t}. A pick off the floorplan era's road is dropped by rule (run 4f7178),
+        unless the overseer ordered it: it sees the whole run and has the final word."""
+        tech = goal["tech"]
+        if tech not in self.kn.techs:
+            raise BuildError(f"unknown technology {tech}")
+        from .era_research import drop_off_era
+        dropped = None if str(goal.get("reflex", "")).startswith("overseer") else drop_off_era(self, tech)
+        if dropped:
+            return dropped
+        # research() decides: automate the packs it lacks, or (only when that is cheap or impossible) hand-feed
+        return self.research(tech, wait=False)
+
     def next_research(self, exclude: set = frozenset()) -> str | None:
-        """Choose the next technology without changing the research queue."""
+        """Choose a research without changing the queue (used by rule-floor idle-lab goals)."""
+        return self.auto_research(exclude, road_only=True)
+
+    def auto_research(self, exclude: set = frozenset(), road_only: bool = False) -> str | None:
+        """Labs must never sit idle: queue the next technology toward the level's milestones that the packs we
+        can supply allow, else the cheapest one they allow (`exclude`: already queued)."""
         if not self.base.of("labs"):
             return None
         # packs our own factories make: in chests (the foreman carries those to the labs without being asked), or
@@ -2710,26 +3737,63 @@ class Crew:
         # milestone path alone never picks it)
         if ELECTRIC_TECH in self.kn.techs and "chemical-science-pack" in made:
             order = [ELECTRIC_TECH] + order
-        pick = next((t for t in order if ready(t)), None)
-        if pick is None:
-            # else the cheapest tech on the way to the rocket, never one off it: packs went into radar, gun-turret
-            # and lamp while the milestone techs waited for green packs (run 20261120-023103)
-            useful = set(self.kn.tech_path("rocket-silo")) if "rocket-silo" in self.kn.techs else set(self.kn.techs)
-            avail = [t for t in useful if ready(t) and (self.kn.techs[t].get("unit_count") or 0) > 0]
-            pick = min(avail, key=lambda t: self.kn.techs[t].get("unit_count") or 1e9, default=None)
-        return pick
 
-    def auto_research(self, exclude: set = frozenset()) -> str | None:
-        """Labs must never sit idle: queue the next technology toward the level's milestones that the packs we
-        can supply allow, else the cheapest one they allow (`exclude`: already queued)."""
-        pick = self.next_research(exclude)
+        def choose() -> str | None:
+            pick = next((t for t in order if ready(t)), None)
+            if pick is None:
+                useful = set(self.kn.tech_path("rocket-silo")) if "rocket-silo" in self.kn.techs else set(self.kn.techs)
+                avail = [t for t in useful if ready(t) and (self.kn.techs[t].get("unit_count") or 0) > 0]
+                pick = min(avail, key=lambda t: self.kn.techs[t].get("unit_count") or 1e9, default=None)
+            return pick
+
+        if road_only:                                  # research_road_check: is a roadmap tech ready now?
+            return next((t for t in order if ready(t)), None)
+        pick = choose()
+        if pick is None and held is not None:
+            # the era's road has nothing the packs we make can research: labs never sit idle for the rule's sake
+            # (run 20261130-103306, minute ~330: blue was not made yet, every red+green tech on the road was done,
+            # and the labs stood idle with red and green packs flowing)
+            held = None
+            pick = choose()
         if pick is None:
             return None
         r = self.w.act({"type": "research", "technologies": [pick], "mode": "append"})
         if r.get("ok"):
             self.w.research = r.get("data") or {"current": pick}
+            # filler: off the roadmap's targets, only so the labs work; research_road_check switches back to the
+            # road the moment a roadmap tech can be researched
+            self.__dict__["_filler_research"] = pick if pick not in order else None
             return pick
         return None
+
+    ROAD_CHECK_MIN = 1.0
+
+    def research_road_check(self) -> str | None:
+        """The labs run a filler tech (auto_research picked it only so they would not idle) while a roadmap tech has
+        become researchable: research switches to the roadmap now (the game keeps the filler's progress). Research
+        the overseer or a planner ordered is never filler, so it is left alone. Run 20261130-150303: the labs spent
+        their packs on concrete and electric-energy-distribution while the road to blue science waited."""
+        filler = self.__dict__.get("_filler_research")
+        if not filler:
+            return None
+        now = self._minute()
+        if now - self.__dict__.get("_road_checked", -1e9) < self.ROAD_CHECK_MIN:
+            return None
+        self._road_checked = now
+        if (self.w.research or {}).get("current") != filler or filler in self.kn.researched:
+            self._filler_research = None              # done, or something else took the labs
+            return None
+        road = self.auto_research(road_only=True)
+        if not road:
+            return None
+        r = self.w.act({"type": "research", "technologies": [road, filler], "mode": "replace"})
+        if not r.get("ok"):
+            return None
+        self.w.research = r.get("data") or {"current": road}
+        self._filler_research = None
+        self.log(f"[crew] research back on the roadmap: {road} now ({filler} was filler for idle labs; its progress "
+                 "is kept)")
+        return road
 
     def design(self, goal: dict) -> str:
         """Preview a chiplet without building it: does it fit here, what does it cost, what must be unlocked."""
@@ -3054,12 +4118,46 @@ class Crew:
                 "stations": len(self.base.of("steam_power")),
                 "headroom_kw": round(cap - max(demand, expected) - booked)}
 
-    def courier(self, force: bool = False) -> str | None:
+    def _cell_target(self, item: str, rate: float) -> int:
+        """What a cell's input chest is topped up to: COURIER_BUFFER_MIN minutes, at most 8 stacks."""
+        stack = int((self.kn.items.get(item) or {}).get("stack_size") or 50)
+        return min(max(math.ceil(rate * COURIER_BUFFER_MIN), 10), stack * 8)
+
+    def courier_starved(self, reach: float | None = None) -> list[tuple[Site, dict]]:
+        """Cells (within `reach` of the character) whose input chest has run (nearly) dry by the courier's own book:
+        what its last round left there less what the cell uses a minute since (no look needed). A cell the courier
+        never filled counts as starved."""
+        now = self._minute()
+        book = self.__dict__.get("cell_fill") or {}
+        out = []
+        for s, c in self.cells():
+            if not c.get("in") or not c.get("item_in"):
+                continue
+            if reach is not None and math.dist((c["x"], c["y"]), self.w.pos) > reach:
+                continue
+            seen = book.get((c["x"], c["y"]))
+            if seen is None:
+                out.append((s, c))
+                continue
+            t, levels = seen
+            for it, rate in c["item_in"].items():
+                if it in (c.get("belted") or ()):
+                    continue
+                left = levels.get(it, 0) - float(rate) * max(0.0, now - t)
+                if left < max(5.0, self._cell_target(it, float(rate)) * COURIER_STARVED):
+                    out.append((s, c))
+                    break
+        return out
+
+    def courier(self, force: bool = False, reach: float | None = None) -> str | None:
         """One round of the workshop: empty the output chests of everything some cell needs, then top up every
         cell's input chest to COURIER_BUFFER_MIN minutes of its inputs. Final products (science packs, kit items
         nobody consumes) stay in their chests for the labs and the builder. Never waits and never hand-mines:
-        what is missing is noted, and the next round tries again."""
+        what is missing is noted, and the next round tries again. reach (a lean round while a build runs): only
+        the cells and the storage chests that close to the character."""
         cells = self.cells()
+        if reach is not None:
+            cells = [(s, c) for s, c in cells if math.dist((c["x"], c["y"]), self.w.pos) <= reach]
         if not cells:
             return None
         now = self.w.now_tick()
@@ -3083,6 +4181,8 @@ class Crew:
                             self.ensure_space(6)
                             took += self.w.extract(q[0], q[1], it, n)
             short: dict[str, int] = {}
+            book = self.__dict__.setdefault("cell_fill", {})     # (x, y) -> (minute, {item: left in its chest})
+            minute = self._minute()
             order = sorted(cells, key=lambda sc: sum(sum(contents.get(tuple(q), {}).values()) for q in sc[1]["in"]))
             for s, c in order:
                 if not c["in"]:
@@ -3091,18 +4191,17 @@ class Crew:
                 for q in c["in"]:
                     for it, n in contents.get(tuple(q), {}).items():
                         have[it] = have.get(it, 0) + n
+                put: dict[str, int] = {}
                 for it, rate in c.get("item_in", {}).items():
                     if it in (c.get("belted") or ()):    # a belt from another factory brings it now
                         continue
-                    target = max(math.ceil(rate * COURIER_BUFFER_MIN), 10)
-                    stack = int((self.kn.items.get(it) or {}).get("stack_size") or 50)
-                    target = min(target, stack * 8)
+                    target = self._cell_target(it, rate)
                     give = target - have.get(it, 0)
                     if give < max(5, target // 4):
                         continue
                     spare = lambda: self.w.inventory.get(it, 0) - self.reserved.get(it, 0)
                     if spare() < give:
-                        self._grab(it, give - max(0, spare()))
+                        self._grab(it, give - max(0, spare()), reach=reach)
                     give = min(give, max(0, spare()))           # never what the goal in hand is gathering
                     if give <= 0:
                         short[it] = short.get(it, 0) + target - have.get(it, 0)
@@ -3112,20 +4211,26 @@ class Crew:
                         chests = [c["in"][c["in_map"][it]]]
                     per = math.ceil(give / len(chests))
                     for q in chests:
-                        gave += self.w.insert(q[0], q[1], it, per)
+                        n = self.w.insert(q[0], q[1], it, per)
+                        gave += n
+                        put[it] = put.get(it, 0) + n
+                book[(c["x"], c["y"])] = (minute, {it: have.get(it, 0) + put.get(it, 0) for it in c.get("item_in", {})})
             self.cell_short = short
             msg = f"courier: took {took}, delivered {gave}" + (f"; short of {dict(list(short.items())[:5])}" if short else "")
             if short:
                 self.foreman.note(f"workshop short of {', '.join(list(short)[:4])}: more supply needed")
             return msg
 
-    def _grab(self, item: str, n: int) -> int:
-        """Up to n of an item without waiting: storage, then chests and furnaces of our mines and cells."""
-        got = self.from_storage(item, n)
+    def _grab(self, item: str, n: int, reach: float | None = None) -> int:
+        """Up to n of an item without waiting: storage, then chests and furnaces of our mines and cells (reach: only
+        those that close to the character)."""
+        got = self.from_storage(item, n, reach=reach)
         if got >= n:
             return got
         spots = [(x, y) for s in self.base.sites for x, y, what in s.chests if what == item]
         spots += [(x, y) for s in self.base.sites for x, y, p in s.plate_furnaces if p == item]
+        if reach is not None:
+            spots = [q for q in spots if math.dist(q, self.w.pos) <= reach]
         for x, y in sorted(spots, key=lambda q: math.dist(q, self.w.pos)):
             if got >= n:
                 break
@@ -3464,11 +4569,12 @@ class Crew:
         finally:
             self._leaving = self._leaving - {p}
 
-    def from_storage(self, item: str, want: int) -> int:
-        """Up to `want` of an item out of the storage chests that hold it (the crew's book says which)."""
+    def from_storage(self, item: str, want: int, reach: float | None = None) -> int:
+        """Up to `want` of an item out of the storage chests that hold it (the crew's book says which; reach: only
+        chests that close to the character)."""
         got = 0
         for p in sorted(self.storage_chests(), key=lambda q: math.dist(q, self.w.pos)):
-            if got >= want:
+            if got >= want or (reach is not None and math.dist(p, self.w.pos) > reach):
                 break
             held = self.storage_held.get(p)
             if held is not None and held.get(item, 0) <= 0:
@@ -3870,16 +4976,37 @@ class Crew:
     # =============================================================== removal
     SOLE_MAKER = "it is the only site making"
 
+    PRODUCING = "it is producing"
+
+    def producing_blocker(self, site: Site) -> str | None:
+        """Health by output: a factory or workshop whose machines made something in the last PRODUCED_MIN game
+        minutes (the foreman's looks, triage.note_output) is not removed or replaced, however it is wired; an
+        overseer order with an "override" reason still can (it comes as force). Run 20261124-1208: the only blue
+        producer, a courier-fed workshop at 15 packs a minute, was removed because its ports had no belts."""
+        from .triage import PRODUCED_MIN, PRODUCER_KINDS, makes_text, produced_recently
+        if site.kind not in PRODUCER_KINDS or not produced_recently(site, self._minute()):
+            return None
+        return (f"{self.PRODUCING}: {makes_text(site, self._minute())} over the last game minutes (measured, the "
+                f"foreman's looks within {PRODUCED_MIN:.0f} min), however its inputs come (belt, courier or hand). "
+                "A producing site is not taken down: build the new one beside it as its own build and remove this "
+                "one once the new one makes as much, or give the order an \"override\" reason")
+
     def removal_blocker(self, site: Site) -> str | None:
+        """Why a site may not be removed (None: it may). While its replacement already stands (replace, make before
+        break: Crew._replaced), the producing and sole-maker guards have nothing left to keep."""
         b = self.base
+        replacing = getattr(self, "_replaced", None) == site.id
         age = self._minute() - site.built_minute
         healthy = (not _depleted(site) and not site.kind.startswith("unfinished") and site.powered is not False
                    and site.health.get("working", 0) > 0)
         if healthy and age < KEEP_MINUTES:
             return (f"it was built {age:.1f} minutes ago and is working; removing it now usually means rebuilding it "
                     "soon. Only remove it if a failure message named it as in the way")
+        producing = None if replacing else self.producing_blocker(site)
+        if producing:
+            return producing
         item = site.params.get("item")
-        if (healthy and site.kind in ("factory", "workshop") and item
+        if (healthy and not replacing and site.kind in ("factory", "workshop") and item
                 and site.id not in (getattr(self, "orphans", None) or {})
                 and not any(s is not site and s.kind in ("factory", "workshop") and s.params.get("item") == item
                             for s in b.sites)):
@@ -3941,9 +5068,7 @@ class Crew:
         site = self.base.get(site_id)
         if site is None:
             raise BuildError(f"there is no site {site_id}")
-        why = self.removal_blocker(site)
-        if why and why.startswith(self.SOLE_MAKER) and getattr(self, "_replaced", None) == site.id:
-            why = None                                # its replacement already stands (replace: make before break)
+        why = self.removal_blocker(site)        # (its replacement already standing lets the producing guard pass)
         if why and not force:
             raise BuildError(f"not removing site {site.id} ({site.kind}): {why}. Replace it, or pass force: true")
         self._note_bad_place(site)
@@ -3957,6 +5082,7 @@ class Crew:
         getattr(self, "retrofit_blocked", {}).pop(site.id, None)
         todo = [e for e in site.entities if not (keep_poles and e[0] in POLES)]
         here, done, stashes = self.w.pos, 0, 0
+        picked: Counter = Counter()                   # what came back into the inventory, by building
         while todo:
             e = min(todo, key=lambda q: math.dist((q[1], q[2]), here))
             todo.remove(e)
@@ -3966,6 +5092,7 @@ class Crew:
             try:
                 if self.w.pickup(*e):
                     done += 1
+                    picked[e[0]] += 1
             except BuildError:
                 # inventory full (the building comes with what it holds): leave things in storage and go on
                 # (run 20261119-011655: 22 removals stopped half-way here; run 20261120-092648: site 37 stopped
@@ -3987,6 +5114,15 @@ class Crew:
         self.base.remove(site)
         self.foreman.forget(site)
         self._prune_link_fails()
+        key = (site.params or {}).get("segment_block")
+        z = getattr(self, "zones", None)
+        if key and z is not None and hasattr(z, "unmark_built"):
+            try:
+                if z.unmark_built(key):
+                    self.log(f"[zones] slot block {key} is free again: the next {site.params.get('item') or 'build'} "
+                             "goes back into it")
+            except Exception as exc:  # noqa: BLE001 - the floorplan never stops a removal
+                self.log(f"[zones] slot block {key} not freed: {type(exc).__name__}: {str(exc)[:100]}")
         if kept:                              # its poles stay standing: a powered stub other routes can reuse
             stub = Site("poles", {"from_site": site.id}, site.centre, poles=[tuple(map(math.floor, e[1:3])) for e in kept],
                         entities=kept, powered=site.powered, built_minute=site.built_minute)
@@ -4000,8 +5136,44 @@ class Crew:
             except BuildError as exc:
                 detached += f"; relinking failed for now (the link step retries): {str(exc)[:160]}"
         orphaned = self._note_orphans(feeders, site)
+        # its buildings go on to storage (kits take them back out): left in the inventory they clogged the next
+        # build. Not while a clear-first rebuild follows at once (it may use them), nor what the goal in hand needs
+        stashed = "" if getattr(self, "_keep_parts", False) else self._stash_removed(picked)
         return (f"removed site {site.id} ({site.kind}): {done} buildings back in the inventory"
-                + (f"; {detached}" if detached else "") + (f"; {orphaned}" if orphaned else ""))
+                + (f"; {detached}" if detached else "") + (f"; {orphaned}" if orphaned else "")
+                + (f"; {stashed}" if stashed else ""))
+
+    REMOVED_STASH_FREE = 20        # with this many slots free, parts of less than a slot stay on hand
+
+    def _stash_removed(self, picked: Counter) -> str:
+        """Leave the buildings a removal picked up in storage, all but what _keep holds on hand (the kit of the goal
+        in hand, what it reserves, fuel, chests and poles to build with). Returns a note ("" if nothing went)."""
+        items = getattr(self.kn, "items", None) or {}
+        stack = lambda i: int((items.get(i) or {}).get("stack_size") or 50)
+        plan: dict[str, int] = {}
+        for name, n in picked.items():
+            if name not in items:                     # no item of that name (a rail piece): nothing to leave
+                continue
+            over = min(n, self.w.inventory.get(name, 0) - self._keep(name))
+            if over > 0:
+                plan[name] = over
+        if not plan:
+            return ""
+        if sum(n / stack(i) for i, n in plan.items()) < 1 and INVENTORY_SLOTS - self.slots_used() >= self.REMOVED_STASH_FREE:
+            return ""                                 # a handful, and room to spare: not worth the walk
+        put: dict[str, int] = {}
+        for name, n in sorted(plan.items(), key=lambda kv: -kv[1] / stack(kv[0])):
+            try:
+                k = self._stash(name, n)
+            except BuildError as exc:                 # tidying never fails the removal itself
+                self.foreman.note(f"storage: {str(exc)[:100]}")
+                break
+            if k:
+                put[name] = k
+        if not put:
+            return ""
+        return (f"{sum(put.values())} of its buildings left in storage "
+                f"({', '.join(f'{v} {k}' for k, v in sorted(put.items(), key=lambda kv: -kv[1])[:5])})")
 
     def _feeders_of(self, site: Site) -> dict[int, str]:
         """{producer site id: item} of every site whose output a belt carries into this one."""
@@ -4339,6 +5511,7 @@ class Crew:
                 raise BuildError(f"research {tech} needs labs, and building them first failed: {str(exc)[:160]}")                     from None
             finally:
                 self._in_labs_first = False
+            self.safe_point("the labs stand")
         # every pack the path costs: made by a factory already, automated now, or (only if that is cheap or
         # impossible) hand-crafted within a budget; packs by hand mean the labs need the crew, so it waits
         notes = []
@@ -4556,7 +5729,8 @@ class Crew:
         out = [(x, y, s) for x, y, s in self.outputs(item) if s is not consumer and used.get((x, y), 0) < cap(s)
                and not (item == "coal" and s.kind == "burner_mine")]   # burner coal mines burn their own coal
         budget = self._budget(item)
-        out = [(x, y, s) for x, y, s in out if self._fits(budget, (x, y), need, item)]
+        promised = getattr(self, "_promised", None) or set()    # kept for the belts they are to be fed into
+        out = [(x, y, s) for x, y, s in out if self._fits(budget, (x, y), need, item) and (x, y) not in promised]
         if need > 0.5 and consumer is not None:
             # a source that covers the port in full, within a link's reach, before any short one: links go to the
             # nearest source, and an unused one takes a port of any size (run 20261125-214645: green science's 91
@@ -4569,6 +5743,35 @@ class Crew:
             if full:
                 return full
         return out
+
+    def _promise_feed(self, rec: dict) -> str:
+        """A tap that left its belt network short promises the spare sources _feed_reserve found for it: the
+        link step's boost_links feeds them in from the side, and no other port starts a belt from them first.
+        Returns a note for the link's line ("" when nothing was promised)."""
+        if rec.get("tap_of") is None and rec.get("tap_site") is None:
+            return ""
+        item, root = rec.get("item"), self._coal_root(rec)
+        keys = (getattr(self, "_reserves", None) or {}).get((item, tuple(root) if root else None))
+        if not keys:
+            return ""
+        load, supply = self._budget(item).get(tuple(root)) or [0.0, 0.0]
+        if load <= supply + 0.5:
+            return ""
+        promised = self.__dict__.setdefault("_promised", {})
+        if not isinstance(promised, dict):            # {spare source: (item, the belt network's root)}
+            promised = self._promised = dict.fromkeys(promised, (item, tuple(root)))
+        for k in keys:
+            promised[tuple(k)] = (item, tuple(root))
+        return f"; {len(keys)} spare source(s) to be fed into that belt from the side"
+
+    def _promised_to(self, item: str, root: tuple) -> float:
+        """What the spare sources promised to root's belts this link step get a minute (not fed in yet)."""
+        promised = getattr(self, "_promised", None)
+        if not isinstance(promised, dict):
+            return 0.0
+        fed = {tuple(ln["source"]) for ln in self.links}    # fed in already: _budget counts it
+        return sum(self._source_rate(k, item) for k, r in promised.items()
+                   if r == (item, tuple(root)) and tuple(k) not in fed)
 
     def _left(self, budget: dict, root: tuple, item: str) -> float:
         """What a source has left a minute after the ports it already feeds."""
@@ -4726,6 +5929,154 @@ class Crew:
         """The coal belts that run short (see short_chains)."""
         return [c for c in self.short_chains() if c["item"] == "coal"]
 
+    # ------------------------------------------------------------- main belts and merges
+    # Run 20261130-103306, minute ~430: coal ran on 16 separate belts (541 pieces) from one mining area into
+    # boilers, furnace rows and smelter columns; nobody could see that, so nobody asked for fewer. The deciders get
+    # per item how many belts of their own there are and which could be one branch of a belt passing nearby.
+    MERGE_MIN_SAVES = 10           # a merge must save at least this many belt tiles to be worth a relink
+    MERGE_LIST = 8
+
+    def _merge_candidates(self, item: str | None = None) -> list[dict]:
+        """Links with a belt of their own (from a source chest, nobody taps or feeds into it) whose port another
+        belt of the item passes near enough that a tap from it would be MERGE_MIN_SAVES tiles shorter, and whose
+        source has the flow for that port (or spare sources near it to feed in: _tap_fits). Best saving first.
+        Each: {link, item, site, belts, near, saves, into}."""
+        out = []
+        budget_of: dict = {}
+        memo_of: dict = {}
+        for ln in self.links:
+            it = ln.get("item")
+            if (item is not None and it != item) or ln.get("kind") != "item" or ln.get("boost_into") is not None \
+                    or ln.get("tap_of") is not None or ln.get("tap_site") is not None or ln.get("long") \
+                    or not isinstance(ln.get("port"), dict) or not ln["port"].get("end"):
+                continue
+            if int(ln.get("belts") or 0) < self.MERGE_MIN_SAVES + 2:
+                continue
+            if any(h.get("tap_of") is ln or h.get("boost_into") is ln for h in self.links):
+                continue                              # a shared belt stays put (relink keeps it): it is a main
+            end, own = tuple(ln["port"]["end"]), self._coal_root(ln)
+            need = self._need(ln["port"])
+            budget = budget_of.setdefault(it, self._budget(it))
+            memo = memo_of.setdefault((it, need), {})
+            best = None
+            for q in self.links:
+                if q is ln or q.get("item") != it or q.get("boost_into") is not None \
+                        or q.get("kind") in ("trunk", "science") or q.get("to_site") == ln.get("to_site"):
+                    continue
+                root = self._coal_root(q)
+                if root is None or tuple(root) == tuple(own or ()) or self._link_tap_count(q) >= self.LINK_TAPS:
+                    continue
+                tiles = [st[1] for st in (q.get("steps") or [])[:-1] if st[0] == "belt"]
+                if not tiles:
+                    continue
+                d = min(self._manhattan(t, end) for t in tiles)
+                saves = int(ln["belts"]) - d
+                if saves < self.MERGE_MIN_SAVES or (best is not None and saves <= best["saves"]):
+                    continue
+                if not self._tap_fits(budget, root, need, it, memo):
+                    continue
+                best = {"link": ln, "item": it, "site": ln.get("to_site"), "belts": int(ln["belts"]), "near": d,
+                        "saves": saves, "into": f"the {it} belt into site {q.get('to_site')}", "onto": q}
+            for site, line in self.lines(it):
+                if site.id == ln.get("to_site") or tuple(line["source"]) == tuple(own or ()):
+                    continue
+                tiles = self.line_taps(site, line) if line.get("tiles") else []
+                if not tiles or not self._fits(budget, tuple(line["source"]), need, it):
+                    continue
+                d = min(self._manhattan(t, end) for t in tiles)
+                saves = int(ln["belts"]) - d
+                if saves >= self.MERGE_MIN_SAVES and (best is None or saves > best["saves"]):
+                    best = {"link": ln, "item": it, "site": ln.get("to_site"), "belts": int(ln["belts"]),
+                            "near": d, "saves": saves, "into": f"site {site.id}'s {it} line", "onto": line}
+            if best is not None:
+                out.append(best)
+        kept: list[dict] = []
+        for c in sorted(out, key=lambda c: -c["saves"]):   # two belts that pass each other: one merges, not both
+            if not any(k["link"] is c["onto"] and k["onto"] is c["link"] for k in kept):
+                kept.append(c)
+        return kept
+
+    def belt_mains(self) -> list[dict]:
+        """Per item, for the deciders: how many separate belts carry it (links from a source of their own), how
+        many links branch off them (taps) or feed into them (boosts), the belt pieces in all, and the links that
+        could merge into a belt passing near them, each with the order that does it. Most pieces first."""
+        per: dict[str, dict] = {}
+        for ln in self.links:
+            it = ln.get("item")
+            if it is None or ln.get("kind") == "science":
+                continue
+            row = per.setdefault(it, {"item": it, "separate_belts": 0, "taps": 0, "boosts": 0, "trunks": 0,
+                                      "belt_pieces": 0})
+            row["belt_pieces"] += int(ln.get("belts") or 0)
+            if ln.get("kind") == "trunk":
+                row["trunks"] += 1
+            elif ln.get("boost_into") is not None:
+                row["boosts"] += 1
+            elif ln.get("tap_of") is not None or ln.get("tap_site") is not None:
+                row["taps"] += 1
+            else:
+                row["separate_belts"] += 1
+        try:
+            merges = self._merge_candidates()
+        except Exception as exc:  # noqa: BLE001 - a report line is never worth a crash
+            merges = []
+            getattr(self, "log", lambda *a: None)(f"[crew] merge candidates failed: {str(exc)[:100]}")
+        for c in merges:
+            row = per.get(c["item"])
+            if row is None or len(row.setdefault("could_merge", [])) >= self.MERGE_LIST:
+                continue
+            row["could_merge"].append({
+                "site": c["site"], "belts": c["belts"], "saves_belts": c["saves"],
+                "how": f"its {c['belts']}-belt {c['item']} link could branch off {c['into']} {c['near']} tiles "
+                       "from its port",
+                "fix": {"do": "relink", "site": c["site"], "item": c["item"], "merge": True}})
+        return sorted(per.values(), key=lambda r: -r["belt_pieces"])
+
+    def merge_relink(self, site_id, item: str | None = None) -> str:
+        """{"do": "relink", "site": id, "item": item, "merge": true}: the site's own belt of the item is replaced
+        by a branch off a belt passing near (a splitter where unlocked, an inserter tap otherwise), planned before
+        anything is taken up; when the new branch cannot be laid the old belt goes back as it was. A short belt
+        network the branch leaves gets spare sources fed in from the side (boost_links)."""
+        from . import belts
+        site = self.base.get(site_id)
+        if site is None:
+            raise BuildError(f"there is no site {site_id}")
+        cands = [c for c in self._merge_candidates(item) if c["site"] == site.id]
+        if not cands:
+            return (f"site {site.id}: no {item or 'input'} belt of its own that a belt passing near could replace "
+                    f"now (see belt_mains)")
+        notes = []
+        for c in cands:
+            ln, it = c["link"], c["item"]
+            port = ln["port"]
+            self._promised, self._reserves, self._feed_len = {}, {}, {}
+            taps = [t for t in self._belt_taps(it, site, self._need(port))
+                    if not (isinstance(t[1], dict) and self._coal_root(t[1]) == self._coal_root(ln))]
+            given = {t for name, x, y, d in ln.get("entities", []) for t in self.w.footprint(name, x, y, d)}
+            plan = self._plan_link(port, [], taps, 70, False, unblock=given) if taps else None
+            if plan is None or plan.get("tap") is None:
+                notes.append(f"{it}: no route from a belt passing near; its own belt stays")
+                continue
+            new_len = belts.route_len(plan["steps"])
+            if new_len > c["belts"] - self.MERGE_MIN_SAVES:
+                notes.append(f"{it}: a branch would take {new_len} belts against its own {c['belts']}; it stays")
+                continue
+            self._unlink(ln)
+            try:
+                with self.w.step("build"):
+                    rec = self._build_link(plan, port, site, "item", None)
+            except BuildError as exc:
+                self._restore(ln)
+                notes.append(f"{it}: the branch was refused ({str(exc)[:100]}); its own belt was put back")
+                continue
+            fed = self._promise_feed(rec)
+            if fed:
+                more, short = self.boost_links()
+                fed += ": " + "; ".join(more or short)[:160] if (more or short) else ""
+            notes.append(f"{it}: its {c['belts']}-belt link is now a {rec['belts']}-belt branch off {c['into']} "
+                         f"({rec['from']}{fed})")
+        return f"site {site.id} merged: " + "; ".join(notes)
+
     def patch_full(self, resource: str) -> bool:
         """Did a mine of this resource find no room on its patches (and nothing changed since)?"""
         f = self._patch_full.get(resource)
@@ -4832,6 +6183,7 @@ class Crew:
             lanes -= mine - keep
 
     BOOST_TRIES = 6
+    BOOST_ROUNDS = 3               # extra boost rounds in one link step while sources promised to a main wait
 
     def _no_join_before(self, key: tuple) -> bool:
         """Did this boost last fail because its belts had no place to join from the side?"""
@@ -4885,7 +6237,7 @@ class Crew:
                 [(t, 70) for t in sorted(targets, key=near)[:3]]
             for (port, ln), margin in order:
                 srcs = sorted(spare, key=lambda q: math.dist(q[:2], port["end"]))[:3]
-                plan = self._plan_link(port, srcs, taps, margin, False)
+                plan = self._plan_link(port, srcs, taps, margin, False, fresh=0.0)
                 if plan is None:
                     continue
                 try:
@@ -4932,6 +6284,9 @@ class Crew:
         links nothing while links are stuck fails with why and what would unblock them, so a planner that asks
         again learns it will not work until something changes."""
         parts, science_done = [], False
+        # spare sources promised to a belt a port just tapped (_feed_reserve): boost_links below feeds them in,
+        # and no other port takes them for a belt of its own meanwhile. Each link step starts afresh.
+        self._promised, self._reserves, self._feed_len = {}, {}, {}
         expired = self.expire_gone()                  # kept belts no new source could be fed into: linked afresh
         if expired:
             parts.append("; ".join(expired))
@@ -4978,8 +6333,14 @@ class Crew:
                     failed.append(f"{pt['item']} into site {site.id}: {str(exc)[:220]}")
                     continue
                 self._link_fails.pop(tuple(pt["end"]), None)
-                done.append(f"{pt['item']} from {rec['from']} into site {site.id} ({rec['belts']} belts{how})")
+                fed = self._promise_feed(rec)
+                done.append(f"{pt['item']} from {rec['from']} into site {site.id} ({rec['belts']} belts{how}{fed})")
             more, short = self.boost_links()            # belts whose ports take more than their source gets
+            for _ in range(self.BOOST_ROUNDS):        # one feed per belt a round: a main that took several
+                if not more or not self._promised or not self._overloaded():   # branches gets each promised one
+                    break
+                done += more
+                more, short = self.boost_links()
             done += more
             failed += short
         for c in self.coal_chains():
@@ -5024,6 +6385,8 @@ class Crew:
         that fits is queued first in its place and the relink is not done."""
         from . import triage
         from .overseer import same_target
+        if goal.get("merge"):                         # a belt of its own into a branch of a main (belt_mains)
+            return self.merge_relink(goal.get("site"), goal.get("item"))
         st = self.base.get(goal.get("site"))
         if st is not None and st.kind == "labs" and st.params.get("station")                 and str(goal.get("item") or "").endswith("science-pack"):
             return self.relink(st.id, goal.get("item"))      # a station's packs: no triage of plate inputs
@@ -5281,10 +6644,11 @@ class Crew:
             got = min(got, cap + side)
         return got
 
-    def _second_trunk(self, site: Site, item: str | None) -> str | None:
+    def _second_trunk(self, site: Site, item: str | None, only: list | None = None) -> str | None:
         """A fed port whose belt brings less than it takes gets a second long belt from another source, joined into
         its belt from the side near the port: two belts home, not one belt split among more than it carries (the
-        first trunk from a far mine is often one line's worth). None when no port is short or nothing reaches."""
+        first trunk from a far mine is often one line's worth). None when no port is short or nothing reaches.
+        `only`: these sources and no others (a head column's line beside the bus head: _feed_head)."""
         from . import belts, outposts
         budget = self._budget()
         for pt in site.params.get("ports", []):
@@ -5308,7 +6672,8 @@ class Crew:
             if root is None or short <= 0.5:
                 continue
             targets = sorted(self._sideload_ports(chain, it), key=lambda q: math.dist(q[0]["end"], pt["end"]))[:4]
-            srcs = [q for q in self._free_outputs(it, site, short) if (q[0], q[1]) != tuple(root)]
+            srcs = [q for q in (only if only is not None else self._free_outputs(it, site, short))
+                    if (q[0], q[1]) != tuple(root)]
             srcs = sorted(srcs, key=lambda q: self._manhattan(q[:2], pt["end"]))[:self.TRUNK_SOURCES]
             if not targets or not srcs:
                 continue
@@ -5607,8 +6972,19 @@ class Crew:
     #      they are laid again around it; if one of them fits nowhere, everything is put back as it was
     # A belt the game refuses half-way is taken up again (no half-built links narrowing the next try) and its
     # tile is avoided from then on.
-    LINK_TAP_COST = 6.0            # a tap shares another link's flow: a chest of its own is preferred
-    LINK_SPLIT_COST = 2.0          # a splitter shares half of it: well ahead of an inserter tap, still not a chest
+    #
+    # Start costs (added to the route's tile count, so each is worth that many tiles of belt): a new belt from a
+    # source chest pays LINK_SOURCE_COST, a tap on a belt that already carries the item far less. Run
+    # 20261130-103306 (minute ~430): 37 link belts, coal alone 16 separate links (541 belt pieces) into smelter
+    # columns, steam power and mine rows, only 2 of them taps, iron plate 10 links (320 belts) - "a million belts
+    # at the veins". A fresh chest belt cost nothing then and a tap 6, and the first escalation step offered no
+    # taps at all, so every port got a belt of its own. Now a fresh belt wins only when it is LINK_SOURCE_COST -
+    # LINK_TAP_COST (14) tiles shorter than an inserter tap, or 18 shorter than a splitter: one main belt per
+    # material with branches, not a belt per consumer. The budget checks (_belt_taps, _fits) still keep a tap off
+    # a belt that has nothing to spare.
+    LINK_SOURCE_COST = 20.0        # a new belt from a source chest: the tiles it adds beyond tapping a belt
+    LINK_TAP_COST = 6.0            # an inserter tap: 45 a minute off a belt that carries the item
+    LINK_SPLIT_COST = 2.0          # a splitter shares half the belt and keeps it straight: ahead of an inserter tap
     LINK_RIP_COST = 15.0           # per tile of another link a route crosses by moving that link
 
     def _lay_link(self, src: tuple[float, float], port: dict, site: Site) -> int:
@@ -5635,7 +7011,9 @@ class Crew:
                              f"reaches {belts.LINK_REACH} tiles at most. A far source needs {fix}")
         self._too_long = None
         near = sorted(srcs, key=lambda q: math.dist(q[:2], port["end"]))
-        levels = [("", near[:3], [], 30, False),
+        # taps from the first step on: a belt that already carries the item is the first choice, not the fallback
+        # (run 20261130-103306: the first step had no taps, so it laid a new belt whenever a chest was in reach)
+        levels = [("", near[:3], taps, 30, False),
                   (", a wide detour", near[:8], taps, 70, False),
                   (", moving other links out of the way", near[:8], taps, 70, True)]
         err: BuildError | None = None
@@ -5773,18 +7151,118 @@ class Crew:
         if list(t) in owner.get("splitters", []):
             owner["splitters"].remove(list(t))
 
+    # A link's belt lends to at most LINK_TAPS taps. It was two, counted together with the spare sources fed into
+    # it from the side, so a main belt that had been boosted twice could never be tapped again (run
+    # 20261130-103306: 16 coal belts, 2 taps). Boosts add supply, they do not draw on it: only taps count now, and
+    # the budget (_tap_fits) says whether the belt has the flow for one more.
+    LINK_TAPS = 4
+    MAIN_FEED_REACH = 30           # a spare source this near a belt's side-join may be fed into it (a boost)
+
+    def _link_tap_count(self, ln: dict) -> int:
+        return sum(1 for h in self.links if h.get("tap_of") is ln)
+
+    def _chain_of(self, item: str, root: tuple) -> list[dict]:
+        """The links that draw on one source (directly or through taps): one belt network of the item."""
+        return [ln for ln in self.links if ln.get("item") == item and ln.get("boost_into") is None
+                and ln.get("kind") not in ("trunk", "science") and self._coal_root(ln) == tuple(root)]
+
+    def _feed_reserve(self, item: str, root: tuple, short: float) -> list[tuple]:
+        """Spare sources of the item (nobody draws on them yet, none promised to another belt this link step) near
+        enough to the side of root's belts to be fed into them, nearest first, that together get `short` a
+        minute; [] when they do not. This is how a main belt grows: a consumer taps it although it has nothing
+        left, and the link step's boost_links feeds a spare source in from the side (run 20261130-103306: each
+        coal chest had a belt of its own to one consumer, because a 30/min chest belt that fed one boiler counted
+        as full and every next port started a belt of its own from the next chest)."""
+        chain = self._chain_of(item, root)
+        if not chain:
+            return []
+        try:
+            targets = self._sideload_ports(chain, item)
+        except Exception:  # noqa: BLE001 - a stub world without free_belt
+            return []
+        if not targets:
+            return []
+        promised = getattr(self, "_promised", None) or set()
+        near = []
+        for x, y, _s in self._spare(item):
+            if (x, y) in promised or (x, y) == tuple(root):
+                continue
+            d = min(self._manhattan((x, y), t[0]["end"]) for t in targets)
+            if d <= self.MAIN_FEED_REACH:
+                near.append((d, (x, y)))
+        out, got, length = [], 0.0, 0
+        for d, key in sorted(near):
+            out.append(key)
+            got += self._source_rate(key, item)
+            length += d
+            if got >= short - 0.5:
+                # the feeder belts this tap brings with it: added to its start cost (_tap_extra), so a branch
+                # that needs a long feeder does not beat a source's own belt on looks alone
+                self.__dict__.setdefault("_feed_len", {})[(item, tuple(root))] = length
+                return out
+        return []
+
+    def _tap_extra(self, owner, item: str) -> float:
+        """The tiles of feeder belt a tap on owner's belt needs (_feed_reserve), 0 when its source has the flow."""
+        lens = getattr(self, "_feed_len", None)
+        if not lens or owner is None:
+            return 0.0
+        if isinstance(owner, dict):
+            root = self._coal_root(owner)
+        else:                                         # an electric mine's fuel belt: whatever feeds that
+            feed = next((q for q in self.links if q.get("to_site") == getattr(owner, "id", None)
+                         and q.get("item") == item and (q.get("port") or {}).get("fuel")
+                         and q.get("boost_into") is None), None)
+            root = self._coal_root(feed)
+        return float(lens.get((item, tuple(root))) or 0) if root is not None else 0.0
+
+    def _tap_fits(self, budget: dict, root: tuple | None, need: float, item: str, memo: dict) -> bool:
+        """May one more port tap the belt network of root? When its source has the flow left (_fits), or when
+        spare sources near its belts can be fed in for the rest (_feed_reserve; noted in self._reserves so the
+        link step promises them once the tap stands). Never more than one yellow belt carries (with room)."""
+        from . import belts
+        if root is None:
+            return True
+        root = tuple(root)
+        if root in memo:
+            return memo[root]
+        load, supply = budget.get(root) or [0.0, self._source_rate(root, item)]
+        cap = belts.TIERS[0]["per_minute"] * belts.TIER_ROOM
+        for book in ("_reserves", "_feed_len"):       # what an earlier call found for this belt is decided anew
+            (getattr(self, book, None) or {}).pop((item, root), None)
+        if load + need > cap + 0.5:
+            memo[root] = False                        # the belt is full whatever is fed into it
+        elif self._fits(budget, root, need, item):
+            memo[root] = True
+        elif root in (getattr(self, "_avoid_roots", None) or ()):
+            memo[root] = False
+        else:
+            coming = self._promised_to(item, root)    # promised to it by an earlier tap this step
+            short = load + need - supply - coming
+            if short <= 0.5:
+                memo[root] = True
+                return True
+            keys = self._feed_reserve(item, root, short) if need > 0.5 else []
+            if keys:
+                self.__dict__.setdefault("_reserves", {})[(item, root)] = keys
+            memo[root] = bool(keys)
+        return memo[root]
+
     def _belt_taps(self, item: str, consumer: Site | None,
                    need: float = 0.0) -> list[tuple[tuple[int, int], dict | Site]]:
         """Belt tiles that already carry `item` and may lend some of it to another port: other links of the
-        item, and (for coal) electric-mine fuel belts whose coal is linked. At most two taps per belt; a coal
-        belt only while its chest gets the coal for one more port (`need` a minute)."""
+        item, and (for coal) electric-mine fuel belts whose coal is linked. At most LINK_TAPS taps per belt; a
+        belt only while its source gets the item for one more port (`need` a minute), or spare sources near it
+        can be fed in for the rest (_tap_fits)."""
         out = []
         budget = self._budget(item)
+        memo: dict = {}
         for ln in self.links:
-            if (ln["item"] != item or ln.get("to_site") == getattr(consumer, "id", None) or ln.get("taps", 0) >= 2
-                    or ln.get("boost_into") is not None or ln.get("kind") == "trunk"):
+            if (ln["item"] != item or ln.get("to_site") == getattr(consumer, "id", None)
+                    or ln.get("boost_into") is not None or ln.get("kind") == "trunk"
+                    or self._link_tap_count(ln) >= self.LINK_TAPS):
                 continue
-            if not self._fits(budget, self._coal_root(ln), need, item):
+            if not self._tap_fits(budget, self._coal_root(ln), need, item, memo):
                 continue
             out += [(s[1], ln) for s in ln.get("steps", [])[:-1] if s[0] == "belt"]
         for site, ln in self.lines(item):             # a line lends an inserter's worth to each tap
@@ -5800,7 +7278,7 @@ class Crew:
                     continue
                 feed = next((q for q in self.links if q.get("to_site") == s.id and q["item"] == "coal"
                              and q["port"].get("fuel") and q.get("boost_into") is None), None)
-                if feed is not None and not self._fits(budget, self._coal_root(feed), need, item):
+                if feed is not None and not self._tap_fits(budget, self._coal_root(feed), need, item, memo):
                     continue
                 out += [((math.floor(x), math.floor(y)), s) for name, x, y, _ in s.entities if name == "transport-belt"]
         return [(t, owner) for t, owner in out if self._may_tap(t, item)]
@@ -5870,11 +7348,13 @@ class Crew:
         return not carries or item in carries
 
     def _plan_link(self, port: dict, srcs: list, taps: list, margin: int, rip: bool,
-                   block: set = frozenset(), unblock: set = frozenset(), reach: bool = True) -> dict | None:
+                   block: set = frozenset(), unblock: set = frozenset(), reach: bool = True,
+                   fresh: float | None = None) -> dict | None:
         """The cheapest route into the port from any of the sources or taps (None: there is none). block and
         unblock plan against a base that does not stand yet: tiles a planned belt will take, tiles a link that
         is to be moved will give up. With reach (a new link): only sources within belts.LINK_REACH, only routes
-        up to LINK_ROUTE_MAX (longer belts are trunk goals)."""
+        up to LINK_ROUTE_MAX (longer belts are trunk goals). fresh: what a start at a source chest costs
+        (LINK_SOURCE_COST; a boost passes 0: new supply fed into a short belt beats shifting another belt's)."""
         from . import belts
         end, appr = tuple(port["end"]), tuple(port["approach"])
         if reach:
@@ -5882,10 +7362,15 @@ class Crew:
             taps = [q for q in taps if self._manhattan(q[0], end) <= belts.LINK_REACH]
         others = {tuple(t) for s, pt in self.all_ports() if pt is not port for t in (pt["end"], pt["approach"])}
         mine = {end, appr}
+        fresh = self.LINK_SOURCE_COST if fresh is None else fresh
         cands = [((math.floor(x), math.floor(y)), (x, y), f"site {s.id}" if s is not None else f"({x:.0f}, {y:.0f})",
-                  0.0, None) for x, y, s in srcs]
+                  fresh, None) for x, y, s in srcs]
         taps = sorted(taps, key=lambda q: math.dist(q[0], appr))[:40]
-        cands += [(t, t, "a tap on a belt of it", self.LINK_TAP_COST, owner) for t, owner in taps]
+        feeder: dict = {}                             # per tapped belt: the feeder belts it needs (_tap_extra)
+        for _t, owner in taps:
+            if id(owner) not in feeder:
+                feeder[id(owner)] = self._tap_extra(owner, port.get("item"))
+        cands += [(t, t, "a tap on a belt of it", self.LINK_TAP_COST + feeder[id(owner)], owner) for t, owner in taps]
         if not cands:
             return None
         xs, ys = [c[0][0] for c in cands] + [appr[0]], [c[0][1] for c in cands] + [appr[1]]
@@ -5922,12 +7407,12 @@ class Crew:
                     st = sp["start"]
                     if {st, sp["side"], sp["side_behind"]} & (others | mine | bad | set(block)) or st in resting:
                         continue
-                    if st not in starts or self.LINK_SPLIT_COST < starts[st][0]:
-                        starts[st] = (self.LINK_SPLIT_COST, None, None, key, "a splitter on a belt of it", owner)
+                    sc = self.LINK_SPLIT_COST + feeder.get(id(owner), 0.0)
+                    if st not in starts or sc < starts[st][0]:
+                        starts[st] = (sc, None, None, key, "a splitter on a belt of it", owner)
                         splits[st] = sp
         if not starts:
             return None
-        split_side = {sp["side"] for sp in splits.values()}
         soft, owner_of = {}, {}
         if rip:                                       # another link may be crossed by moving it (see _movable)
             for ln in self.links:
@@ -5937,8 +7422,10 @@ class Crew:
                     for t in self.w.footprint(name, x, y, d):
                         if t not in others and t not in mine:
                             soft[t], owner_of[t] = self.LINK_RIP_COST, ln
-        free = lambda t: (t in mine or t in unblock or self._belt_free(t)) and t not in bad and t not in block \
-            and t not in split_side
+        # every candidate splitter's second tile used to be kept off all routes; on a straight belt that tile is the
+        # branch start of the splitter one tile back, so only a belt's last spot was ever usable and splitters
+        # were rarely planned. Only the chosen splitter's own tiles matter: checked below, once the route is known.
+        free = lambda t: (t in mine or t in unblock or self._belt_free(t)) and t not in bad and t not in block
         ug = "underground-belt" in self.kn.unlocked
         skip: set = set()
         for _ in range(4):
@@ -5968,13 +7455,13 @@ class Crew:
                     moved.append(ln)
             if len(moved) > 1:                        # moving one link is a repair; moving several is churn
                 return None
-            split = splits.get(steps[0][1]) if cost == self.LINK_SPLIT_COST else None
-            if split is not None and len(steps) > 1 and steps[1][1] in (split["side"], split["behind"]):
+            split = splits.get(steps[0][1])
+            if split is not None and ((len(steps) > 1 and steps[1][1] == split["behind"])
+                                      or {split["side"], split["side_behind"]} & tiles):
                 skip.add(steps[0][1])                 # it would run back into the splitter: another start
                 continue
             plan = {"ins": ins, "facing": facing, "steps": steps, "source": key, "from": label,
-                    "tap": owner if cost in (self.LINK_TAP_COST, self.LINK_TAP_COST + ins_extra,
-                                             self.LINK_SPLIT_COST) else None, "rip": moved,
+                    "tap": owner, "rip": moved,       # a chest or a line's tail has no owner: not a tap
                     "relay": None, "split": split}
             if moved:                                 # where the moved link goes, decided before anything is touched
                 ln = moved[0]
@@ -6754,6 +8241,8 @@ class Crew:
         module that makes it). Science gets the road's rate, so the factory serves the whole game."""
         if not self.base.powered_poles() or "automation" not in self.kn.researched:
             return None
+        if MODULES["factory"].locked(self.kn, item):   # its build would research first and block on it: an
+            return None                                # automation goal is only ever for what is unlocked
         from .roadmap import rate_targets
         rate = float(rate_targets(self).get(item, 10))
         if item in MODULES["factory"].can_make(self.kn):
@@ -6778,7 +8267,7 @@ class Crew:
         factory making either, and built a second red and green chain free-form (sites 69-72)."""
         if item in {what for s in self.base.sites for *_, what in s.chests}:
             return True
-        return any(s.kind in ("factory", "workshop") and ((s.params or {}).get("item") == item
+        return any(s.kind in ("factory", "workshop", "oil_zone") and ((s.params or {}).get("item") == item
                                                           or item in ((s.params or {}).get("bus_out") or ()))
                    for s in self.base.sites)
 
@@ -6788,9 +8277,15 @@ class Crew:
         failed to build within the last AUTO_RETRY_MIN game minutes). The third value says why."""
         if self.makes(item):
             return "auto", None, f"{item} is made by our factories"
+        locked = MODULES["factory"].locked(self.kn, item)
+        if locked:                                    # neither hands nor a factory make it before its research
+            return "hand", None, f"{item} is not unlocked yet ({', '.join(locked)}): nothing makes it before its research"
         secs = self.hand_seconds(item, n)
         if secs is not None and secs <= HAND_LIMIT_S:
             return "hand", None, f"{n} {item} take {secs:.0f} s by hand: cheaper than a factory"
+        held = self._order_holds(item) if secs is not None else None
+        if held:                                      # its slot block goes up in turn, not as a kit's side job
+            return "hand", None, f"{n} {item} by hand ({secs:.0f} s): its block is {held} of the build order"
         goal = self.automation_goal(item)
         if goal is None:
             return "hand", None, f"nothing can automate {item} yet (power, automation research or its module)"
@@ -6799,6 +8294,24 @@ class Crew:
             return "hand", None, f"its factory failed {self._minute() - failed:.0f} min ago: by hand meanwhile"
         took = f"{secs:.0f} s" if secs is not None else "impossible"
         return "automate", goal, f"{n} {item} by hand: {took}; a factory first"
+
+    def _order_holds(self, item: str) -> str | None:
+        """The build order step that makes this item, when the floorplan has a build order, nothing makes the item
+        yet and that step is not the one going up now ("step 9 (make-chemical-science-pack#0)"); else None."""
+        z = getattr(self, "zones", None)
+        try:
+            from . import build_order
+            if not build_order.has_order(z) or not getattr(z, "opened", None):
+                return None                           # before the floorplan's first plan opens: organic
+            if self.makes(item) or build_order.allows(z, self, item=item):
+                return None
+            rows = {r["key"]: r for r in build_order.status(z, self)}
+            for st in build_order.steps_of(z):
+                if st["item"] == item and st["key"] in rows:
+                    return f"step {rows[st['key']]['n']} ({st['key']})"
+        except Exception:  # noqa: BLE001 - the order is an aid: never a reason for research to fail by itself
+            return None
+        return None
 
     def ensure_packs(self, path: list[str], notes: list[str]) -> bool:
         """Before research: automate every pack it lacks unless hand-crafting is the cheaper or only way. Sets
@@ -6809,7 +8322,21 @@ class Crew:
                 cost[k] = cost.get(k, 0) + v
         by_hand: dict[str, int] = {}
         for pack, n in cost.items():
+            locked = MODULES["factory"].locked(self.kn, pack) if not self.makes(pack) else []
+            if locked:
+                # a pack this very path unlocks (blue packs behind chemical-science-pack): no factory and no hand
+                # budget for it now, or its build would research the path first and wait on itself
+                notes.append(f"{pack} waits for its own research ({', '.join(locked)} not unlocked yet)")
+                continue
             choice, goal, why = self.hand_or_automate(pack, n)
+            held = self._order_holds(pack) if choice == "automate" else None
+            if held:
+                # run 20261130-224114: a research goal for advanced-material-processing-2 (blue packs) built the
+                # whole blue chain itself, out of the floorplan's order, for 30+ minutes, and stalled. The pack's
+                # block goes up in its turn; the research waits for it
+                raise BuildError(f"research {path[-1]} needs {n} {pack}, and nothing makes it yet: its block is "
+                                 f"{held} of the floorplan's build order (zones.build_order), not a factory put up "
+                                 f"out of turn by a research goal. Research it once that block runs")
             if choice == "automate":
                 self.log(f"[crew] automation first: {why}")
                 built = False
@@ -6817,6 +8344,7 @@ class Crew:
                     try:
                         notes.append(self.build(goal))
                         built = True
+                        self.safe_point(f"the {pack} factory stands")
                         break
                     except BuildError as exc:
                         why = f"its factory failed ({str(exc)[:80]}): by hand for now"
@@ -6851,6 +8379,7 @@ class Crew:
         topped: set = set()
         while time.monotonic() < deadline and self.w.minutes_left > 0.5:
             self.checkpoint()
+            self.safe_point(f"waiting for research: {tech}")     # saves only when the autosave interval is up
             rs = self.w.research or {}
             self.w.doing(f"waiting for research: {tech} ({rs.get('progress', 0):.0%})")
             self.foreman.patrol(force=True, feed_hard=True)
@@ -6973,7 +8502,70 @@ class Crew:
         if raw.get("steel-plate", 0) > self.w.inventory.get("steel-plate", 0) + self.stored("steel-plate"):
             self._steel_first()
         with self.hold(raw):
+            if not extra and not self._kit_fits(kit):
+                return self._make_in_parts(kit)
             return self._make(kit, extra)
+
+    KIT_GATHER_MAX = 1.5           # a single gather never asks for more than this times the kit's raw plan
+    KIT_PART_FREE = 30             # slots a kit made in parts frees first (storage) for each part
+    KIT_PART_MARGIN = 4            # slots a part leaves free (fuel, a stray stack)
+    KIT_PARTS_MAX = 40
+
+    def _slots_of(self, items: dict[str, float]) -> float:
+        stack = lambda i: int((self.kn.items.get(i) or {}).get("stack_size") or 50)
+        return sum(max(0.0, float(n)) / stack(i) for i, n in items.items())
+
+    def _kit_fits(self, kit: dict[str, int]) -> bool:
+        """Can the raw materials still to gather for a kit, and the kit itself, be on hand at once? _make gathers
+        everything first and then crafts. Run 20261130-103306: a slot factory's build laid segment 2's bus first
+        (zones.bus_first -> lay_bus -> make), a kit of ~15,500 iron plates (155 slots of an 80-slot inventory),
+        and each attempt gathered for 11 game minutes and failed "could not get 15919 iron-plate in time"."""
+        try:
+            inv = self.w.inventory
+            plan = self.kn.kit_plan(kit, inv, supplied=self.ready_items())
+            short = {k: v - inv.get(k, 0) for k, v in kit.items() if v > inv.get(k, 0)}
+            need = self._slots_of(plan.raw) + self._slots_of(short)
+            return need <= INVENTORY_SLOTS - self.slots_used() - self.KIT_PART_MARGIN
+        except Exception:  # noqa: BLE001 - stub knowledge in tests: one go, as before
+            return True
+
+    def _make_in_parts(self, kit: dict[str, int]) -> None:
+        """A kit whose raw materials do not fit the inventory at once, made a part at a time: each part gathers
+        only what fits beside what is held and what earlier parts made, then crafts it. The kit itself must fit."""
+        if self._slots_of(kit) > INVENTORY_SLOTS - self.KIT_PART_MARGIN:
+            raise BuildError(f"the kit itself takes {self._slots_of(kit):.0f} of {INVENTORY_SLOTS} inventory slots "
+                             f"({dict(sorted(kit.items(), key=lambda kv: -kv[1])[:6])}): build it in smaller parts")
+        supplied = self.ready_items()
+        per_unit: dict[str, float] = {}
+        for it in kit:                                # slots one more of each takes: its raw plus itself
+            raw = self.kn.kit_plan({it: 100}, {}, supplied=supplied).raw
+            per_unit[it] = self._slots_of(raw) / 100 + self._slots_of({it: 1})
+        self.log(f"[crew] kit made in parts: its raw materials do not fit the inventory at once "
+                 f"({dict(sorted(kit.items(), key=lambda kv: -kv[1])[:6])})")
+        for _ in range(self.KIT_PARTS_MAX):
+            inv = self.w.inventory
+            left = {k: v - inv.get(k, 0) for k, v in kit.items() if v > inv.get(k, 0)}
+            if not left:
+                return
+            try:
+                self.ensure_space(self.KIT_PART_FREE)
+            except BuildError as exc:
+                self.foreman.note(f"storage: {str(exc)[:100]}")
+            room = INVENTORY_SLOTS - self.slots_used() - self.KIT_PART_MARGIN
+            part: dict[str, int] = {}
+            for it in sorted(left, key=lambda q: -per_unit[q]):
+                if room <= 0:
+                    break
+                n = min(left[it], int(room / per_unit[it])) if per_unit[it] > 0 else left[it]
+                if n <= 0:
+                    continue
+                part[it] = inv.get(it, 0) + n
+                room -= n * per_unit[it]
+            if not part:
+                raise BuildError(f"inventory full: no room to make the rest of the kit {left} (it is made in parts; "
+                                 "leave things in storage or build with what is on hand)")
+            self._make(part)
+        raise BuildError(f"could not make the kit in {self.KIT_PARTS_MAX} parts: {kit}")
 
     def make_for(self, need: dict[str, int]) -> None:
         """Hold enough for one more job: `need` plus only what another step of the goal in hand still keeps
@@ -7017,6 +8609,7 @@ class Crew:
 
     def _make(self, kit: dict[str, int], extra: bool = False) -> None:
         self.w.refresh()
+        kit, extra = self._mall_first(kit, extra)
         made = self.ready_items()
         if made:                       # automation first: what our cells and factories made comes out of their chests
             if extra:
@@ -7024,7 +8617,7 @@ class Crew:
                 extra = False
             for item, n in kit.items():
                 short = n - self.w.inventory.get(item, 0)
-                if short > 0 and item in made and item not in PLATES:
+                if short > 0 and item in made and item not in PLATES and item not in MALL_ITEMS:
                     self._grab(item, short)
         if self.storage_held:          # left in storage earlier (a removal, a full inventory): take it back out
             want = {k: v + (self.w.inventory.get(k, 0) if extra else 0) for k, v in kit.items()}
@@ -7034,6 +8627,15 @@ class Crew:
                 kit, extra = want, False
                 for item, short in pulls.items():
                     self.from_storage(item, short)
+            self._stored_on_the_way(kit, extra)
+        # the kit's own raw plan, from nothing: no gather asks for more than KIT_GATHER_MAX times it (plus what
+        # other holds reserve). Run 20261130-103306 asked for 15,919 iron against a design preview of 694
+        totals = {k: v + (self.w.inventory.get(k, 0) if extra else 0) for k, v in kit.items()}
+        try:
+            base = dict(self.kn.kit_plan(totals, {}, supplied=self.ready_items()).raw)
+            own = self._kit_raw(totals)
+        except Exception:  # noqa: BLE001 - stub knowledge: no cap
+            base, own = None, {}
         for attempt in range(4):
             plan = self.kn.kit_plan(kit, self.w.inventory, extra=extra and attempt == 0, supplied=self.ready_items())
             if plan.blocked:
@@ -7042,12 +8644,114 @@ class Crew:
                 for rec, times in plan.steps:
                     self.w.craft(rec, times)
                 return
-            for item, n in sorted(plan.raw.items(), key=lambda kv: kv[0] not in PLATES):
-                self.gather(item, n + self.w.inventory.get(item, 0))
             if extra and attempt == 0:
-                kit = {k: v + self.w.inventory.get(k, 0) for k, v in kit.items()}   # now a total
+                # the total, from what was held BEFORE gathering: counted after it, a raw (or cell-made) item of
+                # the kit was asked for twice (n more, then n + the n just gathered as the "total")
+                kit = {k: v + self.w.inventory.get(k, 0) for k, v in kit.items()}
+            for item, n in sorted(plan.raw.items(), key=lambda kv: kv[0] not in PLATES):
+                if base is not None and item in base:
+                    others = max(0, (getattr(self, "reserved", None) or {}).get(item, 0) - own.get(item, 0))
+                    cap = math.ceil(self.KIT_GATHER_MAX * base[item]) + others
+                    if n > cap:
+                        self.log(f"[crew] !!! KIT GATHER GUARD: {n} {item} asked for a kit whose raw plan is "
+                                 f"{base[item]} (+{others} reserved by other holds); gathering {cap} only. "
+                                 f"Kit: {dict(sorted(kit.items(), key=lambda kv: -kv[1])[:8])}")
+                        if getattr(self, "foreman", None) is not None:
+                            self.foreman.note(f"kit gather guard: {n} {item} asked for, the kit's plan is {base[item]}")
+                        n = cap
+                if n > 0:
+                    self.gather(item, n + self.w.inventory.get(item, 0))
             self.w.refresh()
         raise BuildError(f"could not gather everything for {kit}")
+
+    def _stored_on_the_way(self, kit: dict[str, int], extra: bool = False) -> int:
+        """What the kit's hand-crafting would make on the way (the gears of its belts, the cables of its circuits)
+        comes out of storage before it is crafted again. Run 20261130-224114: a build crafted the gears for 1709
+        fast belts, ran out of budget, the next goal's ensure_space left them in storage, and every later kit
+        crafted them anew: 10,000+ gears went into storage, none came out, ~85 of 198 hand-crafting minutes.
+        Returns how many items came out."""
+        try:
+            plan = self.kn.kit_plan(kit, self.w.inventory, extra=extra, supplied=self.ready_items())
+        except Exception:  # noqa: BLE001 - stub knowledge in tests
+            return 0
+        want: dict[str, int] = {}
+        for rec, times in plan.steps:
+            for it, per in self.kn.products(rec).items():
+                if it not in kit and self.stored(it) > 0:
+                    want[it] = want.get(it, 0) + math.ceil(per * times)
+        got = 0
+        for it, n in sorted(want.items()):
+            got += self.from_storage(it, min(n, self.stored(it)))
+        if got:
+            self.log(f"[crew] took {got} crafted parts ({', '.join(sorted(want))}) back out of storage for the kit")
+        return got
+
+    # ------------------------------------------------------------ the mall (mall.py)
+    def _crafted(self, recipe: str, times: int, crafted: dict | None = None) -> None:
+        """FreeWorld.craft's report of a hand-craft: into the book the deciders read (mall.hand_crafted)."""
+        from .mall import record_craft
+        record_craft(self, recipe, times, crafted)
+
+    def _mall_first(self, kit: dict[str, int], extra: bool = False) -> tuple[dict[str, int], bool]:
+        """Construction items come out of the mall's chests before anything is hand-crafted: the kit's own items,
+        then the ones its hand-crafting would make on the way (the belts an underground belt is crafted from).
+        What the chests do not hold is hand-crafted as before (never waited for: a mall makes a few a minute and
+        a build may want hundreds). Run 20261130-150303: 315 belts crafted by hand in one go. Returns the kit
+        (a total from here on when anything was taken: extra=False) and extra."""
+        from .mall import MALL_ITEMS as MALL
+        stands = {what for s in self.base.sites if s.kind not in ("storage", "depot")
+                  for *_, what in s.chests if what in MALL}
+        if not stands:
+            return kit, extra
+        want = {k for k in kit if k in stands}
+        inv = self.w.inventory
+        if extra:
+            kit, extra = {k: v + inv.get(k, 0) for k, v in kit.items()}, False
+        for item in sorted(want):
+            short = kit[item] - inv.get(item, 0)
+            if short > 0:
+                self.from_mall(item, short)
+        try:
+            plan = self.kn.kit_plan(kit, self.w.inventory, supplied=self.ready_items())
+        except Exception:  # noqa: BLE001 - the kit's own items were the main part
+            return kit, extra
+        on_the_way: dict[str, int] = {}
+        for rec, times in plan.steps:
+            for it, per in self.kn.products(rec).items():
+                if it in stands and it not in kit:
+                    on_the_way[it] = on_the_way.get(it, 0) + math.ceil(per * times)
+        for it, n in sorted(on_the_way.items()):
+            self.from_mall(it, n)
+        return kit, extra
+
+    def from_mall(self, item: str, want: int) -> int:
+        """Up to `want` more of a construction item without crafting or waiting: storage first, then every chest
+        of ours booked for it (a mall block's output chest, nearest first). A chest found empty is passed over
+        for mall.EMPTY_RECHECK_MIN. Returns how many came."""
+        from . import mall
+        if want <= 0:
+            return 0
+        got = self.from_storage(item, want) if self.stored(item) > 0 else 0
+        now = self._minute()
+        spots = [(x, y) for x, y, _ in mall.chests_of(self, item) if mall.worth_a_walk(self, x, y, now)]
+        for x, y in sorted(spots, key=lambda q: math.dist(q, self.w.pos)):
+            if got >= want:
+                break
+            self.ensure_space(6)
+            ask = want - got
+            n = self.w.extract(x, y, item, ask)
+            got += n
+            st = mall.seen_stock(self, x, y)
+            if n < ask:                                  # it gave all it had
+                mall.note_stock(self, x, y, 0, now)
+            elif st is not None and st["n"] > n:         # what the last look saw, less what came out
+                mall.note_stock(self, x, y, st["n"] - n, now)
+            else:                                        # more may be in it: not known, so not passed over
+                self.__dict__.setdefault("mall_seen", {}).pop(mall.chest_key(x, y), None)
+            mall.note_taken(self, item, n)
+        if got:
+            self.log(f"[crew] took {got} {item} from the mall instead of crafting them")
+        return got
 
     def gather(self, item: str, total: int) -> None:
         """Hold `total` of a raw item."""
@@ -7216,6 +8920,18 @@ class Crew:
                                     or [0.0, self.line_rate(ln, s)])
                     share = max(0.0, 1.0 - load / supply) if supply > 0 else 0.0
                     out.append((x, y, 0.0 if _depleted(s) else self.ELECTRIC_PLATES_MIN * share, None))
+                elif s.kind == "smelter_column" and s.params.get("line"):
+                    # a field's or outpost's column: most of the base's plates by mid-game. What its line's links
+                    # do not draw backs up into its furnaces, where the crew picks it up. Run 20261130-103306:
+                    # eight columns made the plates while the crew counted them as nothing, smelted its own in
+                    # hand-fed furnaces and hand-mined their ore, 40 at a time, 70 times (80 game seconds each)
+                    ln = s.params["line"]
+                    supply = self.line_rate(ln, s)
+                    load = (self._budget(plate).get(tuple(ln["source"])) or [0.0, supply])[0] \
+                        if ln.get("source") else 0.0
+                    share = max(0.0, 1.0 - load / supply) if supply > 0 else 0.0
+                    each = supply / max(1, len([1 for *_, q in s.plate_furnaces if q == plate]))
+                    out.append((x, y, each * share, None))
                 elif s.kind == "electric_mine":
                     near = min(mine_chests, key=lambda c: math.dist(c, (x, y)), default=None)
                     ln = drained.get(near) if near is not None and math.dist(near, (x, y)) <= 3 else None
@@ -7223,6 +8939,10 @@ class Crew:
                     out.append((x, y, min(rate, left(near)) if ln is not None else rate, ln))
                 else:                                     # hand-fed smelters: what is inside, nothing more
                     out.append((x, y, 0.0, None))
+            if s.kind == "depot":                         # the crew's own: what its belt brings (once laid)
+                fed = any(pt.get("fed") for pt in s.params.get("ports", []))
+                out += [(x, y, MODULES["depot"].RATE if fed else 0.0, None) for x, y in mine_chests]
+                continue
             for x, y in mine_chests:                      # its rate is its furnace's (counted above)
                 out.append((x, y, 0.0, drained.get((x, y))))
         return out
@@ -7327,9 +9047,38 @@ class Crew:
                 time.sleep(pause)
                 waited = per_min * (time.monotonic() - t_wait) * self.w.speed / 60   # plates it should bring
                 continue
-            # too slow (or no furnaces yet): hand-mine ore and smelt it ourselves
+            # too slow: a construction depot the belts fill, once (then its chest is one of the smelters() above);
+            # only without one, hand-mine ore and smelt it ourselves
+            if self._ensure_depot(plate):
+                dry.clear()
+                continue
             self.hand_smelt(plate, ore, short)
         raise BuildError(f"could not get {total} {plate} in time")
+
+    DEPOT_RETRY_MIN = 30.0
+
+    def _ensure_depot(self, plate: str) -> bool:
+        """Build the crew's construction depot for a plate (modules.Depot: a chest a belt fills) when none stands
+        and plates of it leave on belts somewhere (a line or a column with a line, a linked chest). True: one was
+        built just now (the plate loop waits for its belt). A failed try is not repeated for DEPOT_RETRY_MIN."""
+        if any(s.kind == "depot" and s.params.get("item") == plate for s in self.base.sites):
+            return False
+        tried = self.__dict__.setdefault("_depot_tried", {})
+        if self._minute() - tried.get(plate, -1e9) < self.DEPOT_RETRY_MIN:
+            return False
+        tried[plate] = self._minute()
+        belted = any(s.params.get("line") and any(q == plate for *_, q in s.plate_furnaces) for s in self.base.sites) \
+            or any(ln.get("item") == plate for ln in self.links)
+        if not belted or not lines_ready(getattr(self, "kn", None)):
+            return False
+        try:
+            note = self.build({"do": "build", "module": "depot", "item": plate,
+                               "reflex": f"crew: its builds need {plate} and every plate of it leaves on a belt"})
+        except BuildError as exc:
+            self.log(f"[crew] no {plate} depot ({str(exc)[:120]}): smelting by hand meanwhile")
+            return False
+        self.log(f"[crew] {plate} construction depot: {str(note)[:160]}")
+        return True
 
     SMELTER_FURNACES = 4
 
@@ -7672,6 +9421,8 @@ class Foreman:
                     # labs out of packs while the crew holds some: the trip is worth it even mid-build. Run
                     # 20261125-184025: 20 red packs on hand, logistics at 0% for 15 minutes, every patrol lean
                     self._labs(False)
+                w.foreman("courier")
+                self._lean_courier()
             else:
                 w.foreman("power")
                 self._rewire()
@@ -7700,6 +9451,36 @@ class Foreman:
             w.foreman(None)
         w.doing(before)
         self.crew.checkpoint()
+
+    def _lean_courier(self) -> str | None:
+        """While a build runs: a short courier round (at most every COURIER_GAP_S, Crew.courier's own gap) to the
+        cells within COURIER_LEAN_REACH of the character, only when one of them has run dry by the courier's book.
+        Courier-fed chains otherwise waited for the next full patrol between builds, 20-40 minutes (run
+        20261124-1208: the blue workshop was filled 3 times in 40 minutes and ran flat out only on the third)."""
+        crew = self.crew
+        if not hasattr(crew, "courier_starved") or not crew.courier_starved(reach=COURIER_LEAN_REACH):
+            return None
+        done = crew.courier(reach=COURIER_LEAN_REACH)
+        if done:
+            self.last_courier = f"{done} (mid-build round, cells near the character)"
+        return done
+
+    def _research_stalled(self) -> bool:
+        """Has the research in hand not moved for RESEARCH_STALL_MIN game minutes (the foreman's own book of its
+        progress)? The labs' health may be an old look while a build keeps patrols lean and far sites unseen."""
+        rs = self.crew.w.research or {}
+        cur, p = rs.get("current"), rs.get("progress")
+        if not cur or p is None:
+            self._research_seen = None
+            return False
+        now = self.crew._minute()
+        seen = self.__dict__.get("_research_seen")
+        if seen is None or seen[1] != cur or float(p) > seen[2] + 1e-6:
+            self._research_seen = (now, cur, float(p))
+            return False
+        return now - seen[0] >= self.RESEARCH_STALL_MIN
+
+    RESEARCH_STALL_MIN = 2.0       # game minutes without progress before the foreman counts the research stalled
 
     def _spares(self) -> str | None:
         """Top up one spare part (SPARES) from what is on hand or in storage. Returns what it made, if anything."""
@@ -7793,8 +9574,11 @@ class Foreman:
     def needs_hands(s: Site) -> bool:
         """Might the patrol have to do something there: refuel burners, top up a boiler chest, empty a burner
         mine's furnaces, take coal from a coal mine's chests. Not when coal comes by belt (a fuel port that is fed):
-        a belted furnace row, pumpjacks and every other electric site run without hands."""
-        belted = any(pt.get("fuel") and pt.get("fed") for pt in s.params.get("ports", []) or [])
+        a belted furnace row, pumpjacks and every other electric site run without hands. Every fuel port must be fed:
+        a steam station grown in place (steam_grow.py) has a coal port per boiler chest, and a new one waits for its
+        belt while the foreman fills that chest."""
+        fuel = [pt for pt in s.params.get("ports", []) or [] if pt.get("fuel")]
+        belted = bool(fuel) and all(pt.get("fed") for pt in fuel)
         if s.kind == "burner_mine":
             return True
         if s.kind == "steam_power" or s.burners:
@@ -7835,6 +9619,11 @@ class Foreman:
                 and (e[0] != "iron-chest" or s.kind == "steam_power")})
             if not names:
                 continue
+            # a mall block's output chests too: what they hold is what the crew may take instead of crafting
+            # (mall.report shows it; Crew.from_mall passes an empty one over)
+            mall_look = s.kind == "factory" and (s.params or {}).get("item") in MALL_ITEMS and bool(s.chests)
+            if mall_look and "iron-chest" not in names:
+                names = ["iron-chest"] + names
             revisit = LEAN_REVISIT_CRITICAL if t <= 1 else LEAN_REVISIT
             if lean and math.dist(s.centre, w.pos) > LEAN_REACH and now - self._visited.get(s.id, -1e9) < revisit:
                 continue
@@ -7862,8 +9651,11 @@ class Foreman:
                     s.params["ore_look"] = round(self.crew._minute(), 1)
             except BuildError:
                 continue
+            if mall_look:
+                from .mall import patrol_look
+                patrol_look(self.crew, s, d.get("entities"))
             ents = [e for e in d.get("entities") or [] if (e["x"], e["y"]) in own]
-            if t == 0:                                    # a coal mine feeds itself from its own chests first
+            if t == 0:                                   # a coal mine feeds itself from its own chests first
                 low = sum(1 for e in ents if (e.get("inventories") or {}).get("fuel") is not None
                           and sum(((e.get("inventories") or {}).get("fuel") or {}).values()) < 5)
                 for x, y, what in s.chests:
@@ -7881,13 +9673,17 @@ class Foreman:
             plate_spots = {(x, y) for x, y, _ in s.plate_furnaces}
             scarce = w.fuel_units() < SCARCE_FUEL
             belted = any(pt.get("fuel") and pt.get("fed") for pt in s.params.get("ports", []))
+            # the chests a fed coal port fills (a station grown in place has one port per boiler chest)
+            fed_chests = {tuple(pt["chest"]) for pt in s.params.get("ports", [])
+                          if pt.get("fuel") and pt.get("fed") and pt.get("chest")}
             for e in ents:
                 if e["name"] == "iron-chest":                 # the boiler's coal chest
                     if s.kind != "steam_power":               # a mine's or a column's chest: not a boiler's (run
                         continue                              # 20261124-015025: "feed site None" six times)
                     have = ((e.get("inventories") or {}).get("contents") or {}).get("coal", 0)
                     self.boiler_coal[(e["x"], e["y"])] = have
-                    if belted and have >= 5:                  # a coal belt fills it: hands only if it runs dry
+                    by_belt = (math.floor(e["x"]), math.floor(e["y"])) in fed_chests if fed_chests else belted
+                    if by_belt and have >= 5:                 # a coal belt fills it: hands only if it runs dry
                         continue
                     # a big base: fill the chest for a long while (fewer visits), when coal is plentiful
                     target = BOILER_CHEST_TARGET * (6 if w.inventory.get("coal", 0) >= 400 else 1)
@@ -7916,6 +9712,10 @@ class Foreman:
                         self.collected += w.extract(e["x"], e["y"], item, n)
             s.health = dict(health)
             s.census = {n: dict(c) for n, c in census.items()}     # by building: which ones stand still
+            # health by output: the looks of the last minutes give its measured rate (triage.makes_per_min)
+            from .triage import note_output
+            note_output(s, now / 3600, {(e["x"], e["y"]): e.get("status", "") for e in ents}
+                        if getattr(s, "cells", None) else None)
             if health.get("no_power") and s.powered is not False and health["no_power"] == sum(health.values()):
                 s.powered = False
             else:
@@ -7974,9 +9774,17 @@ class Foreman:
         # the slot's labs: the bus feeds them their era's packs; a pack no line of theirs brings is the foreman's
         labs = [s for s in base.of("labs") if not s.params.get("bus_fed")
                 or need - {pt.get("item") for pt in s.params.get("ports", []) if pt.get("item")}]
-        if not labs or not any(s.health.get("missing_science_packs", 0) for s in labs):
+        # the labs' last look says so, or the research has stood still lately (that look may be old: a build keeps
+        # patrols lean, and labs out of observe range are not looked at again until it ends)
+        missing = any(s.health.get("missing_science_packs", 0) for s in labs)
+        if not labs or not (missing or self._research_stalled()):
             return False
         have = {k for k, v in w.inventory.items() if v > 0 and k.endswith("science-pack")}
+        if not missing:
+            # stalled with no lab look to say why: only packs known to be there (on hand, or seen in the cells'
+            # output chests by the courier) are worth the trip; a stall for power or a pack nobody makes is not
+            seen = {k for k, v in (getattr(self.crew, "cell_stock", None) or {}).items() if v > 0}
+            return bool(need & (have | seen))
         # a chest a science belt starts at belongs to its station: hand-fed labs never count on it
         linked = self.crew.science_links
         stored = {what for s in base.sites for x, y, what in s.chests
