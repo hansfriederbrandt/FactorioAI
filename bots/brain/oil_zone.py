@@ -171,6 +171,13 @@ def _floor(z, fp0, world, base, jacks: dict, joined: set):
     _own(led, z._head_keep() | z._rooms(), "kept")
     cor = corridors["oil"]
     p0 = cor.path[0][0] if cor.path else next(iter(cor.tiles))
+    line = corridors.get("oil-line")
+    if line is not None and line.path:
+        # the oil stub reserved with the floorplan (zones.OIL_STUB) and its crude line from the field: one oil
+        # corridor for the design (the field's handoff on the line's field end, poles along the line too)
+        cor = replace(cor, tiles=set(cor.tiles) | set(line.tiles), path=list(cor.path) + list(line.path))
+        corridors["oil"] = cor
+        p0 = line.path[0][0]
     c0 = (p0[0] + cor.width / 2, p0[1] + cor.width / 2)
     groups = crude_fields(scan)
     if not groups:
@@ -211,8 +218,9 @@ def _trim_field(fd, need: float, freeable_wells: set) -> list[Tile]:
     return keep
 
 
-def _build(fp, fid, specs, terms, kit, freeable_wells: set):
-    """atlas build_oil with these specs (not blue_plan's) and a field trimmed to the crude they take."""
+def _build(fp, fid, specs, terms, kit, freeable_wells: set, order: list | None = None):
+    """atlas build_oil with these specs (not blue_plan's) and a field trimmed to the crude they take. order: the oil
+    slot ids the specs take, in spec order (the refinery first); None: nearest the crude first."""
     from atlas.design.fluid import design_fluid
     from atlas.design.model import Design, WorldDesign
     from atlas.design.oilfield import design_field
@@ -221,6 +229,17 @@ def _build(fp, fid, specs, terms, kit, freeable_wells: set):
     from atlas.sim.blocks import ports_ok
     zone = OilZone()
     slots = sorted(fp.zone("oil"), key=lambda s: s.order)
+    line = fp.corridors.get("oil-line")
+    if line is not None and line.path:
+        # the oil stub (zones.OIL_STUB): crude comes in where the crude line joins it, so the refinery takes the
+        # slot nearest that join and its petroleum runs on to the chemical plants without crossing the crude pipe
+        # (map 1746408445: the line joined the stub's far end, the crude pipe ran past the sulfur slot to a refinery
+        # at the spine end, and no petroleum pipe reached the sulfur plants)
+        j = line.path[-1][0]
+        slots.sort(key=lambda s: (math.dist((s.rect[0] + s.rect[2] / 2, s.rect[1] + s.rect[3] / 2), j), s.order))
+    if order:
+        by_id = {s.id: s for s in slots}
+        slots = [by_id[i] for i in order if i in by_id] + [s for s in slots if s.id not in order]
     if len(slots) < len(specs):
         zone.problems.append(f"the oil zone has {len(slots)} slots for {len(specs)} fluid blocks")
     zone.field = design_field(fp, fid, kit)
@@ -257,6 +276,24 @@ def _build(fp, fid, specs, terms, kit, freeable_wells: set):
     return zone
 
 
+ORDER_TRIES = 6            # ways of putting the oil blocks into the oil slots tried before the design is given up
+
+
+def _slot_orders(fp0, k: int) -> list:
+    """The first try (None: the refinery nearest the crude), then the other ways of giving the oil slots to the
+    k oil blocks. Map 2723137312: the first way laid a water pipe beside a petroleum pipe (one network, two
+    fluids); another way was clean."""
+    import itertools
+    ids = [s.id for s in sorted(fp0.zone("oil"), key=lambda s: s.order)]
+    out: list = [None]
+    if len(ids) >= k:
+        for p in itertools.permutations(ids, k):
+            out.append(list(p))
+            if len(out) >= ORDER_TRIES:
+                break
+    return out
+
+
 def design_oil(z, kit=None, world=None, base=None, terms=None, fresh: bool = False):
     """The oil zone for the zones' oil corridor and slots (an atlas OilZone), sized to FINAL_ERA's oil blocks, or
     None when there is none or it is not clean (zone.problems or zone.check(); why in z.oil_why). Cached on the
@@ -287,19 +324,22 @@ def design_oil(z, kit=None, world=None, base=None, terms=None, fresh: bool = Fal
         if not specs:
             why = "the final era plans no oil blocks with this kit"
         else:
-            fp, fid, free_w = _floor(z, fp0, world, base, jacks, joined)
-            if fp is None:
-                why = "no crude field known for the oil corridor"
-            else:
-                got = _build(fp, fid, specs, terms, kit, set(free_w))
+            for order in _slot_orders(fp0, len(specs)):
+                fp, fid, free_w = _floor(z, fp0, world, base, jacks, joined)
+                if fp is None:
+                    why = "no crude field known for the oil corridor"
+                    break
+                got = _build(fp, fid, specs, terms, kit, set(free_w), order=order)
                 errs = list(got.problems) or got.check()
                 if errs:
-                    why = errs[0]
-                else:
-                    zone = got
-                    zone.__dict__.update(terms=list(terms), specs=specs, need=crude_need(specs),
-                                         lift={wt: free_w[wt] for wt in zone.__dict__.get("kept_wells", ())
-                                               if wt in free_w})
+                    why = why or errs[0]
+                    continue
+                zone = got
+                zone.__dict__.update(terms=list(terms), specs=specs, need=crude_need(specs),
+                                     lift={wt: free_w[wt] for wt in zone.__dict__.get("kept_wells", ())
+                                           if wt in free_w})
+                why = ""
+                break
     except Exception as exc:  # noqa: BLE001 - a design that breaks is no design: the workshop stays
         why = f"{type(exc).__name__}: {str(exc)[:160]}"
     z.oil_why = why
@@ -356,6 +396,9 @@ def oil_check(crew, z, now: float) -> str:
         return ""
     if now - z.__dict__.get("oil_asked", -1e9) < ASK_GAP_MIN:
         return ""
+    from .build_order import allows
+    if not allows(z, crew, item="plastic-bar"):
+        return ""                                   # the build order puts the oil block up in its turn
     if not route_ok(crew):
         return ""
     from .zones import _propose

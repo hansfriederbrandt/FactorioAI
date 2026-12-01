@@ -7992,6 +7992,9 @@ class Crew:
         secs = self.hand_seconds(item, n)
         if secs is not None and secs <= HAND_LIMIT_S:
             return "hand", None, f"{n} {item} take {secs:.0f} s by hand: cheaper than a factory"
+        held = self._order_holds(item) if secs is not None else None
+        if held:                                      # its slot block goes up in turn, not as a kit's side job
+            return "hand", None, f"{n} {item} by hand ({secs:.0f} s): its block is {held} of the build order"
         goal = self.automation_goal(item)
         if goal is None:
             return "hand", None, f"nothing can automate {item} yet (power, automation research or its module)"
@@ -8000,6 +8003,24 @@ class Crew:
             return "hand", None, f"its factory failed {self._minute() - failed:.0f} min ago: by hand meanwhile"
         took = f"{secs:.0f} s" if secs is not None else "impossible"
         return "automate", goal, f"{n} {item} by hand: {took}; a factory first"
+
+    def _order_holds(self, item: str) -> str | None:
+        """The build order step that makes this item, when the floorplan has a build order, nothing makes the item
+        yet and that step is not the one going up now ("step 9 (make-chemical-science-pack#0)"); else None."""
+        z = getattr(self, "zones", None)
+        try:
+            from . import build_order
+            if not build_order.has_order(z) or not getattr(z, "opened", None):
+                return None                           # before the floorplan's first plan opens: organic
+            if self.makes(item) or build_order.allows(z, self, item=item):
+                return None
+            rows = {r["key"]: r for r in build_order.status(z, self)}
+            for st in build_order.plan_steps(build_order._kit(z)):
+                if st["item"] == item and st["key"] in rows:
+                    return f"step {rows[st['key']]['n']} ({st['key']})"
+        except Exception:  # noqa: BLE001 - the order is an aid: never a reason for research to fail by itself
+            return None
+        return None
 
     def ensure_packs(self, path: list[str], notes: list[str]) -> bool:
         """Before research: automate every pack it lacks unless hand-crafting is the cheaper or only way. Sets
@@ -8017,6 +8038,14 @@ class Crew:
                 notes.append(f"{pack} waits for its own research ({', '.join(locked)} not unlocked yet)")
                 continue
             choice, goal, why = self.hand_or_automate(pack, n)
+            held = self._order_holds(pack) if choice == "automate" else None
+            if held:
+                # run 20261130-224114: a research goal for advanced-material-processing-2 (blue packs) built the
+                # whole blue chain itself, out of the floorplan's order, for 30+ minutes, and stalled. The pack's
+                # block goes up in its turn; the research waits for it
+                raise BuildError(f"research {path[-1]} needs {n} {pack}, and nothing makes it yet: its block is "
+                                 f"{held} of the floorplan's build order (zones.build_order), not a factory put up "
+                                 f"out of turn by a research goal. Research it once that block runs")
             if choice == "automate":
                 self.log(f"[crew] automation first: {why}")
                 built = False

@@ -241,6 +241,7 @@ def test_plastic_and_sulfur_go_to_the_oil_zone_when_it_fits_else_to_the_workshop
 def test_the_oil_zone_is_proposed_once_oil_processing_is_in():
     from brain import oil_zone
     scan, w, base, z, _ = _fresh()
+    z.__dict__.pop("order_v", None)      # an older world: no build order (tests/test_build_order.py has the new rules)
     crew = _crew(z, w, base)
     assert oil_zone.oil_check(crew, z, 100.0) == ""                       # not researched yet
     crew.kn.unlocked = set(oil_zone.UNLOCK)

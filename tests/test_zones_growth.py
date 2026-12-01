@@ -197,6 +197,7 @@ def test_a_slot_block_whose_site_is_taken_up_is_offered_again():
 def test_a_make_block_left_unbuilt_is_named_after_a_while_and_not_again_at_once():
     scan, w, base, z, seg = planned(FIXTURE)
     z2 = _zones_copy(z, w)
+    z2.__dict__.pop("order_v", None)      # an older world: no build order (tests/test_build_order.py has the new rules)
     for blk in z2.segment(1).blocks:
         z2.mark_built(blk, (0, 0))
     gear = next(b for b in z2.segment(1).blocks if b.product == "iron-gear-wheel" and not b.growth)

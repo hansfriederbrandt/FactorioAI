@@ -490,6 +490,10 @@ Every factory goes into the zones: an item no floorplan era makes takes a free s
 for one); a factory ordered for an item a slot already makes grows that slot factory instead (more machines in its
 slot, then faster machines), never a second copy; an item a later era makes waits for that era's slot (the reply
 says which research opens it). A factory outside the zones only with an overseer "override" reason.
+"zones.build_order" is the floorplan's own build order (every slot block, the oil block, steel and bricks, in the
+order they go up): "now" is the step the base builds next, "then" the ones after it. The floorplan puts its own
+blocks up only in that order, one at a time; a factory you order yourself goes up when you order it, so order one out
+of turn only when you see the base needs it now. When "now" waits on research, that research comes first.
 
 One agenda, shared by every decider ("agenda" in the report): every queued goal with who asked for it, the
 overseer's vetoes, the goals the overseer dropped recently and why, and the latest decisions with their authors.

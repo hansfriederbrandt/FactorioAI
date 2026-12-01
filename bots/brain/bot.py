@@ -92,6 +92,8 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
     factory.designer, factory.placer = designer, placer
     factory.case_dir = Path(telemetry_dir) / "chiplets" if telemetry_dir else None
     MODULES["workshop"].case_dir = Path(telemetry_dir) / "chiplets" if telemetry_dir else None
+    from . import zones as _zones                       # the floorplan's block memory, kept across runs
+    _zones.MEMORY_PATH = Path(telemetry_dir).parent / "designs" / "slot_blocks.json" if telemetry_dir else None
     MODULES["steam_power"].designer = chiplets          # set every run: a class attribute outlives the run
     crew.designs = chiplets.records if chiplets is not None else []
     if chiplets is not None:

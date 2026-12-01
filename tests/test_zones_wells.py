@@ -22,8 +22,8 @@ def fresh_zones(path=FIXTURE):
     from types import SimpleNamespace
     if path not in _OLD:
         from atlas.world.scan import MapScan
-        saved = zones.PLAN_LADDER
-        zones.PLAN_LADDER = (2, 1)
+        saved = zones.PLAN_LADDER, zones.OIL_STUB
+        zones.PLAN_LADDER, zones.OIL_STUB = (2, 1), False     # the geometry these tests name: no oil stub
         try:
             scan = MapScan.load(path)
             w, base = brain_world(scan)
@@ -32,7 +32,7 @@ def fresh_zones(path=FIXTURE):
             z.reserve(w, base)
             z.open_segment(1, w)
         finally:
-            zones.PLAN_LADDER = saved
+            zones.PLAN_LADDER, zones.OIL_STUB = saved
         _OLD[path] = (scan, w, z)
     scan, w, z = _OLD[path]
     z2 = pickle.loads(pickle.dumps(z))

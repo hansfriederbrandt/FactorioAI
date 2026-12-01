@@ -190,6 +190,7 @@ def test_the_zones_queue_the_labs_then_the_missing_science_then_retire_the_other
     from brain import zones
     from brain.modules import Base, Site
     scan, w, z, seg = fresh_zones()
+    z.__dict__.pop("order_v", None)      # an older world: no build order (tests/test_build_order.py has the new rules)
     labs, red, green = _blocks(seg)
     base = Base()
     old = base.add(Site("labs", {"count": 2, "station": True}, (50, 50)))

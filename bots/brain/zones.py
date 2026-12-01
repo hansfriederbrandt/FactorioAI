@@ -71,7 +71,7 @@ GROW_REPEAT_MIN = 30.0    # the same growth is asked again at most this often (a
 # rows, and could grow only by faster machines (not researched) since science blocks get no copies.
 GROW_IN_PLACE = True
 ANCHOR_SHIFTS = (0, -24, 24, -48, 48)    # where along a yard side the spine may start
-ANCHOR_GAPS = (1, 24, 48)                # how far out from the yard
+ANCHOR_GAPS = (1, 24, 48, 72)            # how far out from the yard
 KEEP = 2                  # quick layouts finished with the oil corridor (the best by score)
 RETRY_MIN = 20.0          # nothing fitted (too little land seen yet): try again after this many game minutes
 POWER_SLOTS = 4           # steam station slots reserved on the shore nearest the spine (plan_power)
@@ -419,10 +419,110 @@ def oil_slot_count(kit) -> int:
 
 
 def slot_demand(n: int, kit) -> dict[str, int]:
-    """Spine slots segment n needs, by zone (the silo spot is kept from segment 1 on)."""
+    """Spine slots segment n needs, by zone (the silo spot is kept from segment 1 on), and from the blue era on the
+    oil slots (OIL_STUB: reserved with the floorplan, off the spine)."""
     specs = segment_specs(n, kit)
-    return {"make": sum(1 for s in specs if s.zone == "make"), "reserve": SPARE_SLOTS + GENERAL_SLOTS,
-            "science": sum(1 for s in specs if s.zone == "science"), "silo": 1}
+    out = {"make": sum(1 for s in specs if s.zone == "make"), "reserve": SPARE_SLOTS + GENERAL_SLOTS,
+           "science": sum(1 for s in specs if s.zone == "science"), "silo": 1}
+    if OIL_STUB and n >= 2:
+        out["oil"] = oil_slot_count(kit)
+    return out
+
+
+# ==================================================================== the oil slots, reserved with the floorplan
+# Run 20261130-224114: the oil slots were planned only once crude was known (OIL_LAZY), as a 10-tile corridor all the
+# way from the crude field (220 tiles out) to the spine, across a base that had grown for 260 minutes: "no oil
+# corridor fits yet" five times, plastic and sulfur fell back to workshops (one 230 tiles from water), and blue was
+# never automated. Now the oil slots are reserved with everything else, before any crude is seen: a short OIL_W stub
+# straight out from the spine with the refinery's and the chemical plants' slots along it. Once crude is known only a
+# narrow crude line (OIL_LINE_W: a pipe, its poles, a spare row) has to find its way from the field to the stub.
+OIL_STUB = True
+OIL_STUB_MAX = 150        # tiles an oil stub runs out from the spine at most
+OIL_LINE_W = 3            # the crude line corridor from the field to the stub
+LINE_ROUTE_LIMIT = 2_000_000   # A* steps a crude line search may take (maps 2705966968, 4107246079: 400k fell short)
+OIL_STUB_TRIES = 48       # stub starts tried along the spine (head first)
+OIL_LANES = ["pipe:crude", "pipe:product", "belt", "belt", "poles", "walk"]
+
+
+def _undo_oil(fp, before_slots: list, before_corr: set) -> None:
+    """Take back a stub try: its corridors (and spurs) and its slots."""
+    led = fp.ledger
+    for s in [s for s in fp.slots if s not in before_slots]:
+        led.release(s.id)
+    fp.slots = list(before_slots)
+    for cid in [c for c in fp.corridors if c not in before_corr]:
+        led.release(cid)
+        del fp.corridors[cid]
+
+
+def place_oil_stub(fp, want: int, after: int = 0) -> list:
+    """The oil slots off the spine, before any crude is known:
+    - an OIL_W corridor straight out from a spine side edge (spine_joins: clear of corners and ends, room for its
+      terminals), starting past `after` (the head's terminals);
+    - `want` oil slots along it, beyond the spine's own slot band (spurs where the stub is short).
+    The stub joins the spine (its bus terminals for plastic, sulfur and coal) and serves no field yet: the crude line
+    (Zones.plan_oil) joins it once crude is known. Returns the oil slots ([] and nothing claimed when none fits)."""
+    from atlas.layout.bus import locate, runs_of
+    from atlas.layout.floorplan import DIRS, OIL_W, SLOT_D, SLOT_W, _lay, _oil_spurs, place_slots, spine_joins
+    from atlas.layout.ledger import rect
+    if want <= 0 or "spine" not in fp.corridors or "oil" in fp.corridors:
+        return []
+    sp = fp.corridors["spine"]
+    led = fp.ledger
+    runs = runs_of(sp)
+    starts: dict = {}
+    for t in spine_joins(fp, width=OIL_W):
+        loc = locate(runs, t, sp.width)
+        if loc is None or (loc[0] == 0 and loc[1] <= after):
+            continue
+        out = next((d for d in DIRS if (t[0] + d[0], t[1] + d[1]) not in sp.tiles), None)
+        if out is None:
+            continue
+        key = (loc[0], loc[1] // (OIL_W + 2), loc[2])          # one start per stretch of edge
+        if key not in starts or loc[1] < starts[key][0][1]:
+            starts[key] = (loc, t, out)
+    half = OIL_W // 2
+    for loc, t, o in sorted(starts.values(), key=lambda v: (v[0][0], v[0][1], v[0][2]))[:OIL_STUB_TRIES]:
+        path, tiles = [], set()
+        for j in range(OIL_STUB_MAX):
+            if o == (0, -1):
+                q = (t[0] - half, t[1] - j - OIL_W)
+            elif o == (0, 1):
+                q = (t[0] - half, t[1] + 1 + j)
+            elif o == (-1, 0):
+                q = (t[0] - j - OIL_W, t[1] - half)
+            else:
+                q = (t[0] + 1 + j, t[1] - half)
+            sq = rect(q[0], q[1], OIL_W, OIL_W) - tiles
+            if not led.fits(sq, allow_ore=False):
+                break
+            path.append((q, o))
+            tiles |= sq
+        if len(path) < SLOT_D + 2 + SLOT_W:
+            continue
+        before_slots, before_corr = list(fp.slots), set(fp.corridors)
+        c = _lay(fp, "oil", "oil", OIL_W, path, list(OIL_LANES), "spine", None)
+        got = place_slots(fp, c, {"oil": want}, first=SLOT_D + 2)
+        if len(got) < want:
+            got += _oil_spurs(fp, c, want - len(got))
+        if len(got) >= want:
+            spurs = [cid for cid in fp.corridors if cid not in before_corr and cid != "oil"]
+            if not spurs:                      # the stub ends a few tiles past its last slot: no land taken for nothing
+                need = max(s.order for s in got) + SLOT_W + 2
+                if need < len(path):
+                    from atlas.layout.ledger import Claim
+                    path = path[:need]
+                    keep: set = set()
+                    for q, _ in path:
+                        keep |= rect(q[0], q[1], OIL_W, OIL_W)
+                    led.release("oil")
+                    led.claim(keep, Claim("corridor", "oil", "oil"))
+                    c.path, c.tiles = path, keep
+            fp.__dict__["oil_stub"] = {"join": list(t), "out": list(o), "length": len(path)}
+            return got
+        _undo_oil(fp, before_slots, before_corr)
+    fp.warnings.append(f"no oil stub with {want} oil slots fits off the spine")
+    return []
 
 
 # ==================================================================== the floorplan, out of the start yard
@@ -482,7 +582,9 @@ def _layout(scan_p, base_led, anchor, heading, want: dict[str, int], oil: bool):
     if oil:
         place_oil(fp)
     lo = runs_of(sp)[0].span()[0]
-    place_slots(fp, sp, want, after=(0, lo + HEAD))
+    if OIL_STUB and want.get("oil") and "oil" not in fp.corridors:
+        place_oil_stub(fp, int(want["oil"]), after=lo + HEAD + 4)
+    place_slots(fp, sp, {z: n for z, n in want.items() if z != "oil"}, after=(0, lo + HEAD))
     return fp
 
 
@@ -496,9 +598,10 @@ def _score(fp, want: dict[str, int], centre) -> float:
     return s
 
 
-def plan_floor(scan, yard, blocked: set[Tile], want: dict[str, int], centre, log=None):
-    """The best floorplan whose spine starts at the start yard's edge: quick layouts (spine and slots) from every
-    anchor; unless OIL_LAZY, the best KEEP are then finished with the oil corridor. None when no spine fits."""
+def plan_floor(scan, yard, blocked: set[Tile], want: dict[str, int], centre, log=None, ranked: bool = False):
+    """The best floorplan whose spine starts at the start yard's edge: quick layouts (spine, oil stub and slots) from
+    every anchor; unless OIL_LAZY, the best KEEP are then finished with the oil corridor. None when no spine fits.
+    ranked: every quick layout, best first (Zones.plan checks them in turn: assign_slots)."""
     scan_p = planning_scan(scan, blocked | rect_tiles(yard))
     base_led = _base_ledger(scan_p)
     quick = []
@@ -507,6 +610,8 @@ def plan_floor(scan, yard, blocked: set[Tile], want: dict[str, int], centre, log
         if fp is not None:
             quick.append((_score(fp, want, centre), anchor, heading, fp))
     quick.sort(key=lambda q: -q[0])
+    if ranked:
+        return [q[3] for q in quick]
     best = None
     if OIL_LAZY:                  # the oil corridor comes later, once crude is known (Zones.reserve_oil)
         best = quick[0][3] if quick else None
@@ -520,6 +625,143 @@ def plan_floor(scan, yard, blocked: set[Tile], want: dict[str, int], centre, log
     if log and best is not None:
         log(f"[zones] spine from {best.anchor} heading {best.heading}: {best.metrics['slots']}")
     return best
+
+
+# ==================================================================== every block's slot, checked before land is taken
+# The kits a block may be designed with through FINAL_ERA: the first slot factories' (assembling machine 1, plain
+# inserters, small poles) and the later ones' (assembling machine 2, steel furnaces, fast inserters, medium poles).
+# Belts stay yellow (cheap_belts). A slot is a block's only if its peak design (FINAL_ERA's rate, the most machines)
+# fits there with each of them.
+VERIFY_KITS = (("assembling-machine-1", "stone-furnace", "inserter", "long-handed-inserter", "transport-belt",
+                "underground-belt", "small-electric-pole"),
+               ("assembling-machine-2", "steel-furnace", "fast-inserter", "long-handed-inserter", "transport-belt",
+                "underground-belt", "medium-electric-pole"))
+VERIFY_TRIES = 6          # quick layouts (best first) checked block by block before a plan is taken short
+
+
+def verify_kits() -> list:
+    from atlas.plan.graph import Kit
+    return [Kit(*k) for k in VERIFY_KITS]
+
+
+def assign_slots(fp, upto: int = FINAL_ERA) -> tuple[dict, list[str]]:
+    """Each block of the eras up to `upto` gets its slot, in build order (build_order.plan_steps): the free make slot
+    nearest the spine's head whose design fits with every kit of VERIFY_KITS (the labs: a science slot). Then the
+    reserve slots are tried, only once every make slot is taken. The oil blocks are checked in the oil slots (atlas
+    design_fluid, as oil_zone builds them). Returns ({block key: slot id}, problems); no problems means every
+    factory the floorplan will ever build through `upto` has a slot it fits in."""
+    from atlas.sim.blocks import place
+    from . import build_order
+    kits = verify_kits()
+    mem = _memory()
+    by_kit = []
+    for k in kits:
+        try:
+            by_kit.append((k, dict(build_order._keyed(segment_specs(upto, k)))))
+        except Exception:  # noqa: BLE001 - a kit atlas cannot plan this era with: not checked
+            continue
+    if not by_kit:
+        return {}, [f"no kit plans era {upto}"]
+    order: list[str] = []
+    for k, _specs in by_kit:
+        for st in build_order.plan_steps(k):
+            if st["kind"] in ("block", "labs") and st["era"] <= upto and st["key"] not in order:
+                order.append(st["key"])
+    spine = [s for s in fp.slots if s.corridor == "spine"]
+    pools = {"make": sorted((s for s in spine if s.zone == "make"), key=lambda s: (s.order, s.id)) +
+             sorted((s for s in spine if s.zone == "reserve"), key=lambda s: (s.order, s.id)),
+             "science": sorted((s for s in spine if s.zone == "science"), key=lambda s: (s.order, s.id))}
+    used: set[str] = set()
+    smap: dict[str, str] = {}
+    probs: list[str] = []
+    for key in order:
+        pairs = [(specs[key], k) for k, specs in by_kit if key in specs]
+        zone = "science" if pairs[0][0].zone == "science" else "make"
+        why = ""
+        for slot in pools[zone]:
+            if slot.id in used:
+                continue
+            bad = []
+            for spec, k in pairs:
+                wd, errs = place(fp, spec, slot, _Designer(mem), k)
+                if wd is None or errs:
+                    bad = errs or [f"{key}: no design in {slot.id}"]
+                    break
+            if not bad:
+                smap[key] = slot.id
+                used.add(slot.id)
+                break
+            why = why or bad[0]
+        else:
+            probs.append(f"{key}: no free {zone} slot holds its design" + (f" ({why[:120]})" if why else ""))
+    probs += _check_oil_slots(fp, [k for k, _ in by_kit])
+    _save_memory()
+    return smap, probs
+
+
+def _check_oil_slots(fp, kits) -> list[str]:
+    """Do FINAL_ERA's oil blocks (refinery, plastic, sulfur) fit in the floorplan's oil slots? [] when they do, or
+    when the floorplan plans no oil slots (an older world: the oil corridor comes lazily)."""
+    slots = sorted(fp.zone("oil"), key=lambda s: s.order)
+    if not slots or not OIL_STUB:
+        return []
+    from atlas.design.fluid import design_fluid
+    from atlas.sim.blocks import ports_ok
+    probs = []
+    for k in kits:
+        try:
+            specs = sorted((s for s in era_blocks(FINAL_ERA, k)[1] if s.kind == "oil"),
+                           key=lambda s: (s.product != "petroleum-gas", s.id))
+        except Exception:  # noqa: BLE001
+            continue
+        if len(slots) < len(specs):
+            probs.append(f"the oil stub holds {len(slots)} slots for {len(specs)} oil blocks")
+            continue
+        for spec, slot in zip(specs, slots):
+            x0, y0, rw, rh = slot.rect
+            w, d = (rw, rh) if slot.side[1] != 0 else (rh, rw)
+            try:
+                des = design_fluid(spec, k, w, d, ports_ok(fp, slot, w, d))
+            except Exception as exc:  # noqa: BLE001
+                des, why = None, f"{type(exc).__name__}"
+            if des is None:
+                probs.append(f"{spec.id}: no fluid design in {slot.id} ({k.assembler})")
+    return probs
+
+
+# The block memory: every block design the strip designer makes is kept (atlas design.memory, keyed by the whole
+# problem: block, rate, slot size, tappable edge, kit) in runs/local/designs/slot_blocks.json, so a block is designed
+# once in all runs and the plans, restarts and later eras find the same layout. Each built block's own design is
+# also kept with its plan (Zones.mark_built), so what stands is what every later plan of that slot holds.
+MEMORY_PATH = None        # set by bot.run (the run's designs folder); None: this process only
+_MEM: dict = {}
+
+
+def _memory():
+    from atlas.design.memory import Memory
+    path = MEMORY_PATH
+    m = _MEM.get(path)
+    if m is None:
+        try:
+            m = Memory(path)
+        except Exception:  # noqa: BLE001 - a broken store: start a fresh one for this process
+            m = Memory()
+            m.path = __import__("pathlib").Path(path) if path else None
+        _MEM.clear()
+        _MEM[path] = m
+        m.__dict__["saved_misses"] = m.misses
+    return m
+
+
+def _save_memory() -> None:
+    m = _MEM.get(MEMORY_PATH)
+    if m is None or m.misses == m.__dict__.get("saved_misses"):
+        return
+    try:
+        m.save()
+        m.__dict__["saved_misses"] = m.misses
+    except Exception:  # noqa: BLE001 - memory is an aid: never fails a plan
+        pass
 
 
 # ==================================================================== what a segment returns
@@ -728,6 +970,13 @@ class Zones:
         snap = snap or self.snapshot(world, base)
         blocked = self._no_go(snap)
         wants = list(snap.get("wants") or [w for w in (snap["want"], snap.get("want_min")) if w])
+        if OIL_STUB and len(wants) == len(PLAN_LADDER):
+            fp = self._plan_checked(snap, blocked, wants, log)
+            if fp is not None:
+                return snap["centre"], snap["yard"], fp
+            if log:
+                log("[zones] no floorplan holds every block, the oil slots included: the best one there is is taken "
+                    "(its warnings say what is short)")
         fp = None
         for k, want in enumerate(wants):
             # every era up to FINAL_ERA if the land holds it; else the next rung down (later eras grow the spine).
@@ -745,7 +994,43 @@ class Zones:
                 if upto is not None and upto < FINAL_ERA and log:
                     log(f"[zones] the floorplan holds the eras up to {upto} only; later ones grow the spine")
                 break
+        if fp is not None and OIL_STUB and "spine" in fp.corridors and "slot_map" not in fp.__dict__:
+            try:
+                smap, probs = assign_slots(fp, fp.__dict__.get("planned_upto") or 1)
+            except Exception as exc:  # noqa: BLE001 - no map: the blocks take slots as design_segment finds them
+                smap, probs = {}, [f"slots not assigned: {type(exc).__name__}: {str(exc)[:100]}"]
+            fp.__dict__["slot_map"] = smap
+            fp.warnings += probs[:5]
         return snap["centre"], snap["yard"], fp
+
+    def _plan_checked(self, snap: dict, blocked: set, wants: list, log=None):
+        """The floorplan that holds every block of every era up to the highest rung of PLAN_LADDER it can: every
+        slot zone it wants (the oil slots included, only the reserve may come short), and every block's peak design
+        checked in its own slot (assign_slots: build order, nearest the head first). The best VERIFY_TRIES quick
+        layouts of each rung are checked in turn. None when no layout of any rung checks out."""
+        for k, want in enumerate(wants):
+            era = PLAN_LADDER[k]
+            for w2 in (want, {**want, "reserve": SPARE_SLOTS}):
+                cands = plan_floor(snap["scan"], snap["yard"], blocked, w2, snap["centre"], ranked=True)
+                for got in cands[:VERIFY_TRIES]:
+                    short = set(got.metrics.get("short") or {}) - {"reserve"}
+                    if short:
+                        continue
+                    smap, probs = assign_slots(got, era)
+                    if probs:
+                        if log:
+                            log(f"[zones] a floorplan from {got.anchor} does not hold every block: {probs[0][:140]}")
+                        continue
+                    got.__dict__.update(slot_map=smap, planned_upto=era)
+                    if log:
+                        log(f"[zones] spine from {got.anchor} heading {got.heading}: {got.metrics['slots']}; every "
+                            f"block up to era {era} checked in its slot ({len(smap)} blocks)"
+                            + (f", oil stub {got.__dict__['oil_stub']['length']} tiles" if got.__dict__.get('oil_stub')
+                               else ""))
+                        if era < FINAL_ERA:
+                            log(f"[zones] the floorplan holds the eras up to {era} only; later ones grow the spine")
+                    return got
+        return None
 
     def apply(self, centre, yard, fp, log=None) -> int:
         """Keep the floorplan's corridors and slots and reserve their tiles. Returns how many tiles."""
@@ -766,6 +1051,12 @@ class Zones:
         self.corridors = keep
         self.linear = True                       # planned by this code: linear growth, labs with every lane
         self.planned_upto = fp.__dict__.get("planned_upto")
+        if fp.__dict__.get("slot_map") is not None:
+            # every block's own slot (assign_slots) and the build order its blocks go up in (build_order.py)
+            from .build_order import ORDER_VERSION
+            self.slot_map = dict(fp.__dict__["slot_map"])
+            self.order_v = ORDER_VERSION
+            self.oil_stub = fp.__dict__.get("oil_stub")
         self.slots = [s for s in fp.slots if s.zone != "power"]
         self.anchor, self.heading = fp.anchor, fp.heading
         ytiles = rect_tiles(self.yard)
@@ -897,9 +1188,53 @@ class Zones:
             return s, (x0 + sw / 2, y0 + sh / 2)
         return None
 
+    def oil_linked(self) -> bool:
+        """Does the oil block reach crude: an oil corridor run from a field (place_oil), or the oil stub with its
+        crude line?"""
+        c = self.corridors.get("oil")
+        if c is None:
+            return False
+        return bool(c.serves) or "oil-line" in self.corridors
+
+    def plan_line(self, snap: dict):
+        """The crude line from the nearest crude field to the oil stub (OIL_STUB): an OIL_LINE_W corridor (a pipe,
+        its poles, a spare row) on today's ground, around everything reserved and built (atlas floorplan.route, as
+        the ore corridors are). ({"oil-line": corridor}, []) or ({}, []) when no field is reached yet."""
+        from atlas.layout.floorplan import Corridor, crude_fields, route, _starts_around
+        from atlas.layout.ledger import Claim, rect
+        from atlas.world.scan import CRUDE
+        scan_p, led = self._ledger_now(snap)
+        stub = set().union(*(c.tiles for c in self.corridors.values() if c.kind == "oil"))
+        if not stub:
+            return {}, []
+        sc = (sum(t[0] for t in stub) / len(stub), sum(t[1] for t in stub) / len(stub))
+        fields = sorted(crude_fields(scan_p), key=lambda g: min(math.dist(w, sc) for w in g))
+        for g in fields[:3]:
+            tiles = set()
+            for wx, wy in g:                       # a pumpjack is 3x3 round its well, plus a pipe ring
+                tiles |= {t for t in rect(wx - 2, wy - 2, 5, 5) if led.free(t)}
+            if not tiles or not led.try_claim(tiles, Claim("field", "field-crude-line", CRUDE)):
+                continue
+            for width in (OIL_LINE_W, OIL_LINE_W - 1):
+                path = route(led, _starts_around(led, tiles, width), stub, width, limit=LINE_ROUTE_LIMIT)
+                if path is None:
+                    continue
+                ctiles = set()
+                for p, _ in path:
+                    ctiles |= rect(p[0], p[1], width, width)
+                c = Corridor("oil-line", "oil", width, path, ctiles, ["pipe:crude", "poles", "walk"], "oil",
+                             "field-crude-line")
+                self.oil_line_wells = [list(w) for w in g]
+                return {"oil-line": c}, []
+            led.release("field-crude-line")
+        return {}, []
+
     def plan_oil(self, snap: dict):
         """The oil corridor from the nearest crude field to the spine (atlas floorplan.place_oil) on today's
-        ground, around everything reserved and built: (corridors, slots) to add, both empty when none fits."""
+        ground, around everything reserved and built: (corridors, slots) to add, both empty when none fits. With the
+        oil stub reserved already (OIL_STUB), only its crude line (plan_line)."""
+        if "oil" in self.corridors and not self.corridors["oil"].serves:
+            return self.plan_line(snap)
         from atlas.layout.floorplan import Floorplan, place_oil
         scan_p = planning_scan(snap["scan"], snap["blocked"] | rect_tiles(snap["yard"]) | self._head_keep() | self._rooms())
         led = _base_ledger(scan_p)
@@ -1051,7 +1386,8 @@ class Zones:
 
     def apply_oil(self, corr: dict, slots: list, log=None) -> int:
         if not corr:
-            self.warnings.append("no oil corridor fits yet")
+            self.warnings.append("no crude line from a field to the oil stub fits yet" if "oil" in self.corridors
+                                 else "no oil corridor fits yet")
             return 0
         self.corridors.update(corr)
         self.slots += slots
@@ -1061,8 +1397,13 @@ class Zones:
         self.belt_ok |= ctiles - stiles
         self._refresh()
         self._fp = None
+        self.__dict__.pop("_oil", None)
         if log:
-            log(f"[zones] oil corridor reserved: {len(ctiles)} tiles, {len(slots)} oil slot(s)")
+            if "oil-line" in corr:
+                log(f"[zones] crude line reserved from the field at {self.__dict__.get('oil_line_wells', [[0, 0]])[0]} "
+                    f"to the oil stub: {len(ctiles)} tiles")
+            else:
+                log(f"[zones] oil corridor reserved: {len(ctiles)} tiles, {len(slots)} oil slot(s)")
         return len(ctiles | stiles)
 
     def reserve_oil(self, world, base, log=None) -> int:
@@ -1491,6 +1832,31 @@ class Zones:
         st = self.opened.get(block.n)
         if st is not None:
             st.setdefault("built", {})[block.key] = tuple(where) if where else True
+            if block.wd is not None:                 # the block memory: its design as it stands, with its plan
+                try:
+                    from atlas.design.memory import to_json
+                    st.setdefault("designs", {})[block.key] = {"slot": block.slot.id, "per_s": float(block.spec.per_s),
+                                                               "design": to_json(block.wd.design)}
+                except Exception:  # noqa: BLE001 - a design that does not serialise: worked out again when asked
+                    pass
+
+    def saved_design(self, key: str):
+        """(slot, atlas Design, rate it was built for) of a built block whose design was kept (mark_built), the
+        latest plan's first; None when none is kept or its slot is gone."""
+        for n in sorted(self.opened, reverse=True):
+            st = self.opened[n]
+            rec = (st.get("designs") or {}).get(key)
+            if rec is None or key not in (st.get("built") or {}):
+                continue
+            slot = self.slot_of(rec.get("slot"))
+            if slot is None:
+                return None
+            try:
+                from atlas.design.memory import from_json
+                return slot, from_json(rec["design"]), rec.get("per_s")
+            except Exception:  # noqa: BLE001
+                return None
+        return None
 
     def block_by_key(self, key: str) -> SegBlock | None:
         for n in self.live():
@@ -1518,6 +1884,7 @@ class Zones:
             if key in (st.get("built") or {}):
                 st["built"].pop(key, None)
                 hit = True
+            (st.get("designs") or {}).pop(key, None)
         return hit
 
     def prune_built(self, w, base) -> list[str]:
@@ -1542,6 +1909,8 @@ class Zones:
         """The live segments' own make blocks (copies aside) that have stood unbuilt for `least` game minutes or more
         (a block being reworked waits): the floorplan wants them, so they are queued again (Crew._rebuild_slot_
         blocks). Each is named again only after another `least` minutes."""
+        if self.__dict__.get("order_v"):
+            return []                            # the build order puts every block up in turn (order_check)
         seen = self.__dict__.setdefault("unbuilt_since", {})
         out, live = [], set()
         for n in self.live():
@@ -1687,6 +2056,13 @@ def report_of(crew) -> dict | None:
         out["segments"] = bus_state(crew, z)
     except Exception as exc:  # noqa: BLE001
         out["segments"] = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+    try:
+        from .build_order import for_report
+        order = for_report(z, crew)
+        if order:
+            out["build_order"] = order
+    except Exception as exc:  # noqa: BLE001
+        out["build_order"] = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
     return out
 
 
@@ -1828,7 +2204,15 @@ class _Designer:
 
 def design_segment(z: Zones, n: int, kit, fp, growth: bool = False, skip: frozenset = frozenset(),
                    fresh_bus: bool = False) -> Segment:
-    from atlas.design.memory import Memory
+    """Plan n laid out (_design_segment); the block designs it made are kept in the block memory."""
+    try:
+        return _design_segment(z, n, kit, fp, growth=growth, skip=skip, fresh_bus=fresh_bus)
+    finally:
+        _save_memory()
+
+
+def _design_segment(z: Zones, n: int, kit, fp, growth: bool = False, skip: frozenset = frozenset(),
+                    fresh_bus: bool = False) -> Segment:
     from atlas.layout.bus import Terminal, design_bus
     from atlas.sim.base import world_check, _reach
     from atlas.sim.blocks import place
@@ -1838,7 +2222,8 @@ def design_segment(z: Zones, n: int, kit, fp, growth: bool = False, skip: frozen
         seg.problems.append("no spine reserved")
         return seg
     specs = segment_specs(n, kit, z)
-    mem = Memory()
+    mem = _memory()
+    smap = dict(z.__dict__.get("slot_map") or {})        # every block's own slot (assign_slots), new worlds
     by_zone = {zone: sorted((s for s in fp.slots if s.zone == zone and s.corridor == "spine"), key=lambda s: s.order)
                for zone in ("make", "science", "reserve")}
     spare = list(by_zone["reserve"])
@@ -1904,9 +2289,27 @@ def design_segment(z: Zones, n: int, kit, fp, growth: bool = False, skip: frozen
             seg.blocks.append(SegBlock(key, old.spec, old.slot, old.wd, n=n))
             used.add(old.slot.id)
             continue
+        saved = z.saved_design(key) if not grow else None
+        if saved is not None and saved[0].id not in used and (linear or abs(
+                float(saved[2] or 0) - float(spec.per_s)) <= 0.02 * float(spec.per_s)):
+            # the block stands: its own design, as it was built, in its slot (the block memory). A plan worked out
+            # again after a restart, or a later era's plan, holds exactly what stands there
+            slot, des = saved[0], saved[1]
+            seg.blocks.append(SegBlock(key, spec, slot, des.to_world(slot.rect, slot.side), n=n))
+            used.add(slot.id)
+            if linear and saved[2] and float(spec.per_s) > 1.02 * float(saved[2]):
+                targets[key] = float(spec.per_s)        # built for less: it grows toward this plan's rate
+            continue
+        mapped = z.slot_of(smap[key]) if key in smap and not (grow or extra) else None
         if kept_slot is not None and kept_slot.id not in used:
             tries = [kept_slot]
+        elif mapped is not None and mapped.id not in used and mapped.id not in held:
+            # its own slot, chosen and checked when the floorplan was drawn (spares only if the kit changed it)
+            tries = [mapped] + [sl for sl in spare if sl.id not in used and sl.id not in held
+                                and sl.id not in set(smap.values())]
         else:
+            others = {sid for k2, sid in smap.items() if k2 != key}
+            own = [sl for sl in own if sl.id not in others] or own
             own = [sl for sl in own if sl.id not in held] or own
             free = [sl for sl in spare if sl.id not in used and sl.id not in held]
             if extra:                      # never a copy's slot; nor one add_extra found clashing (it grew the spine)
@@ -2062,7 +2465,10 @@ def _oil_terms(z: Zones, n: int, kit, fp, need: dict, ports) -> list:
         if laid or not oil_zone.has_room(z) or not oil_zone.corridor_ids(fp):
             return []
         terms = oil_zone.terminals(z, fp, ports)
-        if not terms or oil_zone.design_oil(z, kit, terms=terms) is None:
+        # an oil stub reserved with the floorplan takes the bus terminals at once: its blocks were checked in its
+        # slots before the land was taken (assign_slots), and its crude line comes once crude is known
+        stub = bool(z.__dict__.get("oil_stub"))
+        if not terms or (not stub and oil_zone.design_oil(z, kit, terms=terms) is None):
             return []
         raw = [(t.item, t.io, tuple(t.tile)) for t in terms]
     if not raw:
@@ -2371,6 +2777,69 @@ def _propose(crew, goal: dict) -> bool:
         return True
 
 
+ORDER_ASK_MIN = 15.0      # the build order's front step is proposed again at most this often (it went, or failed)
+
+
+def order_check(crew, z, now: float) -> str:
+    """The build order's front step (build_order.front), proposed through the agenda (it merges a goal already
+    queued and keeps the overseer's vetoes), once ORDER_ASK_MIN:
+    - a slot block or the labs: its factory or research_station goal, into its own slot;
+    - the oil block: the oil zone once its crude line stands and its design is clean; while no crude is known it
+      waits; else (crude known, no clean design) the oil workshops, so blue never waits on the floorplan;
+    - a head input (steel, bricks): its smelter column or mine;
+    - a step whose recipe is still locked: the research that unlocks it.
+    The zones' other checks put up nothing out of turn (build_order.allows); the deciders' own orders go up when
+    they give them."""
+    from . import build_order
+    if not build_order.has_order(z) or not z.opened:
+        return ""
+    f = build_order.front(z, crew)
+    if f is None:
+        return ""
+    asked = z.__dict__.setdefault("order_asked", {})
+    if now - asked.get(f["key"], -1e9) < ORDER_ASK_MIN:
+        return ""
+    why = f"zones: build order step {f['n']}, {f['key']}"
+    goals: list[dict] = []
+    if f["state"] == "waiting":
+        kn = getattr(crew, "kn", None)
+        unlocked = set(getattr(kn, "unlocked", ()) or ())
+        done = set(getattr(kn, "researched", ()) or ())
+        for r in f["recipes"]:
+            tech = kn.unlocking_tech(r) if r not in unlocked and hasattr(kn, "unlocking_tech") else None
+            if tech and tech not in done:
+                goals = [{"do": "research", "tech": tech, "reflex": f"{why}, needs {tech}"}]
+                break
+    elif f["kind"] in ("block", "labs"):
+        b = z.block_by_key(f["key"])
+        if b is None or not b.ok:
+            return ""                          # its era's plan is not open yet: it opens on the era's first recipe
+        if f["kind"] == "labs":
+            goals = [{"do": "build", "module": "research_station", "count": int(getattr(b.spec, "labs", 0) or 6),
+                      "reflex": f"{why}: the labs go into {b.slot.id}; the packs come to them by bus"}]
+        else:
+            goals = [{"do": "build", "module": "factory", "item": b.product,
+                      "per_minute": round(float(b.spec.per_s) * 60, 1), "reflex": f"{why}: into {b.slot.id}"}]
+    elif f["kind"] == "oil":
+        from . import oil_zone
+        if oil_zone.route_ok(crew):
+            goals = [oil_zone.goal(f"{why}: the oil block goes into its slots")]
+        elif not z.oil_linked() and z.oil_snapshot(crew.w, crew.base) is None:
+            return ""                          # no crude known yet: the oil scout looks; the step waits
+        else:
+            goals = [input_goal(i, 20.0, f"{why}: the oil block has no clean design ({z.__dict__.get('oil_why') or '?'})"
+                                f": {i} from a workshop", crew) for i in build_order.OIL_ITEMS]
+    elif f["kind"] == "input":
+        goals = [input_goal(f["item"], 15.0, why, crew)]
+    if not goals:
+        return ""
+    ok = [g for g in goals if _propose(crew, g)]
+    if ok:
+        asked[f["key"]] = now
+        return f"zones: build order step {f['n']} ({f['key']}) queued"
+    return ""
+
+
 FEEDER_ASK_MIN = 20.0     # a feeder block's factory goal is proposed again at most this often
 FEEDER_GRACE_MIN = 30.0   # the deciders see an empty bus line (report_of: empty_lines) and act first; the rule
                           # floor only steps in after this long (it is the backstop, not the fix)
@@ -2384,6 +2853,9 @@ def feeder_check(crew, z, now: float) -> str:
     stood in make-3 from minute 122 with its gear and circuit ports "fed" by bus lines nothing filled (make-0 and
     make-1 only planned), and made nothing. The deciders see the empty line in their reports (bus_state) and are
     expected to order the block; this proposes it only after FEEDER_GRACE_MIN without one."""
+    from . import build_order
+    if build_order.has_order(z):
+        return ""                                          # the build order puts every block up in turn
     asked = z.__dict__.setdefault("feeder_asked", {})
     seen = z.__dict__.setdefault("feeder_seen", {})       # block key -> minute it was first wanted unbuilt
     unlocked = getattr(getattr(crew, "kn", None), "unlocked", None)
@@ -2427,8 +2899,9 @@ def science_check(crew, z, now: float) -> str:
     seg = z.segment(lb.n)
     packs = {p["item"] for p in lb.ports if p["io"] == "in"} & seg.items()     # (lanes for later packs: no line yet)
     makers = [b for b in seg.blocks if b.spec.kind == "make" and b.ok and not b.growth and b.product in packs]
+    from . import build_order
     if not z.is_built(lb):
-        if any(z.is_built(b) for b in makers) and due("labs"):
+        if any(z.is_built(b) for b in makers) and due("labs") and build_order.allows(z, crew, key=lb.key):
             goal = {"do": "build", "module": "research_station", "count": int(getattr(lb.spec, "labs", 0) or 6),
                     "reflex": f"zones: the science slot {lb.slot.id} takes the labs ({lb.key}); the packs come "
                               "to them by bus"}
@@ -2446,7 +2919,7 @@ def science_check(crew, z, now: float) -> str:
     for b in makers:
         if unlocked is not None and b.product not in unlocked:
             continue                          # (segment 1 opens before green's recipe: its slot waits for it)
-        if not z.is_built(b) and due(b.key):
+        if not z.is_built(b) and due(b.key) and build_order.allows(z, crew, key=b.key):
             goal = {"do": "build", "module": "factory", "item": b.product,
                     "per_minute": round(float(b.spec.per_s) * 60, 1),
                     "reflex": f"zones: the slot's labs take {b.product} by bus: its block {b.key} goes into "
@@ -2692,7 +3165,7 @@ def after_build(crew, site) -> str:
             got = _safe(crew, "crude wells kept clear", wells_check, crew, z, now)
             if got:
                 note = (note + "; " if note else "") + got
-        if z.reserved and OIL_LAZY and "oil" not in z.corridors and \
+        if z.reserved and OIL_LAZY and not z.oil_linked() and \
                 (z.oil_tried is None or now - z.oil_tried >= RETRY_MIN):
             snap = z.oil_snapshot(w, crew.base)          # crude known: keep its corridor free from now on
             if snap is not None:
@@ -2700,7 +3173,8 @@ def after_build(crew, site) -> str:
                 think = getattr(w, "think", None)
                 res = think("planning the oil corridor", z.plan_oil, snap) if think is not None else z.plan_oil(snap)
                 if z.apply_oil(*res, log=crew.log):
-                    note = (note + "; " if note else "") + "zones: oil corridor reserved"
+                    note = (note + "; " if note else "") + ("zones: crude line reserved" if "oil-line" in z.corridors
+                                                            else "zones: oil corridor reserved")
         if z.reserved and not z.is_open(1) and z.tried_open != now:
             ok, _ = z.ready(1, crew)
             if ok:
@@ -2786,6 +3260,7 @@ def after_build(crew, site) -> str:
             for n in z.live():
                 feed_ports(crew, n)
         for what, fn in (("head check", head_check), ("research for segment 1", gate_research),
+                         ("build order", order_check),
                          ("feeder blocks", feeder_check), ("retiring twins", retire_twins),
                          ("spare slots", spares_check), ("oil block", _oil_check)):
             got = _safe(crew, what, fn, crew, z, now)
@@ -3530,8 +4005,9 @@ def lay_bus(crew, n: int, items, extra=()) -> str:
     items = set(items) | oil_lines(crew, seg)
     site = bus_site(crew, n, create=True)
     laid = set(site.params.setdefault("laid", []))
+    partial = set(site.params.setdefault("partial", []))      # in use, laid only as far as the standing blocks
     names = ["bus:poles"] + [f"bus:{i}" for i in sorted(items) if f"bus:{i}" in jobs]
-    todo = [nm for nm in names if nm.split(":", 1)[1] not in laid]
+    todo = [nm for nm in names if nm.split(":", 1)[1] not in laid or nm.split(":", 1)[1] in partial]
     msg = ""
     if todo:
         # a slot factory built before the labs has its output chest where its product's line injects: the chest
@@ -3540,7 +4016,17 @@ def lay_bus(crew, n: int, items, extra=()) -> str:
         if switched:
             msg = "; ".join(switched) + "; "
         done = {tuple(k) for k in site.params.setdefault("placed", [])}
-        steps = [s for nm in todo for s in jobs[nm] if step_key(s) not in done]
+        reach = bus_reach(z, seg, list(z.active_blocks(n, extra)) + list(extra))
+        short: set[str] = set()                  # networks laid only as far as the standing blocks need
+        steps = []
+        for nm in todo:
+            for s in jobs[nm]:
+                if step_key(s) in done:
+                    continue
+                if reach is not None and _step_along(seg, s) > reach:
+                    short.add(nm)
+                    continue
+                steps.append(s)
         kit = dict(Counter(s.name for s in steps))
         if kit:
             with crew.w.step("unlock"):
@@ -3561,10 +4047,17 @@ def lay_bus(crew, n: int, items, extra=()) -> str:
             from .gaps import record
             record(site, gaps)
         for nm in todo:                          # a network is laid once all of it stands or is a gap to repair
-            site.params["laid"].append(nm.split(":", 1)[1])
+            item = nm.split(":", 1)[1]           # (laid in part: in use, finished as blocks further out go up)
+            if item not in site.params["laid"]:
+                site.params["laid"].append(item)
+            if nm in short and item not in site.params["partial"]:
+                site.params["partial"].append(item)
+            elif nm not in short and item in site.params["partial"]:
+                site.params["partial"].remove(item)
         z.laid_lines = set(z.__dict__.get("laid_lines") or ()) | set(site.params["laid"])
         msg += f"laid {placed} bus pieces ({', '.join(nm[4:] for nm in todo)})" + (
-            f", {len(failed)} refused (gaps for repair; first: {failed[0][:100]})" if failed else "")
+            f", {len(failed)} refused (gaps for repair; first: {failed[0][:100]})" if failed else "") + (
+            f"; {', '.join(nm[4:] for nm in sorted(short))} only as far as the standing blocks" if short else "")
         if site.poles:
             try:
                 msg += "; " + crew.connect(site)
@@ -3577,6 +4070,49 @@ def lay_bus(crew, n: int, items, extra=()) -> str:
     if head:
         msg += f"; head ports for {', '.join(head)}"
     return msg or "bus already laid"
+
+
+BUS_PARTIAL = True        # a floorplan with a build order lays its bus only as far as the standing blocks need
+BUS_REACH_PAST = 12       # tiles past the farthest standing block's port a partly laid bus line still runs
+
+
+def _along_of(seg, t) -> int | None:
+    """Tiles from the spine's start to this tile (None: not on the spine)."""
+    from atlas.layout.bus import along
+    runs = getattr(seg.bus, "runs", None) or [] if seg.bus is not None else []
+    for r in runs:
+        lo, hi = r.span()
+        pos, lat = r.pos_lat((int(t[0]), int(t[1])))
+        if 0 <= lat < r.w and lo <= pos <= hi:
+            return along(runs, r.k, pos)
+    return None
+
+
+def _step_along(seg, step) -> int:
+    """How far along the spine a bus step stands (its nearest tile); 0 off the spine (always laid)."""
+    best = None
+    for t in getattr(step, "tiles", None) or []:
+        g = _along_of(seg, t)
+        if g is not None and (best is None or g < best):
+            best = g
+    return best if best is not None else 0
+
+
+def bus_reach(z, seg, blocks) -> int | None:
+    """How far along the spine the bus must reach for these blocks (their ports, BUS_REACH_PAST beyond the farthest),
+    or None (lay every piece) on an older floorplan, or when a port is off the spine. Run 20261130-224114: the red
+    science block's "bus first" laid the whole segment's poles and iron line, 972 pieces up a 13-cell spine for blocks
+    that did not stand yet, and red science came 50 minutes after its goal started."""
+    if not BUS_PARTIAL or not z.__dict__.get("order_v") or seg.bus is None:
+        return None
+    far = 0
+    for b in blocks:
+        for p in (b.ports or []):
+            g = _along_of(seg, p["tile"])
+            if g is None:
+                return None
+            far = max(far, g)
+    return far + BUS_REACH_PAST
 
 
 def oil_built(crew) -> bool:
@@ -4056,8 +4592,12 @@ def propose_inputs(crew, n: int, items) -> str:
         want = z.segment(n).demand(z.segment(n).blocks)
     except Exception:  # noqa: BLE001
         want = {}
+    from . import build_order
     out = []
     for item in items:
+        if not build_order.allows(z, crew, item=item):
+            out.append(f"{item} waits its turn in the build order")
+            continue
         per_min = max(10.0, round(float(want.get(item, 0.0)) * 60, 1))
         why = f"zones: segment {n}'s head takes {item} and nothing makes it yet"
         goal = input_goal(item, per_min, why, crew)

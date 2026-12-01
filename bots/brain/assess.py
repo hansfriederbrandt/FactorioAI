@@ -1190,6 +1190,10 @@ head past reserved slots, and slot factories (sites with a "slot") take their in
 runs short, the fix is plates into its head: a "trunk" into the bus site (always allowed) or a bigger smelter
 feeding it. Never replace or remove a slot factory to route around the bus (refused); a forbid of the bus's own
 trunks is refused too.
+"zones.build_order" is the floorplan's own build order (every slot block, the oil block, steel and bricks, in the
+order they go up): "now" is the step the base builds next, "then" the ones after it. The floorplan puts its own
+blocks up only in that order, one at a time; a factory you order yourself goes up when you order it, so order one out
+of turn only when you see the base needs it now. When "now" waits on research, that research comes first.
 
 One agenda, shared by every decider ("agenda" in the report): every queued goal with who asked for it, the
 overseer's vetoes, the goals the overseer dropped recently and why, and the latest decisions with their authors.

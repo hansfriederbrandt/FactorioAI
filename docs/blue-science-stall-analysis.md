@@ -212,3 +212,81 @@ before it. None of it has run in a real game yet.
 - Close-out outposts wait while science is short, unless ore runs low.
 - All three deciders share `science_frontier`: the next pack, stage by stage from crude oil up, with the first short
   stage named.
+
+## Run 20261130-224114 and the build order (2026-12-01)
+
+The first run with linear zones (stopped at game minute ~430).
+
+**What it got right:**
+- No teardowns.
+- Red and green science were steady.
+- The floorplan held every era-3 block.
+
+**What it got wrong:**
+- Blue was researched at minute 325 and no blue pack was ever made.
+- Red science was automated only at minute 128.
+
+### Why red came late
+
+- **The first gear factory spent its budget on an iron supply.** The assessor ordered a gear factory at minute ~37. Its
+  "plates first" step built an iron outpost and a smelter column inside the same goal (490 belts, 113 poles, 8 drills).
+  The goal then crafted 316 belts for the factory itself and was dropped at its 30-minute budget.
+- **The red block waited for the whole bus.** It went into slot make-2, behind circuits (make-0) and gears (make-1).
+  Its "bus first" step laid the segment's entire pole network and iron line: 972 pieces, up a spine whose blocks were
+  mostly not built yet. That took 50 minutes.
+
+### Why blue never came
+
+- **The oil block never fit.** The oil corridor was planned only once crude was known, 10 tiles wide, all the way from
+  the field 220 tiles out across a base that had grown for 260 minutes. "No oil corridor fits yet" came up five times.
+  Plastic fell back to a workshop. Sulfur needed water 230 tiles away, which was refused.
+- **Blocks went up out of order.** Every ten minutes the floorplan queued every unbuilt block whose recipe was
+  unlocked: circuits before red, a second circuit block, rail, productivity modules, and engines with no steel made.
+  It also queued copper-cable, underground-belt and fast-belt extras. The overseer forbade them one by one.
+- **A research goal built the blue chain by itself.** Research of advanced-material-processing-2 needs blue packs,
+  so the goal's "automation first" step built advanced circuits with fast belts. It ran for 30+ minutes and stalled.
+- **Hand-crafting ate the time.** 198 of the first 415 minutes went to hand-crafting. That was fixed in 5cc10a4:
+  yellow belts in the floorplan kit, and stored parts pulled back into kits.
+
+### What changed
+
+- **One build order** (`bots/brain/build_order.py`): every slot block, the labs, the oil block, steel and bricks
+  through purple, in the order they go up.
+  - Era 1: gears, red, labs, circuits, green.
+  - Era 2: oil, advanced circuits, steel, engines, blue.
+  - Era 3: bricks, the circuit copies, electric furnace, productivity module, rail, purple.
+
+  The floorplan's own rules put up only the front step (`zones.order_check`). If that step waits on research, they ask
+  for the research. `unbuilt_long`, `feeder_check`, `science_check`, `propose_inputs` and `oil_check` no longer
+  queue anything out of turn.
+
+  The deciders see the order in `zones.build_order` ("now", "then"). A factory they order themselves still goes up
+  when they ask.
+
+  A research goal no longer builds a pack's block out of turn: it ends at once and names the step that makes the
+  pack. A kit's side job hand-crafts an item held by the order instead of automating it.
+- **Every block fits, checked before land is taken** (`zones.assign_slots`, `Zones._plan_checked`).
+  - Each block of every era through FINAL_ERA gets its own slot in build order, nearest the spine head first, so
+    gears and red sit by the head.
+  - Each block's peak design is checked in that slot with both kits (assembling machine 1 and 2).
+  - The oil blocks are checked in the oil slots.
+  - A floorplan is accepted only when all of this fits; only the reserve slots may come short. The best 6 layouts
+    of each rung are tried.
+  - Measured: all 22 generated maps fit every block through purple plus the oil stub; so does the real run's
+    minute-20 world (138k tiles seen). On all 19 maps with crude the crude line routes and the oil design checks
+    clean.
+- **The oil slots are reserved with the floorplan** (`zones.place_oil_stub`). An OIL_W stub runs straight out from the
+  spine, with the refinery and chemical plant slots along it, before any crude is seen.
+  - Once crude is known, only a 3-wide crude line has to join it (`Zones.plan_line`).
+  - The refinery takes the oil slot nearest where the line joins.
+  - The oil design tries other ways of assigning blocks to slots until one checks clean.
+  - On the real run's minute-277 world, the crude line routes and the oil design checks clean.
+- **Block memory.**
+  - Every slot design is kept in `runs/local/designs/slot_blocks.json`, the atlas design memory, shared by all runs.
+  - Each built block's own design is kept with its plan (`Zones.mark_built`, `saved_design`). A plan worked out
+    again after a restart, or in a later era, holds exactly what stands.
+- **The bus goes only as far as the standing blocks** (`zones.bus_reach`). A partly laid line is finished as blocks
+  further out go up.
+
+Not covered: eras 4 and 5 still come from growing the spine, so those blocks are not checked in advance. None of
+this has run in a real game yet.

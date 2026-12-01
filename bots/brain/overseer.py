@@ -76,6 +76,10 @@ around the bus, are refused unless you override.
 every bus line with what fills it and what takes from it. A line marked "empty" has takers and nothing filling it:
 order its maker block ({{"do": "build", "module": "factory", "item": <item>}} goes into the block's own slot) or a
 trunk for a head item. "zones.slot_growth" (when present) says how far each slot factory can grow in place.
+"zones.build_order" is the floorplan's own build order (every slot block, the oil block, steel and bricks, in the
+order they go up): "now" is the step the base builds next, "then" the ones after it. The floorplan puts its own
+blocks up only in that order, one at a time; a factory you order yourself goes up when you order it, so order one out
+of turn only when you see the base needs it now. When "now" waits on research, that research comes first.
 
 The mall: the crew takes construction items (belts, undergrounds, inserters, poles, pipes, drills, furnaces,
 assemblers) out of mall chests before it hand-crafts them. "hand_crafted" is what the character crafted by hand in

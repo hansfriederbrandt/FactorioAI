@@ -109,10 +109,11 @@ def planned(path: Path):
 @pytest.fixture(autouse=True)
 def zones_on():
     from brain import zones
-    old = zones.ENABLED
+    old = zones.ENABLED, zones.BUS_PARTIAL
     zones.ENABLED = True
+    zones.BUS_PARTIAL = False      # these tests lay whole networks; tests/test_build_order.py covers the partial lay
     yield
-    zones.ENABLED = old
+    zones.ENABLED, zones.BUS_PARTIAL = old
 
 
 # ------------------------------------------------------------------ A: reservations
@@ -674,31 +675,31 @@ def test_made_items_ride_the_bus_and_only_unused_products_get_a_chest():
 
 
 @pytest.mark.parametrize("path", _map_paths(), ids=lambda p: p.stem)
-def test_the_oil_corridor_waits_until_crude_is_known_and_keeps_off_the_head(path):
+def test_the_oil_slots_are_reserved_up_front_and_the_crude_line_comes_once_crude_is_known(path):
+    """Run 20261130-224114: the oil corridor was planned only once crude was known, 10 tiles wide all the way from
+    the field across a grown base, and never fit. Now the oil stub and its slots are reserved with the floorplan; once
+    crude is known only a narrow crude line joins it, on land nothing else holds."""
     from brain import zones
     scan, w, z, seg = fresh_zones(path)
-    assert "oil" not in z.corridors                              # lazy: nothing reserved toward oil up front
+    stub = z.corridors["oil"]
+    assert stub.joins == "spine" and not stub.serves                    # off the spine, before any crude
+    assert len([s for s in z.slots if s.zone == "oil"]) == zones.oil_slot_count(zones.kit_for(w))
+    head = set()
+    for hp in seg.head_ports(z.corridors["spine"]):
+        head |= {tuple(hp["end"]), tuple(hp["approach"])}
+    assert not stub.tiles & head and not stub.tiles & zones.rect_tiles(z.yard)
+    assert not stub.tiles & set(t for t, n in scan.ore.items() if n != "crude-oil")
     crude = any(n == "crude-oil" for n in scan.ore.values())
     before = set(z.block)
     added = z.reserve_oil(w, None)
     if not crude:
-        assert added == 0 and "oil" not in z.corridors
+        assert added == 0 and "oil-line" not in z.corridors
         return
-    if not added:                                                # no route on this map: said, nothing reserved
-        assert "no oil corridor fits yet" in z.warnings and z.block == before
-        return
-    oil = z.corridors["oil"]
-    head = set()
-    for hp in seg.head_ports(z.corridors["spine"]):
-        head |= {tuple(hp["end"]), tuple(hp["approach"])}
-    assert not oil.tiles & head and not oil.tiles & before and not oil.tiles & zones.rect_tiles(z.yard)
-    assert not oil.tiles & set(t for t, n in scan.ore.items() if n != "crude-oil")
-    assert oil.tiles <= z.block and oil.tiles <= z.belt_ok
-
-
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-q"]))
-
+    assert added, z.warnings[-2:]                                       # the narrow line finds its way
+    line = z.corridors["oil-line"]
+    assert line.width <= zones.OIL_LINE_W and line.joins == "oil" and z.oil_linked()
+    assert not line.tiles & before and not line.tiles & zones.rect_tiles(z.yard)
+    assert line.tiles <= z.block and line.tiles <= z.belt_ok
 
 
 def test_a_floorplan_with_no_slot_reserves_nothing_and_is_tried_again():

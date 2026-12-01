@@ -8,6 +8,7 @@ from test_zones import bus_crew, fresh_zones
 
 def test_a_built_block_gets_the_blocks_that_fill_its_bus_lines():
     scan, w, z, seg = fresh_zones()
+    z.__dict__.pop("order_v", None)      # an older world: no build order (tests/test_build_order.py has the new rules)
     crew = bus_crew(z, Base())
     crew.kn.unlocked |= {"iron-gear-wheel", "electronic-circuit"}     # enabled at start in the game
     green = next(b for b in seg.blocks if b.product == "logistic-science-pack" and not b.growth)
