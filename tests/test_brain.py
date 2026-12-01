@@ -73,7 +73,7 @@ def test_opening_book_measures_iron_and_caps_failed_burner_mines():
         "production_per_min": {"iron-plate": {"made": 20, "used": 60}},
     }
     assert s.plan(rep)["goals"][0] == {
-        "do": "build", "module": "steam_power", "engines": 2,
+        "do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 8,
     }
 
     rep["base"].append({"kind": "steam_power", "count": 1})

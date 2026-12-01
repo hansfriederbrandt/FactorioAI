@@ -448,6 +448,33 @@ class ScriptedStrategist:
                 g = {"do": "connect", "site": site["id"]}
                 if json.dumps(g, sort_keys=True) not in failed:
                     return {"note": f"site {site['id']} has no power", "doctrine": self.doctrine, "goals": [g]}
+        if "electric-mining-drill" not in done and self._count(rep, "steam_power") == 0:
+            plate_gaps = []
+            production = rep.get("production_per_min") or {}
+            base_status = rep.get("base_status") or {}
+            item_status = base_status.get("items") if isinstance(base_status, dict) else {}
+            for plate in ("iron-plate", "copper-plate"):
+                made = used = 0.0
+                rate = production.get(plate)
+                if isinstance(rate, dict):
+                    made = float(rate.get("made") or rate.get("made_per_min") or 0)
+                    used = float(rate.get("used") or rate.get("used_per_min") or 0)
+                elif isinstance(rate, (int, float)):
+                    made = float(rate)
+                if isinstance(item_status, dict):
+                    status = item_status.get(plate) or {}
+                    if isinstance(status, dict):
+                        made = float(status.get("made_per_min") or made)
+                        used = float(status.get("used_per_min") or used)
+                gap = max(0.0, used - made)
+                if gap >= 10.0:
+                    plate_gaps.append((gap, plate))
+            if plate_gaps:
+                _gap, plate = max(plate_gaps)
+                g = self._measured_burner_plate_goal(rep, plate)
+                if json.dumps(g, sort_keys=True) not in failed:
+                    return {"note": f"{plate} supply is the immediate plate shortage",
+                            "doctrine": self.doctrine, "goals": [g]}
         steam_reached = "steam-power" in done
         steps: list[tuple[bool, dict]] = []
         coal_constrained = self._coal_constrained(rep)

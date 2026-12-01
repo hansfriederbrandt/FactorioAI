@@ -2522,6 +2522,19 @@ class Crew:
             # are full (run 20261124-120854: an iron outpost 360 tiles out while the iron patch at home had room)
             goal = {**goal, "near_first": True}
         goal = self._slot_not_workshop(goal)
+        if goal.get("module") in ("electric_mine", "outpost") and goal.get("resource"):
+            from .supply import mine_recovery_preflight
+            repair = mine_recovery_preflight(self, str(goal["resource"]))
+            if repair and repair.get("do") != "scout":
+                raise BuildError(
+                    f"mine preflight refused: {repair.get('reflex') or 'mine output or route is blocked'}; "
+                    f"{repair['do']} first"
+                )
+            if repair and repair.get("do") == "scout":
+                raise BuildError(
+                    f"mine preflight refused: no known {goal['resource']} patch; "
+                    f"scout {goal['resource']} first"
+                )
         if goal.get("module") in ("electric_mine", "outpost"):
             grown = self._grow_mine_instead(goal)
             if grown is not None:
@@ -9221,6 +9234,10 @@ class Crew:
         if have < want:
             have += self.from_mine_chests(item, want - have)
         if have < min(want, 40):                      # hand-mining is slow: only a small batch, as a last resort
+            resources = getattr(self.w, "resources", None)
+            if isinstance(resources, dict) and item in ("iron-ore", "copper-ore", "coal", "stone", "uranium-ore") \
+                    and item in resources and not resources[item]:
+                raise BuildError(f"no known {item} patch: scout or repair the mine route before gathering by hand")
             self.w.mine(item, min(want, 40) - have)
         return self.w.inventory.get(item, 0)
 
@@ -9235,7 +9252,7 @@ class Crew:
         self.w.doing(f"smelting {batch} {plate} in the crew's {len(furnaces)} furnaces")
         have = self._gather(ore, batch)
         if have <= 0:
-            return
+            raise BuildError(f"no {ore} available to smelt {plate}")
         if self.w.fuel_units() < 2 * len(furnaces):
             self.get_fuel(4 * len(furnaces))
         per = max(1, min(have, batch) // len(furnaces))

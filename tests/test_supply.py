@@ -64,6 +64,22 @@ def test_before_electric_drills_the_same_gap_gets_burner_drills(kn):
     assert coal["module"] == "burner_mine" and coal["count"] == 3 and coal["into"] == "chest"
 
 
+def test_blocked_plate_mine_output_is_repaired_before_adding_another_mine(kn):
+    crew = _crew(kn)
+    mine = crew.base.add(Site("electric_mine", {"resource": "iron-ore", "count": 6, "into": "furnace"},
+                              (0, 0)))
+    mine.health = {"waiting_for_space_in_destination": 4, "working": 2}
+
+    fix = supply.mine_recovery_preflight(crew, "iron-ore")
+
+    assert fix == {
+        "do": "link",
+        "item": "iron-plate",
+        "reflex": "mine preflight: iron-plate mine output blocked",
+    }
+    assert supply.supply_goal(crew, "iron-plate", 70) == fix
+
+
 def test_a_full_patch_swaps_burners_for_electric_drills_then_goes_farther_out(kn, monkeypatch):
     crew = _crew(kn)
     old = crew.base.add(Site("burner_mine", {"resource": "iron-ore", "count": 4}, (0, 0)))

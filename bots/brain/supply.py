@@ -73,6 +73,38 @@ def _patch_full(crew, resource: str) -> bool:
         return False
 
 
+def mine_recovery_preflight(crew, resource: str) -> dict | None:
+    """A mine is not the next expansion when its ore output has nowhere to go or no fresh patch is known.
+
+    This is the shortest repair before replacing or growing a plate mine: clear/lay the output route first,
+    or scout for the ore instead of starting a build that will enter hand-mining or sit on its destination.
+    """
+    plate = next((name for name, ore in PLATES.items() if ore == resource), None)
+    mines = [s for s in getattr(crew.base, "sites", []) if s.kind in ("electric_mine", "burner_mine")
+             and s.params.get("resource") == resource]
+    if plate:
+        blocked = sum(int((getattr(s, "health", None) or {}).get(key, 0) or 0)
+                      for s in mines for key in ("waiting_for_space_in_destination", "full_output"))
+        total = sum(sum((getattr(s, "health", None) or {}).values()) for s in mines)
+        if blocked and (total == 0 or blocked >= max(1, total // 3)):
+            return {
+                "do": "link",
+                "item": plate,
+                "reflex": f"mine preflight: {plate} mine output blocked",
+            }
+
+    world = getattr(crew, "w", None)
+    resources = getattr(world, "resources", None)
+    if isinstance(resources, dict) and resource in resources and not resources[resource]:
+        return {
+            "do": "scout",
+            "resource": resource,
+            "reflex": f"mine preflight: no known {resource} patch",
+        }
+
+    return None
+
+
 def _ore_per(item: str, kn) -> float:
     """Ore a plate/brick takes (bricks: 2 stone each), from the recipe when known."""
     rec = (getattr(kn, "recipes", None) or {}).get(item) or {}
@@ -171,6 +203,9 @@ def mine_upgrades(crew) -> list[dict]:
 def mining_options(crew, resource: str, want: float, into: str) -> list[dict]:
     """Ways to mine `want` more a minute of a resource (into chests for the ore itself, furnaces for its plate):
     best first. Plate rates are per drill: the slower of the drill and its stone furnace."""
+    preflight = mine_recovery_preflight(crew, resource)
+    if preflight:
+        return [preflight]
     item_per_unit = ELECTRIC_ORE
     burner_per_unit = BURNER_ORE - (BURNER_SELF if resource == "coal" else 0.0)
     if into == "furnace":
