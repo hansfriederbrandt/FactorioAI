@@ -258,3 +258,30 @@ def test_the_oil_step_waits_for_crude_and_never_blocks_blue_when_the_oil_block_c
     note = zones.order_check(crew, z, 71.0)
     made = sorted(g["item"] for g in crew.urgent if g.get("module") == "workshop")
     assert "step 6" in note and made == ["plastic-bar", "sulfur"]
+
+
+# ------------------------------------------------------------------ the segment's copies its blocks draw on
+def test_a_copy_the_open_segment_feeds_a_block_from_goes_up_right_after_its_first_copy():
+    """Run 20261201-132334: segment 1 planned a gear copy (make-iron-gear-wheel#1) in a spare slot, and the bus fed
+    the green-science block's gears from the copy's line. The copy was not in the order, so it was never built.
+    Green science made nothing for 70 minutes while the first gear block stood backed up on its own line."""
+    from dataclasses import replace
+    from brain import build_order
+    from brain.modules import Base
+    scan, w, z, seg = fresh_zones()
+    gear = next(b for b in seg.blocks if b.key == "make-iron-gear-wheel#0")
+    copy = replace(gear, key="make-iron-gear-wheel#1", growth=True)     # the live run's copy, in a spare slot
+    seg.blocks.append(copy)
+    z.segment = lambda n, *a, **k: seg
+    crew = _crew(z, Base())
+    keys = [s["key"] for s in build_order.steps_of(z)]
+    assert keys.index("make-iron-gear-wheel#1") == keys.index("make-iron-gear-wheel#0") + 1
+    assert keys.index("make-electronic-circuit#1") == keys.index("make-electronic-circuit#0") + 1 or         "make-electronic-circuit#1" not in {b.key for b in seg.blocks}
+    # the era's planned blocks all built, the copy not: the copy is the next step and its factory takes its slot
+    for b in seg.blocks:
+        if not b.growth:
+            z.mark_built(b, (0, 0))
+    f = build_order.front(z, crew)
+    assert f["key"] == "make-iron-gear-wheel#1" and f["state"] == "next"
+    assert build_order.allows(z, crew, item="iron-gear-wheel")
+    assert z.slot_block("iron-gear-wheel").key == "make-iron-gear-wheel#1"

@@ -8015,7 +8015,7 @@ class Crew:
             if self.makes(item) or build_order.allows(z, self, item=item):
                 return None
             rows = {r["key"]: r for r in build_order.status(z, self)}
-            for st in build_order.plan_steps(build_order._kit(z)):
+            for st in build_order.steps_of(z):
                 if st["item"] == item and st["key"] in rows:
                     return f"step {rows[st['key']]['n']} ({st['key']})"
         except Exception:  # noqa: BLE001 - the order is an aid: never a reason for research to fail by itself

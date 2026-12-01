@@ -3,6 +3,7 @@ up. That means every slot block, the labs, the oil block, and the head inputs ma
 bricks).
 
     steps = build_order.plan_steps(kit)           # [{"key", "kind", "item", "era", "recipes", "needs"}], cached
+    steps = build_order.steps_of(z)               # this world's: plus the open segment's copies its blocks draw on
     rows = build_order.status(z, crew)            # each step with "state": built / next / waiting / later
     build_order.front(z, crew)                    # the first step not done, or None
     build_order.allows(z, crew, item=..., key=...)    # may the zones (not the deciders) put this up now?
@@ -190,6 +191,40 @@ def _makes(crew, item: str) -> bool:
         return False
 
 
+def steps_of(z) -> list[dict]:
+    """The order this world follows: plan_steps, plus the open segment's copies its own blocks draw on, each right
+    after the first copy of its item.
+    Why: the segment plans copies for its spare slots (growth copies, built only once their block runs flat out), and
+    the bus planner may feed a block from a copy. Run 20261201-132334: the green-science block's gears came on a
+    line only make-iron-gear-wheel#1 (a copy) fed. The copy was never in the order. Its block, make-iron-gear-wheel#0,
+    was backed up on its own line and never ran flat out. So the copy never went up, and green science made nothing
+    for 70 minutes."""
+    steps = plan_steps(_kit(z))
+    try:
+        segs = [z.segment(n) for n in z.live()]
+    except Exception:  # noqa: BLE001 - no segment to look at (a stub, a world not opened): the plan's order
+        return steps
+    out = list(steps)
+    for seg in segs:
+        blocks = [b for b in seg.blocks if b.ok]
+        drawn = {i for b in blocks if not b.growth for i in (b.spec.bus_in or {})}
+        for b in blocks:
+            if not b.growth or b.product not in drawn:
+                continue
+            first = next((i for i, s in enumerate(out) if s["item"] == b.product and s["kind"] == "block"
+                          and s["key"] != b.key), None)
+            if first is None:
+                continue
+            at = next((i for i, s in enumerate(out) if s["key"] == b.key), None)
+            if at is not None and at <= first + 1:
+                continue
+            if at is not None:
+                out.pop(at)
+            sib = out[first]
+            out.insert(first + 1, {**sib, "key": b.key, "copy": True})
+    return out
+
+
 def step_done(z, crew, st: dict, built: set | None = None) -> bool:
     built = _built_keys(z) if built is None else built
     if st["kind"] in ("block", "labs"):
@@ -213,7 +248,7 @@ def status(z, crew) -> list[dict]:
     built = _built_keys(z)
     unlocked = _unlocked(crew)
     rows, front_seen = [], False
-    for i, st in enumerate(plan_steps(_kit(z))):
+    for i, st in enumerate(steps_of(z)):
         row = {"n": i + 1, "key": st["key"], "item": st["item"], "era": st["era"]}
         if step_done(z, crew, st, built):
             row["state"] = "built"
@@ -235,7 +270,7 @@ def front(z, crew) -> dict | None:
     none)."""
     for row in status(z, crew):
         if row["state"] in ("next", "waiting"):
-            st = next(s for s in plan_steps(_kit(z)) if s["key"] == row["key"])
+            st = next(s for s in steps_of(z) if s["key"] == row["key"])
             return {**st, **row}
     return None
 
@@ -246,7 +281,7 @@ def allows(z, crew, item: str | None = None, key: str | None = None) -> bool:
     block, a growth copy). Otherwise only the front step, and only once its recipes are in."""
     if not has_order(z):
         return True
-    steps = plan_steps(_kit(z))
+    steps = steps_of(z)
     if key is not None:
         listed = [s for s in steps if s["key"] == key]
     elif item is not None:
