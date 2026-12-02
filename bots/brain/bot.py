@@ -155,6 +155,7 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
 
     saves_dir = Path(telemetry_dir) / "saves" if telemetry_dir else None
     stop_requested = False
+    stop_reason = None
     last_save_tick = world.now_tick()
 
     def save_point(kind: str) -> str | None:
@@ -347,6 +348,7 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
                 if asked == "stop":
                     if saved:
                         stop_requested = True
+                        stop_reason = "monitor"
                         log(f"[bot] stopping as asked: carry on later from save {saved}")
                         break
                     crew.foreman.note("stop asked, but the save failed: playing on")
@@ -362,6 +364,7 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
                 saved = save_point("budget")
                 if saved:
                     stop_requested = True
+                    stop_reason = "budget"
                     log(f"[bot] cost cap reached ({', '.join(spent)}): saved as {saved} and stopping; resume "
                         "with higher caps to carry on")
                     tel.event("budget_stop", spent=spent, save=saved)
@@ -702,7 +705,8 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
                      "fixer": fixer.name, "fixer_calls": fixer.calls, "fixer_cost_usd": round(fixer.cost_usd, 4),
                      "fixer_notes": crew.fix_notes,
                      "paused_goals": sum(1 for r in results if r.get("paused")),
-                     "stopped_for_resume": stop_requested}
+                     "stopped_for_resume": stop_requested,
+                     "stop_reason": stop_reason}
     return result
 
 

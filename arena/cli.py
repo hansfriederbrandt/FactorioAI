@@ -334,7 +334,10 @@ def cmd_local_run(args) -> None:
             if (result.get("bot") or {}).get("stopped_for_resume"):
                 print(f"stopped and saved. Carry on: arena local-run --resume {session.id} (or the Resume "
                       f"button on the monitor's Saves tab)", flush=True)
-                if args.monitor and url:              # the page stays up so it can start the resumed run
+                if (args.monitor and url
+                        and (result.get("bot") or {}).get("stop_reason") == "budget"):
+                    # Budget stops keep the monitor alive for resume. Explicit monitor stop exits the local-run
+                    # process so its finally block closes the arena session and Docker container gracefully.
                     print("the monitor stays up for that; Ctrl+C to quit", flush=True)
                     while True:
                         time.sleep(3600)

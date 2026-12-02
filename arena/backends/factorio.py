@@ -215,6 +215,21 @@ class FactorioBackend(Backend):
     def _docker_run(self, save_file: Path | None = None) -> None:
         """A fresh game from the scenario, or (save_file) the game a run saved earlier."""
         import shutil
+        # Remove stopped/orphaned containers for this same slot before rebinding its fixed ports.
+        # Running containers are left alone and will produce the normal occupied-port error.
+        listed = subprocess.run(
+            ["docker", "ps", "-a", "--format", "{{.Names}}\\t{{.Status}}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if listed.returncode == 0:
+            prefix = f"{self.cfg.container_prefix}-slot{self.slot}-"
+            for row in listed.stdout.splitlines():
+                name, _, status = row.partition("\t")
+                if name.startswith(prefix) and not status.lower().startswith(("up ", "restarting ")):
+                    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
         scenario = (self.root / self.cfg.scenario_dir).resolve()
         config = (self.root / self.cfg.server_config_dir).resolve()
         saves = self._saves_dir()

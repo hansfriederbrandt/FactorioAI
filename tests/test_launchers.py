@@ -518,6 +518,7 @@ def test_stop_all_stops_both_and_waits_for_bot(monkeypatch, force):
     monkeypatch.setattr(stop_bot, "main", lambda args: calls.append(("bot", args)) or 0)
     monkeypatch.setattr(stop_watchdog, "main", lambda args: calls.append(("watchdog", args)) or 0)
     monkeypatch.setattr(stop_bot, "_get_bot_processes", lambda: next(processes))
+    monkeypatch.setattr(stop_all, "_remove_arena_containers", lambda force=False: 0)
     monkeypatch.setattr(stop_all.time, "sleep", lambda _seconds: None)
 
     assert stop_all.main(["--force"] if force else []) == 0
@@ -531,6 +532,7 @@ def test_stop_all_reports_failure_and_attempts_both(monkeypatch, bot_result, wat
     monkeypatch.setattr(stop_bot, "main", lambda _args: calls.append("bot") or bot_result)
     monkeypatch.setattr(stop_watchdog, "main", lambda _args: calls.append("watchdog") or watchdog_result)
     monkeypatch.setattr(stop_bot, "_get_bot_processes", lambda: [])
+    monkeypatch.setattr(stop_all, "_remove_arena_containers", lambda force=False: 0)
 
     assert stop_all.main([]) == 1
     assert calls == ["bot", "watchdog"]
@@ -541,6 +543,7 @@ def test_stop_all_reports_bot_timeout(monkeypatch, capsys):
     monkeypatch.setattr(stop_bot, "main", lambda _args: 0)
     monkeypatch.setattr(stop_watchdog, "main", lambda _args: 0)
     monkeypatch.setattr(stop_bot, "_get_bot_processes", lambda: [{"ProcessId": 123}])
+    monkeypatch.setattr(stop_all, "_remove_arena_containers", lambda force=False: 0)
     monkeypatch.setattr(stop_all, "BOT_STOP_TIMEOUT_SECONDS", 0)
 
     assert stop_all.main([]) == 1
@@ -556,7 +559,48 @@ def test_stop_all_attempts_watchdog_when_bot_stop_raises(monkeypatch, capsys):
 
     monkeypatch.setattr(stop_bot, "main", fail)
     monkeypatch.setattr(stop_watchdog, "main", lambda _args: calls.append("watchdog") or 0)
+    monkeypatch.setattr(stop_all, "_remove_arena_containers", lambda force=False: 0)
 
     assert stop_all.main([]) == 1
     assert calls == ["watchdog"]
     assert "process lookup failed" in capsys.readouterr().err
+
+
+def test_stop_all_stops_containers_gracefully(monkeypatch):
+    calls = []
+    listings = iter(["freeplay-slot0-123456\n", ""])
+    monkeypatch.setattr(stop_all.shutil, "which", lambda name: "docker" if name == "docker" else None)
+
+    def run(args, **_kwargs):
+        calls.append(args)
+        if args[1:3] == ["ps", "-a"]:
+            return type("Result", (), {
+                "returncode": 0,
+                "stdout": next(listings),
+                "stderr": "",
+            })()
+        return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(stop_all.subprocess, "run", run)
+
+    assert stop_all._remove_arena_containers(force=False) == 0
+    assert any(call[:4] == ["docker", "stop", "--time", "30"] for call in calls)
+
+
+def test_stop_all_force_removes_containers(monkeypatch):
+    calls = []
+    monkeypatch.setattr(stop_all.shutil, "which", lambda name: "docker" if name == "docker" else None)
+    monkeypatch.setattr(
+        stop_all,
+        "_arena_container_names",
+        lambda: ["freeplay-slot0-123456"],
+    )
+
+    def run(args, **_kwargs):
+        calls.append(args)
+        return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(stop_all.subprocess, "run", run)
+
+    assert stop_all._remove_arena_containers(force=True) == 0
+    assert calls == [["docker", "rm", "-f", "freeplay-slot0-123456"]]
