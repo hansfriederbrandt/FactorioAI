@@ -42,6 +42,39 @@ def test_fixes_go_first_until_the_plan_has_waited_too_long():
     assert crew.plan_starved_since is None and plan == []                   # it ran: the clock stops
 
 
+def test_aged_lab_goal_gets_a_bounded_foundation_lease():
+    lab = {"do": "build", "module": "labs", "count": 4}
+    crew = _queues(urgent=[dict(FIX) for _ in range(3)])
+    plan = [dict(lab)]
+    crew.plan_starved_since = 80 * MIN
+    goal, source, _ = upkeep.next_goal(crew, plan, now=88 * MIN)
+    assert source == "aged" and goal["module"] == "labs"
+    assert goal["foundation"] is True
+    lease = crew.foundation_lease
+    assert lease["expires"] - lease["start"] <= upkeep.FOUNDATION_LEASE_MAX_MIN
+    lease_goal = goal
+    crew.plan_starved_since = 88 * MIN
+    plan = [dict(lease_goal)]
+    goal, source, _ = upkeep.next_goal(crew, plan, now=89 * MIN)
+    assert source == "aged" and goal["module"] == "labs"
+
+
+def test_foundation_lease_expires_and_repeated_failure_clears_it():
+    lab = {"do": "build", "module": "labs", "count": 4}
+    crew = _queues()
+    crew.foundation_lease = {"key": upkeep.foundation_goal_key(lab),
+                             "start": 88.0,
+                             "expires": 108.0}
+    crew.current = {"goal": lab, "tick": 88 * MIN, "urgent": False, "aged": True}
+    crew._minute = lambda: 107.0
+    assert not upkeep.may_interrupt(crew, ["fuel-site-12"])
+    crew._minute = lambda: 108.0
+    assert upkeep.may_interrupt(crew, ["fuel-site-12"])
+    upkeep.start_foundation_lease(crew, lab, 109 * MIN)
+    upkeep.clear_foundation_lease(crew, lab)
+    assert getattr(crew, "foundation_lease", None) is None
+
+
 def test_only_quick_fuel_fixes_still_go_before_an_aged_goal_and_waits_are_skipped():
     crew = _queues(urgent=[dict(FIX), dict(FEED)])
     plan = [{"do": "wait", "seconds": 300}, GREEN]

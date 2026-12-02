@@ -480,7 +480,12 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
             if goal == resume:
                 resume = None
             t0 = world.now_tick()
-            crew.current = {"goal": goal, "tick": t0, "urgent": urgent, **({"aged": True} if aged else {})}
+            foundation = bool(upkeep.is_foundation_goal(goal))
+            lease = getattr(crew, "foundation_lease", None) if aged and foundation else None
+            crew.current = {"goal": goal, "tick": t0, "urgent": urgent,
+                            **({"aged": True} if aged else {}),
+                            **({"foundation": True} if foundation else {}),
+                            **({"lease_until": lease.get("expires")} if isinstance(lease, dict) else {})}
             world.last_progress_tick = t0               # the stall guard counts from the start of this goal
             paused = False
             tel.set(current_goal={"goal": goal, "text": _short(goal), "since_minute": round(t0 / 3600, 1),
@@ -527,6 +532,8 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
                 log(traceback.format_exc())
             finally:
                 crew.current = None
+                if foundation and not paused:
+                    upkeep.clear_foundation_lease(crew, goal)
                 if crew.preempt_for == t0:              # a pause asked for this goal never came: it ended first
                     crew.clear_pause()
             world.enter("record")

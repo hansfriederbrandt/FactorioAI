@@ -41,7 +41,7 @@ from collections import Counter
 from typing import Any
 
 from .assess import GOAL_DOS, _short, flows
-from .upkeep import PLAN_STARVE_MIN, plan_waited_min
+from .upkeep import PLAN_STARVE_MIN, plan_waited_min, foundation_goal_key, foundation_lease_active
 
 ORDER_MAX = 3                  # orders per look: 8 at once locked everyone else out for 25+ minutes while the
                                # rule floor's coal feeds waited behind them (run 20261120-084046)
@@ -1127,8 +1127,11 @@ def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> l
         changed.append("doctrine rewritten")
     if d.get("guidance") is not None:
         crew.overseer_guidance = {"minute": round(now / 3600, 1), "text": str(d["guidance"])[:1200]}
-    protected = bool(crew.current and crew.current.get("aged")
-                     and (now - crew.current.get("tick", now)) / 3600 < PROTECT_MAX_MIN)
+    lease = foundation_lease_active(crew, now / 3600)
+    leased_goal = lease is not None and crew.current and \
+        bool(crew.current.get("goal")) and foundation_goal_key(crew.current["goal"]) == lease.get("key")
+    protected = bool(leased_goal or (crew.current and crew.current.get("aged")
+                     and (now - crew.current.get("tick", now)) / 3600 < PROTECT_MAX_MIN))
     if protected and (d.get("interrupt") or d.get("drop_current")):
         # frontier aging (upkeep.next_goal): the plan waited PLAN_STARVE_MIN for this goal; a pause would send it
         # back to the end of the line (run 20261120-180703: paused at minute 83, never run again). Stall and

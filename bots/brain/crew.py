@@ -8382,6 +8382,7 @@ class Crew:
     # (the labs had red packs and no green), each time until its budget ran out. Research that has not moved for
     # this long while the foreman fed the labs will not move by waiting: the goal fails and says which packs.
     RESEARCH_STALL_MIN = 3.0
+    RESEARCH_CLOSEOUT_BUFFER_MIN = 2.0
 
     def _wait_research(self, tech: str, path: list[str], defer: bool = True) -> str:
         secs = sum(self.kn.research_seconds(t, self.base.count("labs")) for t in path)
@@ -8400,6 +8401,12 @@ class Crew:
             if tech in self.kn.researched:
                 return f"researched {tech}"
             rs = self.w.research or {}
+            chain_ok, missing_stage = self._red_science_chain_status()
+            if chain_ok is False:
+                raise BuildError(
+                    f"science chain has no sustained output: missing {missing_stage}; "
+                    "dependent research abandoned; production work remains"
+                )
             now_mark = (rs.get("current"), round(float(rs.get("progress") or 0), 4),
                         sum(1 for t in path if t in self.kn.researched))
             if now_mark != mark:
@@ -8409,6 +8416,9 @@ class Crew:
                     topped.add(rs.get("current"))      # once per tech: the foreman crafts the few that are left
                     since = self._minute()
                     continue
+                pack_ok, pack_stage = self._remaining_pack_chain_status(path, rs)
+                if pack_ok is False:
+                    raise BuildError(f"the remaining pack chain cannot be completed: {pack_stage}")
                 raise BuildError(self._research_stalled(tech, rs, self._minute() - since))
             if rs.get("current") and rs.get("current") != first[1]:
                 # the next tech of the path is on now: the pace is judged from here (run 20261125-214645: the
@@ -8416,12 +8426,100 @@ class Crew:
                 # goal waited out its budget twice)
                 first = (self._minute(), rs.get("current"), float(rs.get("progress") or 0))
             eta = self._research_eta(path, rs, first)
+            remaining_budget = float(getattr(self.w, "minutes_left", 0) or 0) - self.RESEARCH_CLOSEOUT_BUFFER_MIN
+            chain_eta = self._science_chain_build_eta()
+            if eta is not None and eta + chain_eta > remaining_budget:
+                raise BuildError(
+                    f"research ETA exceeds remaining budget: {eta + chain_eta:.1f} game minutes required, "
+                    f"{remaining_budget:.1f} game minutes available"
+                )
             if defer and eta is not None and eta > self.RESEARCH_DEFER_MIN:
                 raise BuildError(f"research for {tech} needs about {eta:.0f} more game minutes at this pace: the "
                                  "crew does other work meanwhile (the research goes on); build this once "
                                  f"{tech} is researched")
+            cur = rs.get("current")
+            progress = float(rs.get("progress") or 0)
+            remaining_techs = [t for t in path if t not in self.kn.researched and t != cur]
+            if cur and progress >= 1.0 and remaining_techs:
+                raise BuildError(
+                    f"the remaining pack chain cannot be completed: {cur} reached 100%, "
+                    f"but dependent technology remains: {', '.join(remaining_techs)}"
+                )
             time.sleep(2)
-        raise BuildError(f"research {tech} did not finish in time")
+        raise BuildError(
+            f"research ETA exceeds remaining budget: {tech} did not finish before the closeout window"
+        )
+
+    def _red_science_chain_status(self) -> tuple[bool | None, str]:
+        """Measure whether red science reaches labs at a sustained rate.
+
+        Returns None for an unmeasured fixture or an unknown stage, and false only when the live statistics
+        explicitly report a missing or underfed red-science chain.
+        """
+        stats = getattr(self.w, "stats", None) or {}
+        items = stats.get("items") if isinstance(stats, dict) else None
+        if not isinstance(items, dict) or not items:
+            return None, "unmeasured"
+
+        def rate(name: str, field: str) -> float:
+            row = items.get(name) or {}
+            return float(row.get(field) or 0)
+
+        copper_made = rate("copper-plate", "made_per_min")
+        gear_made = rate("iron-gear-wheel", "made_per_min")
+        red_made = rate("automation-science-pack", "made_per_min")
+        red_used = rate("automation-science-pack", "used_per_min")
+
+        if "copper-plate" in items and copper_made <= 0:
+            return False, "copper input"
+        if "iron-gear-wheel" in items and gear_made <= 0:
+            return False, "gear input"
+        if "automation-science-pack" in items and red_made <= 0:
+            return False, "red-science factory"
+        if red_made > 0 and red_used > 0 and red_made < 0.9 * red_used:
+            return False, "lab feeding"
+        if red_made > 0 and red_used <= 0:
+            labs = self.base.count("labs") if hasattr(self.base, "count") else 0
+            if labs > 0:
+                return False, "lab feeding"
+        if red_made > 0:
+            return True, "sustained"
+        return None, "unmeasured"
+
+    def _science_chain_build_eta(self) -> float:
+        chain_ok, _ = self._red_science_chain_status()
+        if chain_ok is True:
+            return 0.0
+        if chain_ok is False:
+            return 5.0
+        return 0.0
+
+    def _remaining_pack_chain_status(self, path: list[str], rs: dict) -> tuple[bool | None, str]:
+        stats = getattr(self.w, "stats", None) or {}
+        items = stats.get("items") if isinstance(stats, dict) else None
+        if not isinstance(items, dict):
+            return None, "unmeasured"
+        needed: dict[str, int] = {}
+        cur = rs.get("current")
+        techs = list(path)
+        if cur and cur not in techs:
+            techs = [cur] + techs
+        for name in techs:
+            if name in self.kn.researched:
+                continue
+            tech = self.kn.techs.get(name) or {}
+            for ingredient in tech.get("unit_ingredients") or []:
+                pack = ingredient["name"]
+                needed[pack] = needed.get(pack, 0) + int(ingredient.get("amount") or 1)
+        for pack in needed:
+            row = items.get(pack)
+            if not row:
+                continue
+            made = float(row.get("made_per_min") or 0)
+            used = float(row.get("used_per_min") or 0)
+            if used > 0 and made < 0.9 * used:
+                return False, f"{pack} production is below lab consumption"
+        return None, "unmeasured"
 
     # Run 20261124-120854: "build pumpjack" waited 16 game minutes on oil-gathering creeping from 0 to 53% and was
     # dropped over budget, while science links and copper belts waited for the crew. Research that moves but

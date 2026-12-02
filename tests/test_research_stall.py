@@ -64,3 +64,46 @@ def test_research_that_moves_but_is_far_off_lets_the_crew_go(monkeypatch):
     with pytest.raises(BuildError) as e:
         crew._wait_research("fluid-handling", ["fluid-handling"])
     assert "more game minutes" in str(e.value) and clock["m"] - 100.0 < 5
+
+
+def test_research_abandons_dependent_wait_without_sustained_red_science(monkeypatch):
+    monkeypatch.setattr("brain.crew.time.sleep", lambda s: None)
+    crew, _ = _crew([0.36] * 100)
+    crew.w.stats = {"items": {
+        "copper-plate": {"made_per_min": 2.0, "used_per_min": 1.0},
+        "iron-gear-wheel": {"made_per_min": 1.0, "used_per_min": 1.0},
+        "automation-science-pack": {"made_per_min": 0.0, "used_per_min": 0.5},
+    }}
+    with pytest.raises(BuildError) as e:
+        crew._wait_research("logistics", ["logistics"])
+    msg = str(e.value)
+    assert "science chain has no sustained output" in msg
+    assert "red-science factory" in msg
+    assert "dependent research abandoned" in msg
+
+
+def test_research_eta_is_bound_by_remaining_budget(monkeypatch):
+    monkeypatch.setattr("brain.crew.time.sleep", lambda s: None)
+    crew, _ = _crew([0.36 + 0.01 * k for k in range(40)])
+    crew.w.minutes_left = 2.0
+    crew.w.stats = {"items": {"automation-science-pack": {"made_per_min": 1.0, "used_per_min": 1.0}}}
+    with pytest.raises(BuildError) as e:
+        crew._wait_research("fluid-handling", ["fluid-handling"])
+    assert "research ETA exceeds remaining budget" in str(e.value)
+
+
+def test_research_stops_when_current_reaches_complete_but_dependent_tech_remains(monkeypatch):
+    monkeypatch.setattr("brain.crew.time.sleep", lambda s: None)
+    crew, _ = _crew([1.0] * 100)
+    crew.kn.techs["oil-processing"] = {"unit_ingredients": [
+        {"name": "automation-science-pack", "amount": 1},
+        {"name": "logistic-science-pack", "amount": 1},
+    ]}
+    crew.w.stats = {"items": {
+        "automation-science-pack": {"made_per_min": 1.0, "used_per_min": 1.0},
+    }}
+    with pytest.raises(BuildError) as e:
+        crew._wait_research("oil-processing", ["fluid-handling", "oil-processing"])
+    msg = str(e.value)
+    assert "remaining pack chain cannot be completed" in msg
+    assert "100%" in msg

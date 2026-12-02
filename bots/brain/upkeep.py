@@ -36,6 +36,7 @@ NEUTRAL_KINDS = {"poles", "storage"}           # nothing to sustain
 PLAN_STARVE_MIN = 8.0          # progress first: upkeep gets a few minutes, then the plan goes (was 20)
 OVERSEER_HOLD_MIN = 30.0       # the overseer's orders hold the plan back this long before aging lets it through
 AGED_PROTECT_MAX_MIN = 20.0    # an aged goal is safe from site-level pauses this long only (overseer.PROTECT_MAX_MIN)
+FOUNDATION_LEASE_MAX_MIN = 20.0
 QUICK_FIX_DOS = ("feed", "connect")          # rule-floor fuel/power fixes (seconds each): still before an aged goal
 NO_RESET_DOS = ("wait", "research")            # plan goals that take no crew time: they do not end the wait
 # plan goals of a minute or less: they neither end the wait nor take an aged turn (run 20261125-214645: 5 of 11
@@ -632,6 +633,66 @@ def pin_red_science(goals: list[dict]) -> dict | None:
     return None
 
 
+def foundation_goal_key(goal: dict | None) -> str:
+    if not isinstance(goal, dict):
+        return ""
+    return json.dumps({k: v for k, v in goal.items()
+                       if k not in ("reflex", "lease", "foundation", "is_foundation")},
+                      sort_keys=True, default=str)
+
+
+def is_foundation_goal(goal: dict | None) -> bool:
+    """Foundation status is explicit where possible; known roadmap prerequisites may also be classified."""
+    if not isinstance(goal, dict):
+        return False
+    if goal.get("foundation") is True or goal.get("is_foundation") is True:
+        return True
+    if goal.get("do") == "build" and goal.get("module") in ("labs", "steam_power", "research_station"):
+        return True
+    return is_red_science_frontier(goal)
+
+
+def start_foundation_lease(crew, goal: dict, now_tick: float) -> dict:
+    start = now_tick / 3600
+    lease = {
+        "key": foundation_goal_key(goal),
+        "start": start,
+        "expires": start + FOUNDATION_LEASE_MAX_MIN,
+    }
+    crew.foundation_lease = lease
+    goal["foundation"] = True
+    return lease
+
+
+def foundation_lease_active(crew, now_minute: float | None = None) -> dict | None:
+    lease = getattr(crew, "foundation_lease", None)
+    if not isinstance(lease, dict):
+        return None
+    if now_minute is None:
+        try:
+            now_minute = float(crew._minute())
+        except Exception:  # noqa: BLE001 - stub crews without a clock
+            now_minute = 0.0
+    try:
+        start = float(lease.get("start", now_minute))
+        expires = float(lease.get("expires", start + FOUNDATION_LEASE_MAX_MIN))
+    except (TypeError, ValueError):
+        return None
+    if start <= now_minute < expires:
+        return lease
+    crew.foundation_lease = None
+    return None
+
+
+def clear_foundation_lease(crew, goal: dict | None = None) -> None:
+    if goal is None:
+        crew.foundation_lease = None
+        return
+    lease = getattr(crew, "foundation_lease", None)
+    if isinstance(lease, dict) and foundation_goal_key(goal) == lease.get("key"):
+        crew.foundation_lease = None
+
+
 def may_interrupt(crew, alert_keys) -> bool:
     """May the goal in hand be paused for these alerts? Base-wide trouble: yes. A frontier goal: no (site
     problems wait for it; their fixes run right after it). Anything else: at most once every
@@ -641,8 +702,13 @@ def may_interrupt(crew, alert_keys) -> bool:
         return True
     if any(str(k).startswith(BASE_WIDE) for k in alert_keys):
         return True
-    # an aged goal's protection lapses after AGED_PROTECT_MAX_MIN, as the overseer's does (PROTECT_MAX_MIN); past
-    # it the goal is paused like any other (and Crew._hard_capped ends it at GOAL_HARD_CAP_MIN whatever happens)
+    # Foundation goals selected by aging have an explicit, bounded lease. The lease is independent of run time
+    # and is never shortened near the external runtime limit.
+    lease = foundation_lease_active(crew)
+    if lease is not None:
+        leased_key = lease.get("key")
+        if leased_key and foundation_goal_key(cur.get("goal")) == leased_key:
+            return False
     aged = bool(cur.get("aged"))
     if aged and cur.get("tick") is not None:
         try:
@@ -679,6 +745,28 @@ def next_goal(crew, goals: list[dict], now: float) -> tuple[dict, str, float]:
     # Red science is the first production frontier. Pin it ahead of close-out and later-plan work once it
     # reaches the plan, while urgent coal/power/lab fixes still run first.
     red = pin_red_science(goals)
+    lease = foundation_lease_active(crew, now / 3600)
+    if lease is not None:
+        leased_key = lease.get("key")
+        leased_index = next((i for i, goal in enumerate(goals)
+                             if foundation_goal_key(goal) == leased_key), None)
+        if leased_index is not None:
+            urgent_before_lease = next((i for i, goal in enumerate(getattr(crew, "urgent", []))
+                                        if str(goal.get("reflex", "")).startswith("rules:")
+                                        and (goal.get("do") in QUICK_FIX_DOS
+                                             or any(str(goal.get("key") or "").startswith(prefix)
+                                                    for prefix in BASE_WIDE)
+                                              or any(prefix in str(goal.get("reflex", ""))
+                                                     for prefix in BASE_WIDE))),
+                                       None)
+            if urgent_before_lease is not None:
+                return crew.urgent.pop(urgent_before_lease), "urgent", waited
+            if not getattr(crew, "urgent", []):
+                goal = goals.pop(leased_index)
+                return goal, "aged", waited
+            # A normal fixer or overseer fix queues behind the leased foundation goal.
+            goal = goals.pop(leased_index)
+            return goal, "aged", waited
     if crew.urgent or crew.closeout_queue:
         if real and getattr(crew, "plan_starved_since", None) is None:
             crew.plan_starved_since = now
@@ -692,9 +780,20 @@ def next_goal(crew, goals: list[dict], now: float) -> tuple[dict, str, float]:
                           and g.get("do") in QUICK_FIX_DOS), None)
             if quick is not None:
                 return crew.urgent.pop(quick), "urgent", waited
-            if red is not None:
+            foundation = next((goal for goal in goals if is_foundation_goal(goal)), red)
+            if foundation is not None:
                 crew.plan_starved_since = None
-                return goals.pop(0), "aged", waited
+                if foundation is not red:
+                    i = next(i for i, goal in enumerate(goals) if goal is foundation)
+                    goals.insert(0, goals.pop(i))
+                else:
+                    i = next((i for i, goal in enumerate(goals) if goal is red), 0)
+                    if i:
+                        goals.insert(0, goals.pop(i))
+                goal = goals.pop(0)
+                if is_foundation_goal(goal):
+                    start_foundation_lease(crew, goal, now)
+                return goal, "aged", waited
             while goals[0].get("do") == "wait":
                 goals.pop(0)
             # research passes through (no crew time); feeds, removes and links never take the aged turn
