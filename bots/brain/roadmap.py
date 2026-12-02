@@ -284,6 +284,9 @@ def roadmap(crew) -> dict:
         return milestone_rate(crew, pack) or default
 
     stages = [
+        st("Bootstrap resources automated",
+           "bootstrap-resources" in (getattr(crew.w, "milestones", None) or {}),
+           "coal, iron, copper and stone at 5/min"),
         st("Power and labs", base.of("steam_power") and base.of("labs"),
            f"{power['stations']} steam stations, {labs} labs"),
         st("Red science automated", automated(crew, "automation-science-pack", auto("automation-science-pack", 5)),
@@ -313,6 +316,7 @@ def roadmap(crew) -> dict:
             pack = next((p for p, c in PACK_COLOUR.items() if s["name"].startswith(c)), None)
             if pack and automated_milestone(crew, pack):
                 s["milestone"] = automated_milestone(crew, pack)
+    stages[0]["milestone"] = "bootstrap-resources"
     now = next((i for i, s in enumerate(stages) if not s["done"]), None)
     for i, s in enumerate(stages):
         s["status"] = "done" if s["done"] else "now" if i == now else "todo"
@@ -404,6 +408,19 @@ def next_step(crew, science: dict, power: dict, path: list[str]) -> dict | None:
     """The rocket book: the one goal that moves the earliest unfinished part of the road (None: let it run)."""
     kn, base = crew.kn, crew.base
     researched = kn.researched
+    reached = getattr(crew.w, "milestones", None) or {}
+    bootstrap = any(m.get("id") == "bootstrap-resources" for m in getattr(crew, "milestone_ladder", None) or [])
+    if bootstrap and "bootstrap-resources" not in reached:
+        items = (getattr(crew.w, "stats", None) or {}).get("items") or {}
+        from .supply import supply_goal
+        for item in ("coal", "stone", "iron-plate", "copper-plate"):
+            row = items.get(item) or {}
+            made = float(row.get("made_per_min") or 0)
+            if made >= 5:
+                continue
+            goal = supply_goal(crew, item, max(5.0 - made, 1.0), headroom=1.1)
+            if goal is not None:
+                return goal
     if not base.of("steam_power"):
         return {"do": "build", "module": "steam_power", "engines": 1}
     # power before anything else: every machine stalls on a short network, so it is fixed ahead of building

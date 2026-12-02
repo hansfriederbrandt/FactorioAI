@@ -346,10 +346,12 @@ def test_roadmap_stages_get_the_game_minute_they_were_first_cleared():
 
 def test_the_overlay_races_the_best_earlier_run():
     from arena.monitor import personal_best, stage_splits
-    live = {"stage_minutes": {"Power and labs": 15.0}, "milestones": {"red-auto": 3600 * 50, "oil": 3600 * 60},
+    live = {"stage_minutes": {"Bootstrap resources automated": 8.0, "Power and labs": 15.0},
+            "milestones": {"bootstrap-resources": 3600 * 8, "red-auto": 3600 * 50, "oil": 3600 * 60},
             "roadmap": {"stages": [{"name": "Green science automated", "done": True, "done_minute": 99.0}]}}
     sp = stage_splits(live)
-    assert sp == {"Power and labs": 15.0, "Red science automated": 50.0, "Green science automated": 99.0}  # no oil
+    assert sp == {"Bootstrap resources automated": 8.0, "Power and labs": 15.0,
+                  "Red science automated": 50.0, "Green science automated": 99.0}  # no oil
     pb = personal_best([("a", {"Power and labs": 12.0}),
                         ("b", {"Power and labs": 20.0, "Red science automated": 70.0}),
                         ("c", {"Power and labs": 18.0, "Red science automated": 60.0}), ("d", {})])

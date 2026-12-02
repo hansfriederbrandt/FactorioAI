@@ -349,7 +349,8 @@ class ScriptedStrategist:
     tokens = {"prompt": 0, "cached": 0, "completion": 0}
 
     def __init__(self):
-        self.doctrine = ("Opening: a coal mine first, then burner mines on iron, stone and copper; steam power; labs; research "
+        self.doctrine = ("Opening: coal, stone and iron/copper first; coal and stone go to chests, iron/copper ore goes to furnaces; "
+                         "reach 5/min of each bootstrap resource, then steam power and labs; research "
                          "automation and electric mining; an automated red science factory; green science "
                          "research; an automated green science factory; steel; a pumpjack for oil processing. "
                          "Then the rocket book: electric mines for plates, power ahead of demand, 12 labs, workshops for "

@@ -39,6 +39,8 @@ score:
   bonus_horizon_ticks: 864000   # the early bonus counts down over the first four hours, not 30 days
   end_when_complete: true
   milestones:
+    - {id: bootstrap-resources, name: "Coal, iron, copper and stone at 5/min, automated", points: 10,
+       item: coal, also: [iron-plate, copper-plate, stone], per_minute: 5, window: 5}
     - {id: steam-power, name: "Steam power researched", points: 10, tech: steam-power}
     - {id: electronics, name: "Electronics researched", points: 10, tech: electronics}
     - {id: power-on, name: "A steam engine making power", points: 20, working: steam-engine}

@@ -356,6 +356,7 @@ local function setup(args)
   storage.milestones = args.milestones or {}
   storage.reached = {}
   storage.hand_made = {}      -- crafted by hand: never counts as automated production
+  storage.hand_mined = {}     -- mined by hand: never counts as automated production
   storage.mined = {}          -- hand-mined, by resource entity name
   storage.snaps = {}          -- production snapshots every SNAPSHOT_EVERY ticks (rates, milestones)
   storage.setup_done = true
@@ -1020,6 +1021,7 @@ function A.mine(a)
   local rname = r.name                       -- read before a mined-out tile is destroyed
   if r.amount <= got then r.destroy() else r.amount = r.amount - got end
   stats().on_flow(product, got)
+  storage.hand_mined[product] = (storage.hand_mined[product] or 0) + got
   storage.mined[rname] = (storage.mined[rname] or 0) + got
   return ok({ mined = { [product] = got }, ticks = ticks }, ticks)
 end
@@ -1183,7 +1185,8 @@ local function take_snapshot()
   local st, fst = stats(), fluid_stats()
   local snaps = storage.snaps
   snaps[#snaps + 1] = { tick = game.tick, made = copy(st.input_counts), used = copy(st.output_counts),
-                        hand = copy(storage.hand_made), fmade = copy(fst.input_counts), fused = copy(fst.output_counts) }
+                        hand = copy(storage.hand_made), mined = copy(storage.hand_mined),
+                        fmade = copy(fst.input_counts), fused = copy(fst.output_counts) }
   if #snaps > SNAPSHOT_KEEP then table.remove(snaps, 1) end
 end
 
@@ -1210,7 +1213,9 @@ local function rate(name, minutes, automated, fluid)
     now_made, old_made = stats().get_input_count(name), old.made[name] or 0
     if automated then
       now_made = now_made - (storage.hand_made[name] or 0)
+      now_made = now_made - (storage.hand_mined[name] or 0)
       old_made = old_made - (old.hand[name] or 0)
+      old_made = old_made - ((old.mined or {})[name] or 0)
     end
   end
   return (now_made - old_made) / span, span
@@ -1218,12 +1223,13 @@ end
 
 local function round1(v) return math.floor(v * 10 + 0.5) / 10 end
 
-local function flows(st, hand, snap, span, key_made, key_used, filter)
+local function flows(st, hand, mined, snap, span, key_made, key_used, filter)
   local out = {}
   local function row(name)
     local made, used = st.get_input_count(name), st.get_output_count(name)
     local r = { made = made, used = used }
     if hand and hand[name] then r.hand_made = hand[name] end
+    if mined and mined[name] then r.hand_mined = mined[name] end
     if snap and span > 0 then
       r.made_per_min = round1((made - (snap[key_made][name] or 0)) / span)
       r.used_per_min = round1((used - (snap[key_used][name] or 0)) / span)
@@ -1288,8 +1294,8 @@ function A.stats(a)
   if a.items then filter = {}; for _, n in pairs(a.items) do filter[n] = true end end
   local snap, span = snapshot_ago(a.minutes or 5)
   local out = { tick = game.tick, window_minutes = math.floor(span * 100 + 0.5) / 100,
-                items = flows(stats(), storage.hand_made, snap, span, "made", "used", filter),
-                fluids = flows(fluid_stats(), nil, snap, span, "fmade", "fused", filter),
+                items = flows(stats(), storage.hand_made, storage.hand_mined, snap, span, "made", "used", filter),
+                fluids = flows(fluid_stats(), nil, nil, snap, span, "fmade", "fused", filter),
                 milestones = storage.reached }
   if storage.tech == "real" then
     out.research = research_state()
@@ -1428,7 +1434,10 @@ local function milestone_met(m)
   end
   if m.item and m.produced then
     local made = (m.fluid and fluid_stats() or stats()).get_input_count(m.item)
-    if m.automated and not m.fluid then made = made - (storage.hand_made[m.item] or 0) end
+    if m.automated and not m.fluid then
+      made = made - (storage.hand_made[m.item] or 0)
+      made = made - (storage.hand_mined[m.item] or 0)
+    end
     return made >= m.produced
   end
   return false

@@ -39,6 +39,19 @@ def test_a_rate_milestone_can_ask_several_items_at_once():
         config.Milestone(id="x", name="x", points=1, item="iron-plate", produced=10, also=["copper-plate"])
 
 
+def test_the_bootstrap_resource_milestone_is_first_in_freeplay_ladders():
+    import yaml
+    from pathlib import Path
+    for name in ("freeplay-green.yaml", "freeplay-open.yaml"):
+        raw = yaml.safe_load((Path(__file__).parent.parent / "config/tasks" / name).read_text(encoding="utf-8"))
+        task = config.Task.model_validate(raw)
+        m = task.score.milestones[0]
+        assert m.id == "bootstrap-resources"
+        assert m.item == "coal"
+        assert m.also == ["iron-plate", "copper-plate", "stone"]
+        assert m.per_minute == 5 and m.window == 5 and m.automated
+
+
 def test_resuming_a_save_runs_the_current_server_script(tmp_path):
     save = tmp_path / "m1.zip"
     with zipfile.ZipFile(save, "w") as z:
@@ -158,6 +171,8 @@ def test_purge_turns_the_leak_away_and_cleans_the_belts_upstream_first():
 
 # ------------------------------------------------------------------ rate targets (scoring in line with the run)
 LADDER = [
+    {"id": "bootstrap-resources", "item": "coal",
+     "also": ["iron-plate", "copper-plate", "stone"], "per_minute": 5},
     {"id": "red-auto", "item": "automation-science-pack", "per_minute": 5},
     {"id": "green-auto", "item": "logistic-science-pack", "per_minute": 10},
     {"id": "steel", "tech": "steel-processing"},
@@ -178,9 +193,10 @@ def test_targets_step_up_with_the_ladder():
     early = roadmap.rate_targets(_rate_crew([]))
     assert early["automation-science-pack"] == 15 and early["logistic-science-pack"] == 15   # the road's rates
     assert "plastic-bar" not in early
-    now = roadmap.rate_targets(_rate_crew(["red-auto", "green-auto", "steel"]))
+    now = roadmap.rate_targets(_rate_crew(["bootstrap-resources", "red-auto", "green-auto", "steel"]))
     assert now["automation-science-pack"] == now["logistic-science-pack"] == 34.5            # 30/min each next
-    later = roadmap.rate_targets(_rate_crew(["red-auto", "green-auto", "steel", "science-30", "oil", "plastics"]))
+    later = roadmap.rate_targets(_rate_crew(["bootstrap-resources", "red-auto", "green-auto", "steel",
+                                             "science-30", "oil", "plastics"]))
     assert later["plastic-bar"] == 34.5 and later["chemical-science-pack"] == 11.5
     assert later["production-science-pack"] == 11.5 > roadmap.SCIENCE_RATE["production-science-pack"]
     assert roadmap.milestone_rate(_rate_crew([]), "logistic-science-pack") == 10             # the stage's rate

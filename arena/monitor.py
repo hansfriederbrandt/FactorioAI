@@ -244,10 +244,10 @@ def _short_action(a: dict) -> str:
 # The road to the rocket (bots/brain/roadmap.py), in order, and the task milestone that means the same thing: a run
 # from before the bot stamped its stages borrows that milestone's time. "oil" is left out on purpose: it fires when
 # crude is first pumped, long before the stage (pumpjacks and a refinery) is done.
-STAGE_ORDER = ["Power and labs", "Red science automated", "Green science automated", "Workshop floor and electric mines",
+STAGE_ORDER = ["Bootstrap resources automated", "Power and labs", "Red science automated", "Green science automated", "Workshop floor and electric mines",
                "Oil: pumpjacks and a refinery", "Blue science automated", "Purple science automated",
                "Yellow science automated", "Rocket silo researched", "Silo built", "Rocket parts", "Rocket launched"]
-STAGE_MILESTONE = {"Power and labs": "power-on", "Red science automated": "red-auto",
+STAGE_MILESTONE = {"Bootstrap resources automated": "bootstrap-resources", "Power and labs": "power-on", "Red science automated": "red-auto",
                    "Green science automated": "green-auto", "Blue science automated": "blue-auto",
                    "Purple science automated": "purple-auto", "Yellow science automated": "yellow-auto",
                    "Rocket silo researched": "silo", "Rocket launched": "rocket"}

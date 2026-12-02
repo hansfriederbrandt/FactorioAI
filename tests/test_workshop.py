@@ -158,7 +158,8 @@ def test_roadmap_points_at_the_next_science_factory():
     crew.base.add(Site("labs", {"count": 12}, (10, 0)))
     crew.base.add(Site("factory", {"item": "automation-science-pack", "per_minute": 6}, (20, 0)))
     rm = roadmap(crew)
-    assert rm["stages"][0]["status"] == "done" and rm["research"]["techs_left"] > 30
+    assert rm["stages"][0]["name"] == "Bootstrap resources automated"
+    assert rm["stages"][1]["status"] == "done" and rm["research"]["techs_left"] > 30
     assert rm["next_step"] == {"do": "build", "module": "factory", "item": "automation-science-pack",
                                "per_minute": 9.0}          # belts, not a courier-fed workshop
 
