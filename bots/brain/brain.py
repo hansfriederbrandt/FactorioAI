@@ -375,7 +375,7 @@ class ScriptedStrategist:
         return sum(float(s.get("per_minute", 0)) for s in rep["base"] if s["kind"] == "factory" and s.get("item") == item)
 
     @staticmethod
-    def _measured_burner_plate_goal(rep: dict, plate: str) -> dict:
+    def _measured_burner_plate_goal(rep: dict, plate: str) -> dict | None:
         """Size an opening plate mine from the live gap, symmetrically for iron and copper."""
         ore = {"iron-plate": "iron-ore", "copper-plate": "copper-ore"}[plate]
         existing = ScriptedStrategist._count(rep, "burner_mine", resource=ore)
@@ -392,13 +392,88 @@ class ScriptedStrategist:
             if isinstance(plate_status, dict):
                 made = float(plate_status.get("made_per_min") or made)
                 used = float(plate_status.get("used_per_min") or used)
-        gap = max(0.0, used - made)
+        deficit = max(5.0 - made, used - made, 0.0)
+        if deficit <= 0.0:
+            return None
         startup_reserve = 12.0
-        target = gap + startup_reserve
-        desired = min(10, max(2, existing + math.ceil(target)))
-        count = min(8, max(2, desired - existing))
+        count = max(1, math.ceil((deficit * 1.3 + startup_reserve) / 15.0))
+        count = min(8, count, max(0, 10 - existing))
+        if count <= 0:
+            return None
         return {"do": "build", "module": "burner_mine", "resource": ore, "count": count,
                 "reflex": f"plate-supply:{plate}"}
+
+    @staticmethod
+    def _bootstrap_resource_goal(rep: dict) -> dict | None:
+        """Keep measured bootstrap deficits ahead of unrelated opening goals."""
+        production = rep.get("production_per_min") or {}
+        base_status = rep.get("base_status") or {}
+        item_status = base_status.get("items") if isinstance(base_status, dict) else {}
+
+        def available(item: str) -> bool:
+            if item in production:
+                return True
+            return isinstance(item_status, dict) and item in item_status
+
+        def rate(item: str) -> tuple[float, float]:
+            made = used = 0.0
+            row = production.get(item)
+            if isinstance(row, dict):
+                made = float(row.get("made") or row.get("made_per_min") or 0)
+                used = float(row.get("used") or row.get("used_per_min") or 0)
+            elif isinstance(row, (int, float)):
+                made = float(row)
+            if isinstance(item_status, dict):
+                status = item_status.get(item) or {}
+                if isinstance(status, dict):
+                    made = float(status.get("made_per_min") or made)
+                    used = float(status.get("used_per_min") or used)
+            return made, used
+
+        if available("copper-plate"):
+            made, used = rate("copper-plate")
+            if max(5.0 - made, used - made, 0.0) > 0.0:
+                goal = ScriptedStrategist._measured_burner_plate_goal(rep, "copper-plate")
+                if goal is not None:
+                    return goal
+
+        if available("coal"):
+            made, used = rate("coal")
+            deficit = max(5.0 - made, used - made, 0.0)
+            if deficit > 0.0:
+                existing = sum(
+                    int(s.get("count", 1))
+                    for s in rep.get("base", [])
+                    if s.get("kind") == "burner_mine" and s.get("resource") == "coal"
+                )
+                count = max(1, math.ceil((deficit * 1.3 + 12.0) / 12.75))
+                count = min(8, count, max(0, 10 - existing))
+                if count > 0:
+                    return {"do": "build", "module": "burner_mine", "resource": "coal", "count": count,
+                            "into": "chest", "reflex": "bootstrap-supply:coal"}
+
+        if available("iron-plate"):
+            made, used = rate("iron-plate")
+            if max(5.0 - made, used - made, 0.0) > 0.0:
+                goal = ScriptedStrategist._measured_burner_plate_goal(rep, "iron-plate")
+                if goal is not None:
+                    return goal
+
+        if available("stone"):
+            made, used = rate("stone")
+            deficit = max(5.0 - made, used - made, 0.0)
+            if deficit > 0.0:
+                existing = sum(
+                    int(s.get("count", 1))
+                    for s in rep.get("base", [])
+                    if s.get("kind") == "burner_mine" and s.get("resource") == "stone"
+                )
+                count = max(1, math.ceil(deficit * 1.3 / 15.0))
+                count = min(8, count, max(0, 10 - existing))
+                if count > 0:
+                    return {"do": "build", "module": "burner_mine", "resource": "stone", "count": count,
+                            "into": "chest", "reflex": "bootstrap-supply:stone"}
+        return None
 
     @staticmethod
     def _coal_constrained(rep: dict) -> bool:
@@ -452,6 +527,11 @@ class ScriptedStrategist:
                 g = {"do": "connect", "site": site["id"]}
                 if json.dumps(g, sort_keys=True) not in failed:
                     return {"note": f"site {site['id']} has no power", "doctrine": self.doctrine, "goals": [g]}
+        if "electric-mining-drill" not in done:
+            g = self._bootstrap_resource_goal(rep)
+            if g is not None and json.dumps(g, sort_keys=True) not in failed:
+                return {"note": f"{g.get('reflex', 'bootstrap supply')} is below the 5/min bootstrap target",
+                        "doctrine": self.doctrine, "goals": [g]}
         if "electric-mining-drill" not in done and self._count(rep, "steam_power") == 0:
             plate_gaps = []
             production = rep.get("production_per_min") or {}
@@ -481,7 +561,7 @@ class ScriptedStrategist:
                 else:
                     _gap, plate = max(plate_gaps)
                 g = self._measured_burner_plate_goal(rep, plate)
-                if json.dumps(g, sort_keys=True) not in failed:
+                if g is not None and json.dumps(g, sort_keys=True) not in failed:
                     return {"note": f"{plate} supply is the immediate plate shortage",
                             "doctrine": self.doctrine, "goals": [g]}
         steam_reached = "steam-power" in done
@@ -501,16 +581,12 @@ class ScriptedStrategist:
              {"do": "build", "module": "burner_mine", "resource": "stone", "count": 1}),
             (coal_constrained or self._count(rep, "burner_mine", resource="copper-ore") >= 2,
              self._measured_burner_plate_goal(rep, "copper-plate")),
-            (self._count(rep, "burner_mine", resource="iron-ore") >= 5,
-             self._measured_burner_plate_goal(rep, "iron-plate")),
             (self._count(rep, "steam_power") >= 1, {"do": "build", "module": "steam_power", "engines": 2}),
             (self._count(rep, "labs") >= 1, {"do": "build", "module": "labs", "count": 2}),
             ("automation" in done, {"do": "research", "tech": "automation"}),
             ("electric-mining-drill" in done, {"do": "research", "tech": "electric-mining-drill"}),
             (self._count(rep, "burner_mine", resource="copper-ore") >= 4,
              self._measured_burner_plate_goal(rep, "copper-plate")),
-            (self._count(rep, "burner_mine", resource="iron-ore") >= 9,
-             self._measured_burner_plate_goal(rep, "iron-plate")),
             ("logistics" in done, {"do": "research", "tech": "logistics"}),
             (self._rate(rep, "automation-science-pack") >= 6,
              {"do": "build", "module": "factory", "item": "automation-science-pack",

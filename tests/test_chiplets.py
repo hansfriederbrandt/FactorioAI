@@ -55,6 +55,15 @@ def test_burner_mine_spots_face_any_way_on_a_ragged_patch():
         assert {(cx - 1, cy - 1), (cx, cy - 1), (cx - 1, cy), (cx, cy)} <= ore
 
 
+def test_burner_mines_prefer_wooden_chests_for_bootstrap_coal():
+    from brain.modules import BurnerMine
+
+    w = world(ore={"coal": {(x, y) for x in range(0, 8) for y in range(0, 8)}})
+    w.inventory = {"wood": 20}
+    kit = BurnerMine().kit(w, None, {"resource": "coal", "count": 2})
+    assert kit["wooden-chest"] == 2 and "iron-chest" not in kit
+
+
 def test_factory_chiplet_for_a_mall_item():
     from brain.modules import Factory
     from brain.knowledge import Knowledge

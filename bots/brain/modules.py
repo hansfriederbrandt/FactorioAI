@@ -257,7 +257,7 @@ class BurnerMine(Module):
         out = {"burner-mining-drill": n}
         if self._into(p) == "furnace":
             out["stone-furnace"] = n
-        elif w.trees_near(30):
+        elif w.trees_near(30) or w.inventory.get("wood", 0) > 0:
             out["wooden-chest"] = n                     # 2 wood, against 8 iron plates for an iron chest
         else:
             out["iron-chest"] = n                       # no trees close by: plates beat a long walk for wood
@@ -324,6 +324,13 @@ class BurnerMine(Module):
         w.observe(32)
         site = Site(self.name, {"resource": resource, "count": 0, "into": into}, nearest)
         chest = "wooden-chest" if w.inventory.get("wooden-chest", 0) > 0 else "iron-chest"
+        if resource in ("coal", "stone"):
+            held = w.inventory.get("wooden-chest", 0)
+            need = max(0, n - held)
+            if need and w.inventory.get("wood", 0) >= 2 * need:
+                w.craft("wooden-chest", need)
+            if w.inventory.get("wooden-chest", 0) > 0:
+                chest = "wooden-chest"
         plate = {"iron-ore": "iron-plate", "copper-ore": "copper-plate", "stone": "stone-brick"}.get(resource, "")
         placed = 0
         for attempt in range(3):
