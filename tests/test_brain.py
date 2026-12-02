@@ -113,6 +113,27 @@ def test_opening_book_sizes_iron_and_copper_plate_mines_from_the_live_gap():
     }
 
 
+def test_copper_gap_precedes_unrelated_opening_builds_until_labs_exist():
+    from brain.brain import ScriptedStrategist
+
+    s = ScriptedStrategist()
+    rep = {
+        "base": [{"kind": "burner_mine", "resource": "copper-ore", "count": 2}],
+        "researched": ["steam-power"],
+        "recent_results": [],
+        "research": {},
+        "production_per_min": {
+            "iron-plate": {"made": 51.0, "used": 51.0},
+            "copper-plate": {"made": 5.5, "used": 7.3},
+        },
+    }
+
+    assert s.plan(rep)["goals"][0] == {
+        "do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 8,
+        "reflex": "plate-supply:copper-plate",
+    }
+
+
 def test_packet_iron_plate_gap_keeps_a_targeted_mine_goal_until_closed():
     from brain.brain import ScriptedStrategist
     from brain.overseer import trigger_cleared

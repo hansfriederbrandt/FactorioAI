@@ -471,10 +471,15 @@ class ScriptedStrategist:
                         made = float(status.get("made_per_min") or made)
                         used = float(status.get("used_per_min") or used)
                 gap = max(0.0, used - made)
-                if gap >= 10.0:
+                if gap > 0.0:
                     plate_gaps.append((gap, plate))
             if plate_gaps:
-                _gap, plate = max(plate_gaps)
+                labs_missing = self._count(rep, "labs") == 0
+                copper_gap = next((gap for gap, plate in plate_gaps if plate == "copper-plate"), None)
+                if labs_missing and copper_gap is not None:
+                    plate = "copper-plate"
+                else:
+                    _gap, plate = max(plate_gaps)
                 g = self._measured_burner_plate_goal(rep, plate)
                 if json.dumps(g, sort_keys=True) not in failed:
                     return {"note": f"{plate} supply is the immediate plate shortage",
