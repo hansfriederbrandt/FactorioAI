@@ -716,6 +716,17 @@ def trigger_cleared(crew, g: dict) -> str | None:
     """Why a queued goal has nothing left to do, or None: its site is gone, a connect whose site has power, a
     stock already on hand, a replace whose old site is fine where it stands (Crew.stale_replace)."""
     do, site_id = g.get("do"), g.get("site")
+    reflex = str(g.get("reflex") or "")
+    if reflex.startswith("plate-supply:"):
+        plate = reflex.split(":", 1)[1]
+        try:
+            st = ((getattr(crew.w, "stats", None) or {}).get("items") or {}).get(plate) or {}
+            made = float(st.get("made_per_min") or 0)
+            used = float(st.get("used_per_min") or 0)
+            if made >= used + 12.0:
+                return f"{plate} production covers consumption plus startup reserve"
+        except Exception:  # noqa: BLE001 - stub crews
+            pass
     base = getattr(crew, "base", None)
     site = base.get(site_id) if base is not None and site_id is not None else None
     if site_id is not None and base is not None and site is None and do in ("remove", "replace", "connect", "relink",

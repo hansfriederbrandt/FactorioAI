@@ -392,9 +392,12 @@ class ScriptedStrategist:
                 made = float(plate_status.get("made_per_min") or made)
                 used = float(plate_status.get("used_per_min") or used)
         gap = max(0.0, used - made)
-        desired = min(10, max(2, existing + math.ceil(gap * 1.30)))
+        startup_reserve = 12.0
+        target = gap + startup_reserve
+        desired = min(10, max(2, existing + math.ceil(target)))
         count = min(8, max(2, desired - existing))
-        return {"do": "build", "module": "burner_mine", "resource": ore, "count": count}
+        return {"do": "build", "module": "burner_mine", "resource": ore, "count": count,
+                "reflex": f"plate-supply:{plate}"}
 
     @staticmethod
     def _coal_constrained(rep: dict) -> bool:

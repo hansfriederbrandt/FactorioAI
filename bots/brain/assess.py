@@ -33,7 +33,7 @@ from .belts import LINK_REACH
 
 FUELS = ("coal", "wood")
 CRITICAL = ("coal", "boiler", "power", "fuel", "fuel-starved-", "pipe", "belt-foreign", "gap-", "labs-feed", "labs-topup",
-            "labs-idle")   # keys the rule floor fixes itself
+            "labs-idle", "plate-supply-")   # keys the rule floor fixes itself
 SOON = ("rebuild-", "swap-", "ore-soon-", "trunk-", "modules-", "retire-", "headroom-", "scout-")  # keys it queues by itself without pausing the goal in hand (planned)
 FAR_LINK = "a link reaches"     # in a link failure: only the distance stopped it (Crew._link_port), a trunk fixes it
 TRUNK_AUTO_MAX = 600            # Manhattan tiles: a farther source is better made next to the site than belted over
@@ -1013,9 +1013,14 @@ def detect(crew) -> list[dict]:
         if not (f["item"].endswith(("plate", "science-pack")) or f["item"] in ("iron-gear-wheel",
                                                                                  "electronic-circuit")):
             continue
-        out.append({"level": "warn", "key": f"short-{f['item']}",
+        plate_supply = f["item"] in ("iron-plate", "copper-plate")
+        fix = supply_fix(crew, f["item"], -f["net"])
+        if plate_supply and fix:
+            fix = {**fix, "reflex": f"plate-supply:{f['item']}"}
+        out.append({"level": "urgent" if plate_supply else "warn",
+                    "key": f"plate-supply-{f['item']}" if plate_supply else f"short-{f['item']}",
                     "what": f"{f['item']}: used {f['used']}/min, made {f['made']}/min, {f['stock']} on hand "
-                            f"(~{f['minutes_left']} min)", "fix": supply_fix(crew, f["item"], -f["net"])})
+                            f"(~{f['minutes_left']} min)", "fix": fix})
 
     # belts that carry something they were not laid for (purity.py): the rule floor purges them
     try:

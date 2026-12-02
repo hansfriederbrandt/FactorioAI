@@ -74,6 +74,7 @@ def test_opening_book_measures_iron_and_caps_failed_burner_mines():
     }
     assert s.plan(rep)["goals"][0] == {
         "do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 8,
+        "reflex": "plate-supply:iron-plate",
     }
 
     rep["base"].append({"kind": "steam_power", "count": 1})
@@ -104,10 +105,38 @@ def test_opening_book_sizes_iron_and_copper_plate_mines_from_the_live_gap():
 
     assert s._measured_burner_plate_goal(rep, "iron-plate") == {
         "do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 8,
+        "reflex": "plate-supply:iron-plate",
     }
     assert s._measured_burner_plate_goal(rep, "copper-plate") == {
         "do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 8,
+        "reflex": "plate-supply:copper-plate",
     }
+
+
+def test_packet_iron_plate_gap_keeps_a_targeted_mine_goal_until_closed():
+    from brain.brain import ScriptedStrategist
+    from brain.overseer import trigger_cleared
+
+    s = ScriptedStrategist()
+    rep = {
+        "base": [{"kind": "burner_mine", "resource": "iron-ore", "count": 2}],
+        "researched": ["steam-power"],
+        "recent_results": [],
+        "research": {},
+        "production_per_min": {"iron-plate": {"made": 9.6, "used": 12.7}},
+    }
+    goal = s._measured_burner_plate_goal(rep, "iron-plate")
+    assert goal["count"] == 8
+    assert goal["reflex"] == "plate-supply:iron-plate"
+
+    class StubWorld:
+        stats = {"items": {"iron-plate": {"made_per_min": 12.0, "used_per_min": 12.7}}}
+    class StubCrew:
+        w = StubWorld()
+    # 12.0 made / 12.7 used still lacks the 12/min startup reserve, so the goal stays.
+    assert trigger_cleared(StubCrew(), goal) is None
+    StubCrew.w.stats["items"]["iron-plate"] = {"made_per_min": 24.7, "used_per_min": 12.7}
+    assert "startup reserve" in trigger_cleared(StubCrew(), goal)
 
 
 def test_llm_strategist_times_its_call_and_falls_back():
