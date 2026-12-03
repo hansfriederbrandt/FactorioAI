@@ -41,8 +41,8 @@ score:
   time_bonus: 1.0            # a milestone reached at minute 0 scores double, at minute 60 single
   end_when_complete: true
   milestones:
-    - {id: bootstrap-resources, name: "Coal, iron, copper and stone at 5/min, automated", points: 10,
-       item: coal, also: [iron-plate, copper-plate, stone], per_minute: 5, window: 5}
+    - {id: bootstrap-resources, name: "Coal, iron, copper and stone at 10/min, automated", points: 10,
+       item: coal, also: [iron-plate, copper-plate, stone], per_minute: 10, window: 5}
     - {id: steam-power, name: "Steam power researched (50 iron plates)", points: 10, tech: steam-power}
     - {id: electronics, name: "Electronics researched (10 copper plates)", points: 10, tech: electronics}
     - {id: power-on, name: "A steam engine making power", points: 30, working: steam-engine}

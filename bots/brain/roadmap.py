@@ -286,7 +286,7 @@ def roadmap(crew) -> dict:
     stages = [
         st("Bootstrap resources automated",
            "bootstrap-resources" in (getattr(crew.w, "milestones", None) or {}),
-           "coal, iron, copper and stone at 5/min"),
+           "coal, iron, copper and stone at 10/min"),
         st("Power and labs", base.of("steam_power") and base.of("labs"),
            f"{power['stations']} steam stations, {labs} labs"),
         st("Red science automated", automated(crew, "automation-science-pack", auto("automation-science-pack", 5)),
@@ -416,9 +416,9 @@ def next_step(crew, science: dict, power: dict, path: list[str]) -> dict | None:
         for item in ("coal", "stone", "iron-plate", "copper-plate"):
             row = items.get(item) or {}
             made = float(row.get("made_per_min") or 0)
-            if made >= 5:
+            if made >= 10:
                 continue
-            goal = supply_goal(crew, item, max(5.0 - made, 1.0), headroom=1.1)
+            goal = supply_goal(crew, item, max(10.0 - made, 1.0), headroom=1.1)
             if goal is not None:
                 return goal
     if not base.of("steam_power"):

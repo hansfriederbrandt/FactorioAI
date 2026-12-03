@@ -49,7 +49,7 @@ def test_the_bootstrap_resource_milestone_is_first_in_freeplay_ladders():
         assert m.id == "bootstrap-resources"
         assert m.item == "coal"
         assert m.also == ["iron-plate", "copper-plate", "stone"]
-        assert m.per_minute == 5 and m.window == 5 and m.automated
+        assert m.per_minute == 10 and m.window == 5 and m.automated
 
 
 def test_resuming_a_save_runs_the_current_server_script(tmp_path):
@@ -172,7 +172,7 @@ def test_purge_turns_the_leak_away_and_cleans_the_belts_upstream_first():
 # ------------------------------------------------------------------ rate targets (scoring in line with the run)
 LADDER = [
     {"id": "bootstrap-resources", "item": "coal",
-     "also": ["iron-plate", "copper-plate", "stone"], "per_minute": 5},
+     "also": ["iron-plate", "copper-plate", "stone"], "per_minute": 10},
     {"id": "red-auto", "item": "automation-science-pack", "per_minute": 5},
     {"id": "green-auto", "item": "logistic-science-pack", "per_minute": 10},
     {"id": "steel", "tech": "steel-processing"},
