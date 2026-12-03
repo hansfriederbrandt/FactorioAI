@@ -149,6 +149,12 @@ def test_copilot_sdk_default_is_mai_code_2_flash():
     assert openai_bot.PROVIDERS["copilot"]["model"] == "mai-code-2-flash"
 
 
+def test_nib_provider_defaults_to_local_openai_compatible_server():
+    assert openai_bot.PROVIDERS["nib"]["base_url"] == "http://127.0.0.1:4444/v1"
+    assert openai_bot.PROVIDERS["nib"]["key_env"] is None
+    assert openai_bot.PROVIDERS["nib"]["model"] == "inkling-2-mini"
+
+
 def test_copilot_session_cleanup_errors_do_not_discard_response():
     class FakeSession:
         session_id = "session"

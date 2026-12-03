@@ -46,6 +46,16 @@ To start the Nib server using the `Ubuntu-24.04` WSL distribution and
 `/home/bregor/nib/start-server.sh`, run `python .\start_nib.py`. The server
 remains in the foreground; press Ctrl+C to stop it.
 
+To launch the Factorio brain through that running Nib server:
+
+```powershell
+python .\start_bot_nib.py
+```
+
+The Nib launcher defaults to provider `nib`, model `inkling-2-mini`, and
+`http://127.0.0.1:4444/v1`. Override them with `--model`, `--nib-url`, or
+environment variables `NIB_MODEL` and `NIB_BASE_URL`.
+
 To enable or disable both brain AI roles:
 
 ```powershell
@@ -61,7 +71,7 @@ To run with the scripted strategist instead of an AI strategist using the dedica
 python .\start_bot_no_ai.py --game-minutes 90 --watchdog-check-minutes 10
 ```
 
-All three launchers (`start_bot.py`, `start_bot_no_ai.py`, and `start_bot_atlas.py`) accept
+The launchers accept
 `--specwaittime SECONDS` (default `120`; use `0` to start without waiting for a spectator) and
 `--gamespeed SPEED` (default `2`; allowed range `0.25` to `8`). For example:
 

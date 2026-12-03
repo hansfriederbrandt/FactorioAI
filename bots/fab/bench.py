@@ -102,13 +102,19 @@ def run_bench(cases: list[dict], placers: list[str], designer=None, log=print, o
             "designer": {"model": getattr(designer, "model", None), "effort": getattr(designer, "effort", None)}}
 
 
-def make_designer(model: str, effort: str | None, max_cost: float, provider: str = "openai"):
+def make_designer(
+    model: str,
+    effort: str | None,
+    max_cost: float,
+    provider: str = "openai",
+    base_url: str | None = None,
+):
     import openai_bot
     from dotenv_lite import load_env
 
     from .llm_place import LLMDesigner
     load_env()
-    return LLMDesigner(openai_bot.make_client(provider, None, None), model, max_cost_usd=max_cost,
+    return LLMDesigner(openai_bot.make_client(provider, base_url, None), model, max_cost_usd=max_cost,
                        reasoning_effort=effort or None)
 
 

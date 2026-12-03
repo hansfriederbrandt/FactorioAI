@@ -150,7 +150,7 @@ def cmd_local_run(args) -> None:
                 import openai_bot  # type: ignore
                 from dotenv_lite import load_env  # type: ignore
                 load_env()                                  # OPENAI_API_KEY from the project's .env
-                llm = openai_bot.make_client(args.provider, None, None)
+                llm = openai_bot.make_client(args.provider, args.base_url, None)
                 model = args.model or openai_bot.PROVIDERS[args.provider]["model"]
                 effort = args.reasoning_effort
                 api = args.api or ("responses" if args.provider == "openai" else "chat")
@@ -188,37 +188,57 @@ def cmd_local_run(args) -> None:
                     from dotenv_lite import load_env  # type: ignore
                     load_env()
                     copilot_model = openai_bot.PROVIDERS["copilot"]["model"]
-                    designer_model = copilot_model if args.provider == "copilot" else "gpt-6.1-sol"
-                    model = args.model or (copilot_model if args.provider == "copilot" else "gpt-6.1-terra")
+                    nib_model = openai_bot.PROVIDERS["nib"]["model"]
+                    if args.provider == "nib":
+                        nib_model = os.environ.get("NIB_MODEL", nib_model)
+                    designer_model = (
+                        copilot_model if args.provider == "copilot"
+                        else nib_model if args.provider == "nib"
+                        else "gpt-6.1-sol"
+                    )
+                    model = args.model or (
+                        copilot_model if args.provider == "copilot"
+                        else nib_model if args.provider == "nib"
+                        else "gpt-6.1-terra"
+                    )
                     assessor_model = args.assessor_model or (
-                        copilot_model if args.provider == "copilot" else "gpt-6.1-terra")
+                        copilot_model if args.provider == "copilot"
+                        else nib_model if args.provider == "nib"
+                        else "gpt-6.1-terra")
                     overseer_model = args.overseer_model or (
-                        COPILOT_FUSION_MODEL if args.provider == "copilot" else "gpt-6.1-sol")
-                    strategist = LLMStrategist(own_copilot(openai_bot.make_client(args.provider, None, None)), model,
+                        COPILOT_FUSION_MODEL if args.provider == "copilot"
+                        else nib_model if args.provider == "nib"
+                        else "gpt-6.1-sol")
+                    strategist = LLMStrategist(own_copilot(openai_bot.make_client(args.provider, args.base_url, None)), model,
                                                session.task.public(), max_cost_usd=max_cost,
                                                log=lambda *a: print(*a, flush=True))
                     if args.provider == "copilot":
                         print(f"brain bot, strategist {model} (Copilot SDK; USD cost caps unavailable)", flush=True)
+                    elif args.provider == "nib":
+                        print(f"brain bot, strategist {model} (Nib local server; no USD cost estimate)", flush=True)
                     else:
                         print(f"brain bot, strategist {model}, cost cap ${max_cost}", flush=True)
                 designer = None
                 if args.placer != "search" or args.designer_model:
                     from fab.bench import make_designer  # type: ignore
                     designer = make_designer(args.designer_model or designer_model,
-                                             None if args.designer_effort == "none" else args.designer_effort,
-                                             args.designer_max_cost or max_cost, args.provider)
+                                             None if args.provider == "nib" or args.designer_effort == "none"
+                                             else args.designer_effort,
+                                             args.designer_max_cost or max_cost, args.provider, args.base_url)
                     own_copilot(designer.client)
+                    cost_text = "no USD cost estimate" if args.provider == "nib" else f"cost cap ${designer.max_cost}"
                     print(f"factory chiplets: placer {args.placer}, designer {designer.model} "
-                          f"(reasoning {designer.effort}), cost cap ${designer.max_cost}", flush=True)
+                          f"(reasoning {designer.effort}), {cost_text}", flush=True)
                 assessor = None
                 if args.strategist == "openai" and not args.no_assessor:
                     import openai_bot  # type: ignore
                     from brain.assess import LLMAssessor  # type: ignore
                     from dotenv_lite import load_env  # type: ignore
                     load_env()
-                    assessor = LLMAssessor(own_copilot(openai_bot.make_client(args.provider, None, None)), assessor_model,
+                    assessor = LLMAssessor(own_copilot(openai_bot.make_client(args.provider, args.base_url, None)), assessor_model,
                                            max_cost_usd=args.assessor_max_cost, log=lambda *a: print(*a, flush=True))
                     cap_text = "Copilot credits; USD cap unavailable" if args.provider == "copilot" else \
+                        "no USD cost estimate" if args.provider == "nib" else \
                         f"cost cap ${args.assessor_max_cost}"
                     print(f"supervisor: assessor {assessor_model}, {cap_text}", flush=True)
                 fixer = None
@@ -227,10 +247,11 @@ def cmd_local_run(args) -> None:
                     from brain.fixer import LLMFixer  # type: ignore
                     from dotenv_lite import load_env  # type: ignore
                     load_env()
-                    fixer = LLMFixer(own_copilot(openai_bot.make_client(args.provider, None, None)),
+                    fixer = LLMFixer(own_copilot(openai_bot.make_client(args.provider, args.base_url, None)),
                                      args.fixer_model or assessor_model, max_cost_usd=args.fixer_max_cost,
                                      log=lambda *a: print(*a, flush=True))
                     cap_text = "Copilot credits; USD cap unavailable" if args.provider == "copilot" else \
+                        "no USD cost estimate" if args.provider == "nib" else \
                         f"cost cap ${args.fixer_max_cost}"
                     print(f"fixer: {fixer.model}, {cap_text}", flush=True)
                 overseer = None
@@ -242,14 +263,16 @@ def cmd_local_run(args) -> None:
                     if args.overseer_real_minutes is not None:
                         speed = float(s.competition.factorio.advance_speed or 1.0)
                         args.overseer_minutes = round(args.overseer_real_minutes * speed, 1)
-                    overseer = Overseer(own_copilot(openai_bot.make_client(args.provider, None, None)), overseer_model,
-                                        effort=None if args.provider == "copilot" or args.overseer_effort == "none"
+                    overseer = Overseer(own_copilot(openai_bot.make_client(args.provider, args.base_url, None)), overseer_model,
+                                        effort=None if args.provider == "copilot" or args.provider == "nib"
+                                        or args.overseer_effort == "none"
                                         else args.overseer_effort,
                                         period_min=args.overseer_minutes, max_cost_usd=args.overseer_max_cost,
                                         log=lambda *a: print(*a, flush=True))
                     cap_text = "Copilot credits; USD cap unavailable" if args.provider == "copilot" else \
+                        "no USD cost estimate" if args.provider == "nib" else \
                         f"cost cap ${args.overseer_max_cost}"
-                    effort_text = "reasoning unavailable" if args.provider == "copilot" else \
+                    effort_text = "reasoning unavailable" if args.provider == "copilot" or args.provider == "nib" else \
                         f"reasoning {args.overseer_effort}"
                     print(f"overseer: {overseer.model} ({effort_text}), every "
                           f"{args.overseer_minutes:g} game min, {cap_text}", flush=True)
@@ -259,8 +282,9 @@ def cmd_local_run(args) -> None:
                     if designer is None:
                         from fab.bench import make_designer  # type: ignore
                         designer = make_designer(args.designer_model or designer_model,
-                                                 None if args.designer_effort == "none" else args.designer_effort,
-                                                 args.designer_max_cost or max_cost, args.provider)
+                                                 None if args.provider == "nib" or args.designer_effort == "none"
+                                                 else args.designer_effort,
+                                                 args.designer_max_cost or max_cost, args.provider, args.base_url)
                         own_copilot(designer.client)
                     chiplets = ChipletDesigner(designer, mode=args.designs, log=lambda *a: print(*a, flush=True))
                     placer = "llm"                        # factory floors: the designer first too
@@ -298,8 +322,11 @@ def cmd_local_run(args) -> None:
                     import openai_bot  # type: ignore
                     from dotenv_lite import load_env  # type: ignore
                     load_env()
-                    model = args.model or "gpt-6.1-terra"
-                    director = crew_bot.LLMDirector(openai_bot.make_client(args.provider, None, None), model,
+                    model = args.model or (
+                        openai_bot.PROVIDERS["nib"]["model"] if args.provider == "nib"
+                        else "gpt-6.1-terra"
+                    )
+                    director = crew_bot.LLMDirector(openai_bot.make_client(args.provider, args.base_url, None), model,
                                                     max_cost_usd=max_cost, log=print)
                     print(f"crew bot, director {model}, cost cap ${max_cost}", flush=True)
                 designer = None
@@ -308,8 +335,11 @@ def cmd_local_run(args) -> None:
                     from dotenv_lite import load_env  # type: ignore
                     from fab.llm_place import LLMDesigner  # type: ignore
                     load_env()
-                    designer = LLMDesigner(openai_bot.make_client(args.provider, None, None),
-                                           args.designer_model or args.model or "gpt-6.1-terra",
+                    designer = LLMDesigner(openai_bot.make_client(args.provider, args.base_url, None),
+                                           args.designer_model or args.model or (
+                                               openai_bot.PROVIDERS["nib"]["model"] if args.provider == "nib"
+                                               else "gpt-6.1-terra"
+                                           ),
                                            max_cost_usd=args.designer_max_cost or max_cost,
                                            reasoning_effort=None if args.designer_effort == "none"
                                            else args.designer_effort)
@@ -576,8 +606,8 @@ def main(argv: list[str] | None = None) -> None:
                         "(the stream, test games, both checkouts; default $FACTORIOAI_DAILY_CAP or 20). Past 75%% "
                         "the overseer slows and layouts go by search; past 100%% every part plays on its rules. "
                         "0: no daily cap")
-    p.add_argument("--provider", choices=["openai", "anthropic", "ollama", "ollama-cloud", "copilot"], default="openai",
-                   help="openai bot provider; copilot uses your signed-in GitHub Copilot account")
+    p.add_argument("--provider", choices=["openai", "anthropic", "ollama", "ollama-cloud", "copilot", "nib"], default="openai",
+                   help="openai bot provider; copilot uses your signed-in GitHub Copilot account; nib uses a local Nib server")
     p.add_argument("--model", help="openai bot: model name (default: the provider's default)")
     p.add_argument("--max-cost", type=float,
                    help="openai bot: stop before the API bill passes this (USD); unavailable with Copilot")

@@ -69,6 +69,11 @@ PROVIDERS: dict[str, dict[str, Any]] = {
     "ollama-cloud": {"base_url": "https://ollama.com/v1", "key_env": "OLLAMA_API_KEY", "model": "gpt-oss:120b"},
     "anthropic": {"base_url": None, "key_env": "ANTHROPIC_API_KEY", "model": "claude-opus-5-5"},
     "copilot": {"base_url": None, "key_env": None, "model": "mai-code-2-flash"},
+    "nib": {
+        "base_url": "http://127.0.0.1:4444/v1",
+        "key_env": None,
+        "model": "inkling-2-mini",
+    },
 }
 
 # USD per 1M tokens: (input, cached input, output). Reasoning tokens are billed as output.
@@ -201,7 +206,10 @@ def make_client(provider: str, base_url: str | None, api_key: str | None):
     import openai  # imported here so the tests can run without the package
 
     cfg = PROVIDERS.get(provider, {})
-    base_url = base_url or cfg.get("base_url")
+    if provider == "nib":
+        base_url = base_url or os.environ.get("NIB_BASE_URL") or cfg.get("base_url")
+    else:
+        base_url = base_url or cfg.get("base_url")
     if api_key is None:
         env = cfg.get("key_env")
         api_key = os.environ.get(env, "") if env else ""
@@ -760,7 +768,11 @@ def main() -> None:
     if args.api_key_env:
         api_key = os.environ.get(args.api_key_env) or sys.exit(f"{args.api_key_env} is not set")
     client = make_client(args.provider, args.base_url, api_key)
-    model = args.model or PROVIDERS[args.provider]["model"]
+    model = args.model or (
+        os.environ.get("NIB_MODEL") or PROVIDERS["nib"]["model"]
+        if args.provider == "nib"
+        else PROVIDERS[args.provider]["model"]
+    )
     effort = args.reasoning_effort
     if (args.api or ("responses" if args.provider == "openai" else "chat")) == "responses":
         client, effort = ResponsesAdapter(client, args.reasoning_effort or "low"), None

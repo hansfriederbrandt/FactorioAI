@@ -53,8 +53,10 @@ def reexec_with_system_python() -> str:
     return executable
 
 
-def require_python_dependencies(executable: str, require_copilot: bool = True) -> None:
-    imports = "import fastapi, yaml, httpx" + (", copilot" if require_copilot else "")
+def require_python_dependencies(executable: str, require_copilot: bool = True, require_openai: bool = False) -> None:
+    imports = "import fastapi, yaml, httpx" \
+        + (", copilot" if require_copilot else "") \
+        + (", openai" if require_openai else "")
     result = subprocess.run(
         [executable, "-c", imports],
         capture_output=True,
@@ -62,7 +64,12 @@ def require_python_dependencies(executable: str, require_copilot: bool = True) -
         check=False,
     )
     if result.returncode:
-        extra = '.[copilot]' if require_copilot else '.'
+        if require_copilot:
+            extra = '.[copilot]'
+        elif require_openai:
+            extra = '.[openai]'
+        else:
+            extra = '.'
         fail(f'Python dependencies are missing. Install them with: python -m pip install --user -e "{extra}"')
 
 
@@ -112,7 +119,11 @@ def _run_docker(docker: str, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run([docker, *args], cwd=ROOT, capture_output=True, text=True, check=False)
 
 
-def check_launch_requirements(atlas: bool = False, require_copilot: bool = True) -> tuple[str, str]:
+def check_launch_requirements(
+    atlas: bool = False,
+    require_copilot: bool = True,
+    require_openai: bool = False,
+) -> tuple[str, str]:
     issues: list[str] = []
     docker = shutil.which("docker")
     if not docker:
@@ -150,7 +161,11 @@ def check_launch_requirements(atlas: bool = False, require_copilot: bool = True)
     executable = system_python_executable()
     print(f"System Python: {executable}")
     print("Checking global Python dependencies...")
-    require_python_dependencies(executable, require_copilot=require_copilot)
+    require_python_dependencies(
+        executable,
+        require_copilot=require_copilot,
+        require_openai=require_openai,
+    )
 
     print("Checking the Factorio image...")
     inspected = _run_docker(docker, "image", "inspect", FACTORIO_IMAGE, "--format", "{{.Id}}")

@@ -3,6 +3,7 @@ import pytest
 import start_bot
 import start_bot_atlas
 import start_bot_no_ai
+import start_bot_nib
 import start_watchdog as start_watchdog_script
 import stop_all
 import stop_bot
@@ -67,6 +68,27 @@ def test_brain_launcher_ai_switch_controls_strategist_and_overseer():
     assert no_ai_command[no_ai_command.index("--strategist") + 1] == "scripted"
     assert "--no-overseer" in no_ai_command
     assert "--provider" not in no_ai_command
+
+
+def test_nib_launcher_defaults_to_local_nib_provider():
+    args = start_bot_nib.build_parser().parse_args([])
+
+    assert args.model == "inkling-2-mini"
+    assert args.nib_url == "http://127.0.0.1:4444/v1"
+    assert args.watchdog_check_minutes == 0
+    command = start_bot_nib.run_arguments(
+        args.game_minutes,
+        args.model,
+        args.specwaittime,
+        args.gamespeed,
+        args.ai,
+        args.overseer_model,
+        args.nib_url,
+    )
+    assert command[command.index("--provider") + 1] == "nib"
+    assert command[command.index("--model") + 1] == "inkling-2-mini"
+    assert command[command.index("--overseer-model") + 1] == "inkling-2-mini"
+    assert command[command.index("--base-url") + 1] == "http://127.0.0.1:4444/v1"
 
 
 def test_atlas_launcher_uses_atlas_and_accepts_game_length_alias():
