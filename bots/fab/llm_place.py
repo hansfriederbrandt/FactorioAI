@@ -376,10 +376,10 @@ class LLMDesigner:
         if self.cost_usd >= self.max_cost:
             raise RuntimeError("designer cost cap reached")
         if self.effort:                       # the adapter: no response_format, the prompt asks for JSON only
-            resp = self.client.chat.completions.create(model=self.model, messages=messages)
+            resp = self.client.chat.completions.create(model=self.model, messages=messages, max_tokens=2048)
         else:
             resp = self.client.chat.completions.create(model=self.model, messages=messages,
-                                                       response_format={"type": "json_object"})
+                                                       response_format={"type": "json_object"}, max_tokens=2048)
         self.calls += 1
         u = resp.usage
         if u is not None:

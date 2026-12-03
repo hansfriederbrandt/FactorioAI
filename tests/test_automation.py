@@ -274,6 +274,7 @@ def test_crew_director_reply_is_filtered_to_known_skills():
     out = d.plan(rep)
     assert [s["skill"] for s in out["steps"]] == ["iron_block"]
     assert fake.sent["response_format"] == {"type": "json_object"}
+    assert fake.sent["max_tokens"] == 1024
     assert d.cost_usd == pytest.approx((2000 * 1.0 + 100 * 5.0) / 1e6)
     d.cost_usd = 1.0
     assert d.plan(rep)["steps"] == [{"skill": "finish", "args": {}}]   # cost cap: stop planning

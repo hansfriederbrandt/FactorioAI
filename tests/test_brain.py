@@ -215,7 +215,7 @@ def test_llm_strategist_times_its_call_and_falls_back():
 
     class Fake:
         def __init__(self, fail=False, usage=True):
-            self.fail, self.opts, self.usage = fail, None, usage
+            self.fail, self.opts, self.sent, self.usage = fail, None, None, usage
             self.chat = type("C", (), {"completions": self})()
 
         def with_options(self, **kw):
@@ -223,6 +223,7 @@ def test_llm_strategist_times_its_call_and_falls_back():
             return self
 
         def create(self, **kw):
+            self.sent = kw
             if self.fail:
                 raise TimeoutError("took too long")
             msg = type("M", (), {"content": '{"note": "go", "doctrine": "d", "goals": [{"do": "wait"}]}'})()
@@ -235,6 +236,7 @@ def test_llm_strategist_times_its_call_and_falls_back():
     plan = s.plan(rep)
     assert plan["goals"] == [{"do": "wait"}] and plan["latency_s"] >= 0
     assert ok.opts == {"timeout": 120.0, "max_retries": 1}      # never the client's 10-minute default
+    assert ok.sent["max_tokens"] == 2048
     s2 = LLMStrategist(Fake(fail=True), "gpt-6.1-terra", {}, log=lambda *a: None)
     out = s2.plan(rep)
     assert "model call failed" in out["note"] and out["goals"]    # the opening book steps in

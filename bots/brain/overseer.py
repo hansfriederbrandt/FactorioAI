@@ -1208,14 +1208,15 @@ class Overseer:
         t0 = time.monotonic()
         try:
             resp = client.chat.completions.create(model=self.model, messages=msgs,
-                                                  response_format={"type": "json_object"}, **kw)
+                                                  response_format={"type": "json_object"},
+                                                  max_tokens=2048, **kw)
         except Exception as exc:  # noqa: BLE001 - a model that refuses reasoning_effort: once without it
             if not kw or "reasoning" not in str(exc):
                 raise
             self.log(f"[overseer] {self.model} refused reasoning_effort={self.effort}; asking without it")
             self.effort = None
             resp = client.chat.completions.create(model=self.model, messages=msgs,
-                                                  response_format={"type": "json_object"})
+                                                  response_format={"type": "json_object"}, max_tokens=2048)
         self.calls += 1
         u = resp.usage
         if u is not None:

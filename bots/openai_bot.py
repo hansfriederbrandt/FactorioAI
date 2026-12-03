@@ -171,6 +171,10 @@ class ResponsesAdapter:
         effort = extra.pop("reasoning_effort", None) or self.effort
         if effort:
             kw["reasoning"] = {"effort": effort}
+        if "max_tokens" in extra:
+            max_output_tokens = extra.pop("max_tokens")
+            if isinstance(max_output_tokens, int) and max_output_tokens > 0:
+                kw["max_output_tokens"] = max_output_tokens
         if "parallel_tool_calls" in extra:
             kw["parallel_tool_calls"] = extra.pop("parallel_tool_calls")
         r = self.client.responses.create(**kw)
@@ -432,6 +436,7 @@ class CopilotAdapter:
             raise ValueError("Copilot provider supports only tool_choice='auto'")
         if extra.get("reasoning_effort"):
             raise ValueError("Copilot provider does not support --reasoning-effort in this bot")
+        extra.pop("max_tokens", None)
         unsupported = set(extra) - {"parallel_tool_calls", "reasoning_effort", "response_format",
                                     "timeout_seconds"}
         if unsupported:

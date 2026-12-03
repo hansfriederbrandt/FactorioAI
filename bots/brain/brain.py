@@ -889,7 +889,7 @@ class LLMStrategist:
                 if hasattr(self.client, "with_options") else self.client
             resp = client.chat.completions.create(
                 model=self.model, messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-                response_format={"type": "json_object"})
+                response_format={"type": "json_object"}, max_tokens=2048)
         except Exception as exc:  # noqa: BLE001 - a failed or slow call never stops the crew
             self.last_latency = round(time.monotonic() - t0, 1)
             self.log(f"[brain] model call failed after {self.last_latency} s ({str(exc)[:120]}); "

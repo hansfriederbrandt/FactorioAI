@@ -144,7 +144,8 @@ class LLMFixer:
             resp = client.chat.completions.create(
                 model=self.model, response_format={"type": "json_object"},
                 messages=[{"role": "system", "content": self.system},
-                          {"role": "user", "content": json.dumps(sit, separators=(",", ":"), default=str)}])
+                          {"role": "user", "content": json.dumps(sit, separators=(",", ":"), default=str)}],
+                max_tokens=1024)
         except Exception as exc:  # noqa: BLE001 - a failed call falls back to the rules
             self.log(f"[fixer] model call failed ({str(exc)[:100]}): rules")
             return self.rules.diagnose(sit)

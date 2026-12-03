@@ -353,6 +353,7 @@ def test_copilot_adapter_accepts_json_response_format():
         model="auto",
         messages=[{"role": "system", "content": "Return JSON."}],
         response_format={"type": "json_object"},
+        max_tokens=1024,
     )
 
 

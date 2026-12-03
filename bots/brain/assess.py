@@ -1353,7 +1353,8 @@ class LLMAssessor:
         resp = client.chat.completions.create(
             model=self.model, response_format={"type": "json_object"},
             messages=[{"role": "system", "content": self.system},
-                      {"role": "user", "content": json.dumps(sit, separators=(",", ":"))}])
+                      {"role": "user", "content": json.dumps(sit, separators=(",", ":"))}],
+            max_tokens=1024)
         self.calls += 1
         u = resp.usage
         if u is not None:

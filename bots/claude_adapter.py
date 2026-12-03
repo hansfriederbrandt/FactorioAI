@@ -97,8 +97,10 @@ class ClaudeAdapter:
         if fmt and (fmt.get("type") if isinstance(fmt, dict) else None) in ("json_object", "json_schema"):
             system = f"{system}\n\n{JSON_ONLY}" if system else JSON_ONLY
         effort = EFFORT.get(str(extra.pop("reasoning_effort", None) or self.default_effort or ""), None)
+        requested_max_tokens = extra.pop("max_tokens", None)
+        max_tokens = requested_max_tokens if isinstance(requested_max_tokens, int) and requested_max_tokens > 0 else MAX_TOKENS
         model = model or DEFAULT_MODEL
-        kw: dict[str, Any] = {"model": model, "max_tokens": MAX_TOKENS, "messages": msgs}
+        kw: dict[str, Any] = {"model": model, "max_tokens": max_tokens, "messages": msgs}
         if model.startswith(FALLBACK_MODELS):        # server-side refusal fallbacks: not on Haiku
             kw.update(betas=[FALLBACK_BETA], fallbacks="default")
         if system:
