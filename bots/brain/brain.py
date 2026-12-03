@@ -418,7 +418,7 @@ class ScriptedStrategist:
 
     @staticmethod
     def _bootstrap_resource_goal(rep: dict) -> dict | None:
-        """Keep measured bootstrap deficits ahead of unrelated opening goals."""
+        """Keep coal and stone bootstrap deficits separate from the plate-supply goal."""
         production = rep.get("production_per_min") or {}
         base_status = rep.get("base_status") or {}
         item_status = base_status.get("items") if isinstance(base_status, dict) else {}
@@ -443,13 +443,6 @@ class ScriptedStrategist:
                     used = float(status.get("used_per_min") or used)
             return made, used
 
-        if available("copper-plate"):
-            made, used = rate("copper-plate")
-            if max(5.0 - made, used - made, 0.0) > 0.0:
-                goal = ScriptedStrategist._measured_burner_plate_goal(rep, "copper-plate")
-                if goal is not None:
-                    return goal
-
         if available("coal"):
             made, used = rate("coal")
             deficit = max(5.0 - made, used - made, 0.0)
@@ -464,13 +457,6 @@ class ScriptedStrategist:
                 if count > 0:
                     return {"do": "build", "module": "burner_mine", "resource": "coal", "count": count,
                             "into": "chest", "reflex": "bootstrap-supply:coal"}
-
-        if available("iron-plate"):
-            made, used = rate("iron-plate")
-            if max(5.0 - made, used - made, 0.0) > 0.0:
-                goal = ScriptedStrategist._measured_burner_plate_goal(rep, "iron-plate")
-                if goal is not None:
-                    return goal
 
         if available("stone"):
             made, used = rate("stone")
@@ -621,7 +607,7 @@ class ScriptedStrategist:
             if g is not None and json.dumps(g, sort_keys=True) not in failed:
                 return {"note": f"{g.get('reflex', 'bootstrap supply')} is below the 5/min bootstrap target",
                         "doctrine": self.doctrine, "goals": [g]}
-        if "electric-mining-drill" not in done and self._count(rep, "steam_power") == 0:
+        if "electric-mining-drill" not in done:
             plate_gaps = []
             production = rep.get("production_per_min") or {}
             base_status = rep.get("base_status") or {}

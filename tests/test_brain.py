@@ -137,6 +137,28 @@ def test_copper_gap_precedes_unrelated_opening_builds_until_labs_exist():
     }
 
 
+def test_bootstrap_and_plate_supply_do_not_duplicate_plate_mine_goals():
+    from brain.brain import ScriptedStrategist
+
+    s = ScriptedStrategist()
+    rep = {
+        "base": [{"kind": "burner_mine", "resource": "iron-ore", "count": 2},
+                 {"kind": "burner_mine", "resource": "copper-ore", "count": 2}],
+        "researched": [],
+        "recent_results": [],
+        "research": {},
+        "production_per_min": {
+            "iron-plate": {"made": 3.2, "used": 14.1},
+            "copper-plate": {"made": 1.2, "used": 9.0},
+        },
+    }
+    bootstrap = s._bootstrap_resource_goal(rep)
+    plate = s._measured_burner_plate_goal(rep, "copper-plate")
+    assert bootstrap is None
+    assert plate is not None
+    assert plate["reflex"].startswith("plate-supply:")
+
+
 def test_bootstrap_iron_is_not_expanded_once_it_reaches_the_target():
     from brain.brain import ScriptedStrategist
 
