@@ -205,7 +205,7 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
         upgrades = mine_upgrades(crew)[:4]
     except Exception:  # noqa: BLE001
         upgrades = []
-    return {
+    out = {
         "agenda": shared,
         "bottleneck": neck,
         **({"science_frontier": frontier} if frontier else {}),
@@ -250,8 +250,8 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
         # per ore: what is left where we mine, how fast it goes, room for more drills, the next patch, the move
         "ore_outlook": _outlook(crew),
         "coal": crew.coal_budget(),
-        "foreman_priority": ["coal mines", "power"] + crew.foreman.priority + ["labs and factories", "plate mines",
-                                                                              "other"],
+        "foreman_priority": ["coal mines", "plate mines", "power"] + crew.foreman.priority + [
+            "labs and factories", "other"],
         "minutes_since_last_milestone": _since_milestone(w),
         # what the supervisor changed between your plans (urgent fixes, paused goals, foreman priority)
         "supervisor": (crew.supervisor.notes[-5:] if getattr(crew, "supervisor", None) else []),
@@ -266,6 +266,19 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
         "overseer": {"guidance": getattr(crew, "overseer_guidance", None),
                      "forbidden": [f["match"] for f in getattr(crew, "overseer_forbid", [])]},
     }
+    try:
+        opening = ScriptedStrategist().plan(out)
+        first = (opening.get("goals") or [None])[0]
+        resource_blocker = first if first and first.get("module") == "burner_mine" else None
+        if resource_blocker is None:
+            crew_blocker = crew.blocker()
+            resource_blocker = crew_blocker if crew_blocker and crew_blocker.get("module") == "burner_mine" else None
+    except Exception:  # noqa: BLE001 - the report must remain usable if the fallback book hits a malformed stub
+        resource_blocker = None
+    out["resource_blocker"] = resource_blocker
+    if resource_blocker is not None:
+        out["blocked_on"] = resource_blocker
+    return out
 
 
 def _brief_site(crew, s) -> dict:
@@ -689,7 +702,10 @@ alerts "used X/min, made Y/min"), plus about 30% headroom. An electric_mine row 
 (3.75 steel a minute each), a factory any per_minute. A gap of 70 iron plates a minute is one row of 5 drills, not
 another row of 4; a gap bigger than one build gets the biggest build now and more next time. An alert's "fix" is
 already sized this way.
-Energy first: power comes before building anything else. roadmap.power.demand_kw is what the network really
+Resource gate: "resource_blocker" is binding during the opening. When it is present, do not plan power, labs,
+research or any other downstream work ahead of it. Return that burner-mine goal (sized from the live gap) first,
+then continue only after the crew has it and the next blocker advances.
+After bootstrap resources are secured, energy comes before larger electric work. roadmap.power.demand_kw is what the network really
 draws (demand_source: measured by the game, or estimated), not every machine at full work: do not build power
 for full_load_kw. Keep roadmap.power.headroom_kw above ~1.5 MW (each
 steam_power adds 1.8 MW: the nearest station grows in place first, more boilers and engines on its own pump
@@ -878,6 +894,14 @@ class LLMStrategist:
         if self.cost_usd >= self.max_cost:
             out = self.fallback.plan(rep)
             out["note"] = "strategist budget spent: opening book"
+            return out
+        resource_blocker = rep.get("resource_blocker")
+        if isinstance(resource_blocker, dict) and resource_blocker.get("module") == "burner_mine":
+            out = self.fallback.plan(rep)
+            fallback_goals = [g for g in (out.get("goals") or []) if isinstance(g, dict)]
+            goal = fallback_goals[0] if fallback_goals else resource_blocker
+            out["note"] = "resource blocker: opening supply before power or labs"
+            out["goals"] = [goal]
             return out
         ms = ", ".join(f"{m['name']} ({m['points']})" for m in self.task.get("score", {}).get("milestones", []))
         system = PROMPT.format(title=self.task.get("title", ""), summary=self.task.get("summary", "").strip(),

@@ -207,6 +207,39 @@ def test_packet_iron_plate_gap_keeps_a_targeted_mine_goal_until_closed():
     assert "startup reserve" in trigger_cleared(StubCrew(), goal)
 
 
+def test_llm_strategist_does_not_plan_past_a_resource_blocker():
+    from brain.brain import LLMStrategist
+
+    class Fake:
+        def __init__(self):
+            self.sent = None
+            self.chat = type("C", (), {"completions": self})()
+
+        def create(self, **kw):
+            self.sent = kw
+            raise AssertionError("the model must not be called while bootstrap resources are missing")
+
+    client = Fake()
+    rep = {
+        "base": [{"kind": "burner_mine", "resource": "coal", "count": 2}],
+        "researched": [],
+        "recent_results": [],
+        "research": {},
+        "resource_blocker": {
+            "do": "build",
+            "module": "burner_mine",
+            "resource": "iron-ore",
+            "count": 2,
+            "into": "furnace",
+        },
+        "game_minute": 1.0,
+    }
+    out = LLMStrategist(client, "inkling-2-mini", {}, log=lambda *a: None).plan(rep)
+    assert out["goals"][0]["resource"] == "iron-ore"
+    assert "resource blocker" in out["note"]
+    assert client.sent is None
+
+
 def test_llm_strategist_times_its_call_and_falls_back():
     from brain.brain import LLMStrategist
 

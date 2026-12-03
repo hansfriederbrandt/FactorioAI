@@ -4026,6 +4026,16 @@ class Crew:
         if not self.coal_mines():                  # fuel from a chest, not from trees or hands
             return {"do": "build", "module": "burner_mine", "resource": "coal", "count": 2}
         if not b.of("steam_power"):
+            if self.burner_drills("iron-ore") < 2:
+                return {"do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 2,
+                        "into": "furnace"}
+            if self.burner_drills("stone") < 1:
+                return {"do": "build", "module": "burner_mine", "resource": "stone", "count": 1,
+                        "into": "chest"}
+            if self.burner_drills("copper-ore") < 2:
+                return {"do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 2,
+                        "into": "furnace"}
+        if not b.of("steam_power"):
             return {"do": "build", "module": "steam_power", "engines": 1}
         if not b.of("labs"):
             return {"do": "build", "module": "labs", "count": 2}
@@ -5405,13 +5415,21 @@ class Crew:
         out = [f"churn: {c}" for c in self.churn[-2:]]
         blk, drills = self.blocker(), self.burner_drills()
         if blk and blk.get("module") == "burner_mine" and drills:
-            out.insert(0, "no coal mine yet: every refuel is chopped or hand-mined. Build a coal mine "
-                          f"({blk}) before anything else; automation beats doing it by hand")
+            if blk.get("resource") == "coal":
+                hint = ("no coal mine yet: every refuel is chopped or hand-mined. Build a coal mine "
+                        f"({blk}) before anything else; automation beats doing it by hand")
+            else:
+                hint = (f"bootstrap resource missing: build the next burner mine "
+                        f"({blk}) before power or labs")
+            if not out:
+                out.insert(0, hint)
         elif blk and drills >= 8:
             what = blk.get("module") or blk.get("tech")
-            out.insert(0, f"{drills} burner drills already run: more burner mines unblock nothing. The base is "
-                          f"blocked on {what} ({blk}); put the next goals there. A failed build of it can be "
-                          "asked again: its chiplet remembers what the ground refused and tries other places")
+            hint = (f"{drills} burner drills already run: more burner mines unblock nothing. The base is "
+                    f"blocked on {what} ({blk}); put the next goals there. A failed build of it can be "
+                    "asked again: its chiplet remembers what the ground refused and tries other places")
+            if not out:
+                out.insert(0, hint)
         for s in self.base.sites:
             h, n = s.health, sum(s.health.values()) or 1
             if _depleted(s):

@@ -252,6 +252,10 @@ def test_blocker_points_past_burner_mines():
     assert crew.blocker()["resource"] == "coal"                 # fuel from a chest before anything else
     assert "no coal mine yet" in crew.hints()[0]
     _mine(crew, "coal")
+    assert crew.blocker()["resource"] == "stone"
+    _mine(crew, "stone")
+    assert crew.blocker()["resource"] == "copper-ore"
+    _mine(crew, "copper-ore", "copper-plate")
     assert crew.blocker()["module"] == "steam_power"
     assert "blocked on steam_power" in " | ".join(crew.hints())
     crew.w.fuel_units = lambda: 100
