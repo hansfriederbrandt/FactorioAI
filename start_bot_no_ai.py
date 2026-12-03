@@ -4,10 +4,12 @@
 #   --gamespeed SPEED (default 2; valid range 0.25-8)
 #   --game-minutes MINUTES / --game-length-minutes (default 60; range 1-10080)
 #   --watchdog-check-minutes MINUTES / --watchdog-interval-minutes (default 20; range 0-1440; 0 disables watchdog)
+#   --store-llm-answers (write watchdog LLM answers to llm_answers.jsonl)
 from __future__ import annotations
 
 import argparse
 import math
+import os
 import subprocess
 import sys
 
@@ -83,6 +85,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=20,
         help="minutes between Copilot watchdog reviews (0 disables and stops the watchdog)",
     )
+    parser.add_argument(
+        "--store-llm-answers",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="store raw and parsed watchdog LLM answers in llm_answers.jsonl inside the run folder",
+    )
     return parser
 
 
@@ -90,8 +98,9 @@ def run_arguments(
     game_minutes: float,
     specwaittime: int = SPECTATOR_WAIT_SECONDS,
     gamespeed: float = CLOCK_SPEED,
+    store_llm_answers: bool = False,
 ) -> list[str]:
-    return [
+    command = [
         "-m", "arena.cli", "local-run",
         "--backend", "factorio",
         "--task", TASK,
@@ -102,10 +111,14 @@ def run_arguments(
         "--game-minutes", format(game_minutes, "g"),
         "--monitor", str(MONITOR_PORT),
     ]
+    if store_llm_answers:
+        command.append("--store-llm-answers")
+    return command
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    os.environ["FACTORIOAI_STORE_LLM_ANSWERS"] = "1" if args.store_llm_answers else "0"
     reexec_with_system_python()
     executable, _ = check_launch_requirements(require_copilot=args.watchdog_check_minutes > 0)
     print(f"Starting the Factorio server and scripted brain; waiting up to {args.specwaittime} seconds for a spectator.")
@@ -131,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     monitor_url = f"http://127.0.0.1:{MONITOR_PORT}"
     process = make_run_process(
         executable,
-        run_arguments(args.game_minutes, args.specwaittime, args.gamespeed),
+        run_arguments(args.game_minutes, args.specwaittime, args.gamespeed, args.store_llm_answers),
     )
     try:
         wait_for_monitor(process, monitor_url)

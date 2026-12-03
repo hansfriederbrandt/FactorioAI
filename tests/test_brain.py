@@ -240,6 +240,41 @@ def test_llm_strategist_does_not_plan_past_a_resource_blocker():
     assert client.sent is None
 
 
+def test_llm_strategist_stores_raw_answer_in_run_folder(tmp_path):
+    from brain.brain import LLMStrategist
+
+    class Usage:
+        prompt_tokens, completion_tokens, prompt_tokens_details = 100, 20, None
+
+    class Fake:
+        def __init__(self):
+            self.chat = type("C", (), {"completions": self})()
+
+        def with_options(self, **kw):
+            return self
+
+        def create(self, **kw):
+            msg = type("M", (), {
+                "content": '{"note":"test answer","doctrine":"test doctrine","goals":[{"do":"wait","seconds":30}]}'
+            })()
+            return type("R", (), {
+                "usage": Usage(),
+                "choices": [type("Ch", (), {"message": msg})()],
+            })()
+
+    rep = {"base": [], "researched": [], "recent_results": [], "research": {}, "game_minute": 1.0}
+    strategist = LLMStrategist(Fake(), "test-model", {}, log=lambda *a: None,
+                               answer_log=tmp_path)
+    strategist.plan(rep)
+
+    path = tmp_path / "llm_answers.jsonl"
+    rows = [__import__("json").loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert rows[-1]["role"] == "strategist"
+    assert rows[-1]["model"] == "test-model"
+    assert '"test answer"' in rows[-1]["answer"]
+    assert rows[-1]["parsed"]["doctrine"] == "test doctrine"
+
+
 def test_llm_strategist_times_its_call_and_falls_back():
     from brain.brain import LLMStrategist
 

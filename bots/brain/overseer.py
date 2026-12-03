@@ -1178,7 +1178,7 @@ class Overseer:
     """A deep-thinking model, asked every `period_min` game minutes (sooner or later if it says so)."""
 
     def __init__(self, client: Any, model: str, effort: str | None = "high", period_min: float = 10.0,
-                 max_cost_usd: float = 5.0, log=print):
+                 max_cost_usd: float = 5.0, log=print, answer_log: str | Any | None = None):
         import openai_bot
         from .brain import GOAL_HELP
         self.client, self.model, self.effort, self.max_cost, self.log = client, model, effort, max_cost_usd, log
@@ -1190,6 +1190,7 @@ class Overseer:
         self.system = OVERSEE_PROMPT.format(goals=GOAL_HELP, starve=PLAN_STARVE_MIN)
         self.timeout_s = 300.0
         self.history: list[dict] = []                   # its last orders and what came of them
+        self.answer_log = answer_log
 
     def next_gap_min(self, d: dict) -> float:
         try:
@@ -1224,9 +1225,21 @@ class Overseer:
         if u is not None:
             cached = getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", 0) or 0
             self.cost_usd += self._prices.cost_usd(self.model, u.prompt_tokens, cached, u.completion_tokens) or 0.0
+            answer_usage = {
+                "prompt_tokens": u.prompt_tokens or 0,
+                "cached_tokens": cached,
+                "completion_tokens": u.completion_tokens or 0,
+            }
+        else:
+            answer_usage = None
+        raw_answer = resp.choices[0].message.content or "{}"
         try:
-            out = json.loads(resp.choices[0].message.content or "{}")
+            out = json.loads(raw_answer)
         except json.JSONDecodeError:
             out = {"assessment": "the overseer's answer was not JSON", "orders": []}
         out["latency_s"] = round(time.monotonic() - t0, 1)
+        if self.answer_log:
+            from .llm_log import log_answer
+            log_answer(self.answer_log, "overseer", self.model, raw_answer, parsed=out,
+                       usage=answer_usage, latency_s=out["latency_s"])
         return out if isinstance(out, dict) else {"assessment": "no orders", "orders": []}

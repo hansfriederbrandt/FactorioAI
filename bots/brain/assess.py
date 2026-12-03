@@ -1333,7 +1333,8 @@ Reply with JSON only:
 class LLMAssessor:
     """A fast model that reads the situation and amends the plan. Cost-capped; falls back to rules only."""
 
-    def __init__(self, client: Any, model: str, max_cost_usd: float = 1.0, log=print):
+    def __init__(self, client: Any, model: str, max_cost_usd: float = 1.0, log=print,
+                 answer_log: str | Any | None = None):
         import openai_bot
         from .brain import GOAL_HELP
         self.client, self.model, self.max_cost, self.log = client, model, max_cost_usd, log
@@ -1343,6 +1344,7 @@ class LLMAssessor:
         self.calls = 0
         self.system = ASSESS_PROMPT.format(goals=GOAL_HELP)
         self.timeout_s = 45.0
+        self.answer_log = answer_log
 
     def decide(self, sit: dict, alerts: list[dict], answered: set[str]) -> dict:
         if self.cost_usd >= self.max_cost:
@@ -1361,10 +1363,22 @@ class LLMAssessor:
         if u is not None:
             cached = getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", 0) or 0
             self.cost_usd += self._prices.cost_usd(self.model, u.prompt_tokens, cached, u.completion_tokens) or 0.0
+            answer_usage = {
+                "prompt_tokens": u.prompt_tokens or 0,
+                "cached_tokens": cached,
+                "completion_tokens": u.completion_tokens or 0,
+            }
+        else:
+            answer_usage = None
+        raw_answer = resp.choices[0].message.content or ""
         try:
-            out = json.loads(resp.choices[0].message.content or "{}")
+            out = json.loads(raw_answer or "{}")
         except json.JSONDecodeError:
             out = {}
+        if self.answer_log:
+            from .llm_log import log_answer
+            log_answer(self.answer_log, "assessor", self.model, raw_answer, parsed=out,
+                       usage=answer_usage)
         goals = [g for g in out.get("urgent_goals") or [] if isinstance(g, dict) and g.get("do") in GOAL_DOS][:3]
         pr = out.get("priority")
         return {"note": str(out.get("note", ""))[:240], "urgent_goals": goals, "interrupt": bool(out.get("interrupt")),

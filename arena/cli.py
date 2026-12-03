@@ -133,6 +133,7 @@ def cmd_local_run(args) -> None:
             if url:
                 print(f"monitor: {url}#{session.id}", flush=True)
         copilot_clients = ExitStack()
+        llm_answer_log = s.runs_dir / session.id if args.store_llm_answers else None
 
         def own_copilot(client):
             if args.provider == "copilot":
@@ -215,7 +216,8 @@ def cmd_local_run(args) -> None:
                         else "gpt-6.1-sol")
                     strategist = LLMStrategist(own_copilot(openai_bot.make_client(args.provider, args.base_url, None)), model,
                                                session.task.public(), max_cost_usd=max_cost,
-                                               log=lambda *a: print(*a, flush=True))
+                                               log=lambda *a: print(*a, flush=True),
+                                               answer_log=llm_answer_log)
                     if args.provider == "copilot":
                         print(f"brain bot, strategist {model} (Copilot SDK; USD cost caps unavailable)", flush=True)
                     elif args.provider == "nib":
@@ -228,7 +230,8 @@ def cmd_local_run(args) -> None:
                     designer = make_designer(args.designer_model or designer_model,
                                              None if args.provider == "nib" or args.designer_effort == "none"
                                              else args.designer_effort,
-                                             args.designer_max_cost or max_cost, args.provider, args.base_url)
+                                             args.designer_max_cost or max_cost, args.provider, args.base_url,
+                                             answer_log=llm_answer_log)
                     own_copilot(designer.client)
                     cost_text = "no USD cost estimate" if args.provider == "nib" else f"cost cap ${designer.max_cost}"
                     print(f"factory chiplets: placer {args.placer}, designer {designer.model} "
@@ -240,7 +243,8 @@ def cmd_local_run(args) -> None:
                     from dotenv_lite import load_env  # type: ignore
                     load_env()
                     assessor = LLMAssessor(own_copilot(openai_bot.make_client(args.provider, args.base_url, None)), assessor_model,
-                                           max_cost_usd=args.assessor_max_cost, log=lambda *a: print(*a, flush=True))
+                                           max_cost_usd=args.assessor_max_cost, log=lambda *a: print(*a, flush=True),
+                                           answer_log=llm_answer_log)
                     cap_text = "Copilot credits; USD cap unavailable" if args.provider == "copilot" else \
                         "no USD cost estimate" if args.provider == "nib" else \
                         f"cost cap ${args.assessor_max_cost}"
@@ -253,7 +257,7 @@ def cmd_local_run(args) -> None:
                     load_env()
                     fixer = LLMFixer(own_copilot(openai_bot.make_client(args.provider, args.base_url, None)),
                                      args.fixer_model or assessor_model, max_cost_usd=args.fixer_max_cost,
-                                     log=lambda *a: print(*a, flush=True))
+                                     log=lambda *a: print(*a, flush=True), answer_log=llm_answer_log)
                     cap_text = "Copilot credits; USD cap unavailable" if args.provider == "copilot" else \
                         "no USD cost estimate" if args.provider == "nib" else \
                         f"cost cap ${args.fixer_max_cost}"
@@ -272,7 +276,7 @@ def cmd_local_run(args) -> None:
                                         or args.overseer_effort == "none"
                                         else args.overseer_effort,
                                         period_min=args.overseer_minutes, max_cost_usd=args.overseer_max_cost,
-                                        log=lambda *a: print(*a, flush=True))
+                                        log=lambda *a: print(*a, flush=True), answer_log=llm_answer_log)
                     cap_text = "Copilot credits; USD cap unavailable" if args.provider == "copilot" else \
                         "no USD cost estimate" if args.provider == "nib" else \
                         f"cost cap ${args.overseer_max_cost}"
@@ -288,7 +292,8 @@ def cmd_local_run(args) -> None:
                         designer = make_designer(args.designer_model or designer_model,
                                                  None if args.provider == "nib" or args.designer_effort == "none"
                                                  else args.designer_effort,
-                                                 args.designer_max_cost or max_cost, args.provider, args.base_url)
+                                                 args.designer_max_cost or max_cost, args.provider, args.base_url,
+                                                 answer_log=llm_answer_log)
                         own_copilot(designer.client)
                     chiplets = ChipletDesigner(designer, mode=args.designs, log=lambda *a: print(*a, flush=True))
                     placer = "llm"                        # factory floors: the designer first too
@@ -621,6 +626,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--api", choices=["chat", "responses"],
                    help="openai bot: OpenAI API (default: responses for provider openai, chat otherwise)")
     p.add_argument("--no-replay-page", action="store_true", help="skip writing runs/.../replay.html")
+    p.add_argument("--store-llm-answers", action="store_true",
+                   help="brain bot: store raw and parsed LLM answers in the run folder's llm_answers.jsonl")
     p.add_argument("--resume", metavar="RUN_ID[:SAVE]",
                    help="factorio + brain: carry a saved run on (same run folder; newest save unless named). "
                         "Saves are made every --autosave game minutes and from the monitor's Saves tab")

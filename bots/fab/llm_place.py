@@ -360,7 +360,8 @@ class LLMDesigner:
     reasoning_effort: let a reasoning model think before it draws (OpenAI Responses API). Floor plans are
     spatial puzzles, so a stronger model with some reasoning places machines that route far more often."""
 
-    def __init__(self, client, model: str, max_cost_usd: float = 1.0, reasoning_effort: str | None = None):
+    def __init__(self, client, model: str, max_cost_usd: float = 1.0, reasoning_effort: str | None = None,
+                 answer_log: str | None = None):
         import openai_bot
         self.model, self.max_cost, self.effort = model, max_cost_usd, reasoning_effort
         if getattr(client, "is_claude", False):       # Claude: its adapter takes the effort itself
@@ -371,6 +372,7 @@ class LLMDesigner:
         self._prices = openai_bot
         self.cost_usd = 0.0
         self.calls = 0
+        self.answer_log = answer_log
 
     def chat(self, messages: list[dict]) -> str:
         if self.cost_usd >= self.max_cost:
@@ -388,7 +390,18 @@ class LLMDesigner:
         if u is not None:
             cached = getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", 0) or 0
             self.cost_usd += self._prices.cost_usd(self.model, u.prompt_tokens, cached, u.completion_tokens) or 0.0
-        return resp.choices[0].message.content or "{}"
+            answer_usage = {
+                "prompt_tokens": u.prompt_tokens or 0,
+                "cached_tokens": cached,
+                "completion_tokens": u.completion_tokens or 0,
+            }
+        else:
+            answer_usage = None
+        answer = resp.choices[0].message.content or "{}"
+        if self.answer_log:
+            from brain.llm_log import log_answer
+            log_answer(self.answer_log, "designer", self.model, answer, usage=answer_usage)
+        return answer
 
 
 class LayoutSession:

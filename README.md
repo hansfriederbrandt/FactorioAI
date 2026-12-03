@@ -65,6 +65,11 @@ python .\start_bot.py --no-ai
 
 `--ai` (the default) enables the Copilot strategist and overseer. `--no-ai` uses the scripted strategist and disables the overseer.
 
+To store raw and parsed model answers for a run, add `--store-llm-answers` to a bot
+launcher. The option writes `llm_answers.jsonl` in that run's folder under
+`runs/local/<run-id>/`. It records strategist, assessor, overseer, fixer, designer,
+and watchdog answers where those roles run.
+
 To run with the scripted strategist instead of an AI strategist using the dedicated launcher:
 
 ```powershell

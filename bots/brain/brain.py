@@ -876,7 +876,7 @@ Reply with JSON only:
 
 class LLMStrategist:
     def __init__(self, client: Any, model: str, task: dict, max_cost_usd: float = 2.0, log=print,
-                 fallback: ScriptedStrategist | None = None):
+                 fallback: ScriptedStrategist | None = None, answer_log: str | Any | None = None):
         import openai_bot  # prices
         self.client, self.model, self.task, self.max_cost, self.log = client, model, task, max_cost_usd, log
         self._prices = openai_bot
@@ -889,6 +889,7 @@ class LLMStrategist:
         self.timeout_s = 120.0          # the OpenAI client's own default is 10 minutes plus retries
         self.last_latency = 0.0
         self.fallback = fallback or ScriptedStrategist()
+        self.answer_log = answer_log
 
     def plan(self, rep: dict) -> dict:
         if self.cost_usd >= self.max_cost:
@@ -931,10 +932,22 @@ class LLMStrategist:
             self.tokens["prompt"] += u.prompt_tokens or 0
             self.tokens["cached"] += cached
             self.tokens["completion"] += u.completion_tokens or 0
+            answer_usage = {
+                "prompt_tokens": u.prompt_tokens or 0,
+                "cached_tokens": cached,
+                "completion_tokens": u.completion_tokens or 0,
+            }
+        else:
+            answer_usage = None
         try:
             out = json.loads(resp.choices[0].message.content or "{}")
         except json.JSONDecodeError:
             out = {}
+        raw_answer = resp.choices[0].message.content or ""
+        if self.answer_log:
+            from .llm_log import log_answer
+            log_answer(self.answer_log, "strategist", self.model, raw_answer, parsed=out,
+                       usage=answer_usage, latency_s=self.last_latency)
         goals = [g for g in out.get("goals") or [] if isinstance(g, dict) and g.get("do") in
                  ("build", "research", "stock", "remove", "replace", "connect", "design", "wait", "feed",
                   "priority", "link", "link_science", "relink", "upgrade", "grow", "scout", "repair", "repipe", "purge",

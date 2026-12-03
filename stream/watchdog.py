@@ -795,7 +795,8 @@ def _create_copilot_response(client, model: str, messages: list[dict], tools: li
 
 def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
                 state: dict | None = None, max_turns: int = COPILOT_REVIEW_TURNS,
-                timeout_seconds: float = COPILOT_REQUEST_TIMEOUT_SECONDS) -> dict:
+                timeout_seconds: float = COPILOT_REQUEST_TIMEOUT_SECONDS,
+                answer_log: Path | None = None, role: str = "watchdog") -> dict:
     """Run Copilot through the project's authenticated adapter and narrowly scoped custom tools."""
     from bots.openai_bot import make_client, parse_args
     model = model or COPILOT_WATCHDOG_MODEL
@@ -823,6 +824,29 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
             message = response.choices[0].message
             calls = list(message.tool_calls or [])
             content = message.content or ""
+            if answer_log is not None:
+                from bots.brain.llm_log import log_answer
+                usage = getattr(response, "usage", None)
+                usage_row = None
+                if usage is not None:
+                    usage_row = {
+                        "prompt_tokens": getattr(usage, "prompt_tokens", None),
+                        "completion_tokens": getattr(usage, "completion_tokens", None),
+                        "cached_tokens": getattr(
+                            getattr(usage, "prompt_tokens_details", None), "cached_tokens", 0
+                        ) or 0,
+                    }
+                if calls:
+                    tool_calls = []
+                    for call in calls:
+                        function = getattr(call, "function", None)
+                        tool_calls.append({
+                            "id": getattr(call, "id", None),
+                            "name": getattr(function, "name", None),
+                            "arguments": getattr(function, "arguments", None),
+                        })
+                    log_answer(answer_log, role, model or "", content, usage=usage_row,
+                               extra={"turn": turn, "tool_calls": tool_calls})
             if not calls:
                 candidates = [content]
                 decoder = json.JSONDecoder()
@@ -860,6 +884,17 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
                             continue
                         if not isinstance(result.get("fixed"), bool) or not isinstance(result.get("restart"), bool):
                             continue
+                    if answer_log is not None:
+                        from bots.brain.llm_log import log_answer
+                        usage = getattr(response, "usage", None)
+                        usage_row = None
+                        if usage is not None:
+                            usage_row = {
+                                "prompt_tokens": getattr(usage, "prompt_tokens", None),
+                                "completion_tokens": getattr(usage, "completion_tokens", None),
+                            }
+                        log_answer(answer_log, role, model or "", content, parsed=result,
+                                   usage=usage_row, extra={"turn": turn})
                     return result
                 if turn + 1 < max_turns:
                     messages.append({"role": "assistant", "content": content})
@@ -867,7 +902,11 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
                         "Your previous reply was not the required JSON object. "
                         "Return ONLY the complete valid JSON object now, without markdown or surrounding text."})
                     continue
-                return {"error": "Copilot did not return a JSON object", "raw": content[-1500:]}
+                error = {"error": "Copilot did not return a JSON object", "raw": content[-1500:]}
+                if answer_log is not None:
+                    from bots.brain.llm_log import log_answer
+                    log_answer(answer_log, role, model or "", content, parsed=error, extra={"turn": turn})
+                return error
             messages.append({"role": "assistant", "content": content, "tool_calls": [
                 {"id": call.id, "type": "function", "function": {
                     "name": call.function.name,
@@ -1329,7 +1368,9 @@ class Watchdog:
         out = run_copilot(REVIEW_PROMPT.format(packet=json.dumps(p, indent=2, default=str), scope=scope,
                                                unsure=self.a.unsure_interval),
                           self.a.model, edits=False, state=state, max_turns=COPILOT_REVIEW_TURNS,
-                          timeout_seconds=COPILOT_REQUEST_TIMEOUT_SECONDS)
+                          timeout_seconds=COPILOT_REQUEST_TIMEOUT_SECONDS,
+                          answer_log=d if os.environ.get("FACTORIOAI_STORE_LLM_ANSWERS") == "1" else None,
+                          role="watchdog-review")
         write_status(last_review_usage=state.get("usage"), last_review_model=self.a.model or COPILOT_WATCHDOG_MODEL)
         if "error" not in out and out.get("verdict") in ("problems", "stuck"):
             out["findings"] = _review_findings(out)
@@ -1472,7 +1513,9 @@ class Watchdog:
                                             finding_title=finding_title, finding_description=finding_description,
                                             text=text or "(no extra instructions)"),
                           self.a.model, edits=True, state=state, max_turns=COPILOT_FIX_TURNS,
-                          timeout_seconds=COPILOT_REQUEST_TIMEOUT_SECONDS)
+                          timeout_seconds=COPILOT_REQUEST_TIMEOUT_SECONDS,
+                          answer_log=d if os.environ.get("FACTORIOAI_STORE_LLM_ANSWERS") == "1" else None,
+                          role="watchdog-fix")
         (REVIEWS / f"{time.strftime('%Y%m%d-%H%M%S')}-{d.name}-fix.json").write_text(json.dumps(out, indent=2),
                                                                                      encoding="utf-8")
         if "error" in out:
@@ -1883,7 +1926,9 @@ def run_postmortem(d: Path, model: str | None = None) -> dict:
     pp.write_text(json.dumps(p, indent=2, default=str), encoding="utf-8")
     out = run_copilot(POSTMORTEM_PROMPT.format(packet=json.dumps(p, indent=2, default=str)),
                       model, edits=False, max_turns=COPILOT_REVIEW_TURNS,
-                      timeout_seconds=COPILOT_REQUEST_TIMEOUT_SECONDS)
+                      timeout_seconds=COPILOT_REQUEST_TIMEOUT_SECONDS,
+                      answer_log=d if os.environ.get("FACTORIOAI_STORE_LLM_ANSWERS") == "1" else None,
+                      role="watchdog-postmortem")
     vp = REVIEWS / f"{stamp}-{d.name}-postmortem-verdict.json"
     vp.write_text(json.dumps(out, indent=2), encoding="utf-8")
     if "error" in out:

@@ -121,7 +121,8 @@ Reply with JSON only: {"note": "what is wrong, in one sentence", "fixes": [...]}
 
 
 class LLMFixer:
-    def __init__(self, client: Any, model: str, max_cost_usd: float = 1.0, log=print):
+    def __init__(self, client: Any, model: str, max_cost_usd: float = 1.0, log=print,
+                 answer_log: str | Any | None = None):
         import openai_bot
         from .brain import GOAL_HELP
         self.client, self.model, self.max_cost, self.log = client, model, max_cost_usd, log
@@ -132,6 +133,7 @@ class LLMFixer:
         self.system = PROMPT.replace("{goals}", GOAL_HELP)   # the menu's JSON braces are literal
         self.rules = RuleFixer()
         self.timeout_s = 60.0
+        self.answer_log = answer_log
 
     def diagnose(self, sit: dict) -> dict:
         if self.cost_usd >= self.max_cost:
@@ -155,10 +157,22 @@ class LLMFixer:
         if u is not None:
             cached = getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", 0) or 0
             self.cost_usd += self._prices.cost_usd(self.model, u.prompt_tokens, cached, u.completion_tokens) or 0.0
+            answer_usage = {
+                "prompt_tokens": u.prompt_tokens or 0,
+                "cached_tokens": cached,
+                "completion_tokens": u.completion_tokens or 0,
+            }
+        else:
+            answer_usage = None
+        raw_answer = resp.choices[0].message.content or ""
         try:
-            out = json.loads(resp.choices[0].message.content or "{}")
+            out = json.loads(raw_answer or "{}")
         except json.JSONDecodeError:
             out = {}
+        if self.answer_log:
+            from .llm_log import log_answer
+            log_answer(self.answer_log, "fixer", self.model, raw_answer, parsed=out,
+                       usage=answer_usage)
         fixes = [f for f in out.get("fixes") or [] if isinstance(f, dict) and f.get("fix") in FIXES][:3]
         return {"note": str(out.get("note", ""))[:240], "fixes": fixes or self.rules.diagnose(sit)["fixes"]}
 

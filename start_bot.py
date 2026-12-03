@@ -7,10 +7,12 @@
 #   --model MODEL (default mai-code-2-flash)
 #   --overseer-model MODEL (default mai-code-2-flash)
 #   --ai / --no-ai (AI strategist and overseer; default --ai)
+#   --store-llm-answers (write raw/parsed model answers to llm_answers.jsonl)
 from __future__ import annotations
 
 import argparse
 import math
+import os
 import subprocess
 import sys
 
@@ -101,6 +103,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="enable the AI strategist and overseer (use --no-ai for the scripted strategist with no overseer)",
     )
+    parser.add_argument(
+        "--store-llm-answers",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="store raw and parsed brain/watchdog LLM answers in llm_answers.jsonl inside the run folder",
+    )
     return parser
 
 
@@ -111,6 +119,7 @@ def run_arguments(
     gamespeed: float = CLOCK_SPEED,
     ai: bool = True,
     overseer_model: str = DEFAULT_MODEL,
+    store_llm_answers: bool = False,
 ) -> list[str]:
     command = [
         "-m", "arena.cli", "local-run",
@@ -136,11 +145,14 @@ def run_arguments(
             "--strategist", "scripted",
             "--no-overseer",
         ])
+    if store_llm_answers:
+        command.append("--store-llm-answers")
     return command
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    os.environ["FACTORIOAI_STORE_LLM_ANSWERS"] = "1" if args.store_llm_answers else "0"
     reexec_with_system_python()
     executable, _ = check_launch_requirements()
     print(f"Starting the Factorio server and bot; waiting up to {args.specwaittime} seconds for a spectator.")
@@ -171,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
             args.gamespeed,
             args.ai,
             args.overseer_model,
+            args.store_llm_answers,
         ),
     )
     try:

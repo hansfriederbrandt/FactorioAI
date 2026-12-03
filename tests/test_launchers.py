@@ -92,6 +92,22 @@ def test_nib_launcher_defaults_to_local_nib_provider():
     assert command[command.index("--base-url") + 1] == "http://127.0.0.1:4444/v1"
 
 
+@pytest.mark.parametrize(
+    "launcher",
+    [start_bot, start_bot_nib, start_bot_no_ai, start_bot_atlas],
+)
+def test_launchers_accept_store_llm_answers(launcher):
+    args = launcher.build_parser().parse_args(["--store-llm-answers"])
+    assert args.store_llm_answers is True
+
+
+def test_launcher_commands_forward_store_llm_answers():
+    assert "--store-llm-answers" in start_bot.run_arguments(60, store_llm_answers=True)
+    assert "--store-llm-answers" in start_bot_nib.run_arguments(60, store_llm_answers=True)
+    assert "--store-llm-answers" in start_bot_no_ai.run_arguments(60, store_llm_answers=True)
+    assert "--store-llm-answers" in start_bot_atlas.run_arguments(60, store_llm_answers=True)
+
+
 def test_stop_nib_reports_no_running_server(monkeypatch, capsys):
     monkeypatch.setattr(stop_nib.shutil, "which", lambda name: "wsl.exe" if name == "wsl.exe" else None)
     monkeypatch.setattr(stop_nib, "nib_running", lambda timeout=1.0: False)
@@ -145,6 +161,17 @@ def test_arena_local_run_accepts_nib_base_url(monkeypatch):
 
     assert captured["provider"] == "nib"
     assert captured["base_url"] == "http://127.0.0.1:4444/v1"
+
+
+def test_arena_local_run_accepts_store_llm_answers(monkeypatch):
+    import arena.cli
+
+    captured = {}
+    monkeypatch.setattr(arena.cli, "cmd_local_run", lambda args: captured.update(vars(args)))
+
+    arena.cli.main(["local-run", "--store-llm-answers"])
+
+    assert captured["store_llm_answers"] is True
 
 
 def test_arena_nib_model_environment_default(monkeypatch):

@@ -7,6 +7,7 @@
 #   --model MODEL (default inkling-2-mini)
 #   --overseer-model MODEL (default inkling-2-mini)
 #   --nib-url URL (default http://127.0.0.1:4444/v1)
+#   --store-llm-answers (write raw/parsed model answers to llm_answers.jsonl)
 from __future__ import annotations
 
 import argparse
@@ -115,6 +116,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="enable the AI strategist and overseer (use --no-ai for the scripted strategist)",
     )
+    parser.add_argument(
+        "--store-llm-answers",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="store raw and parsed brain/watchdog LLM answers in llm_answers.jsonl inside the run folder",
+    )
     return parser
 
 
@@ -138,6 +145,7 @@ def run_arguments(
     ai: bool = True,
     overseer_model: str | None = None,
     nib_url: str = DEFAULT_NIB_URL,
+    store_llm_answers: bool = False,
 ) -> list[str]:
     command = [
         "-m", "arena.cli", "local-run",
@@ -163,11 +171,14 @@ def run_arguments(
             "--strategist", "scripted",
             "--no-overseer",
         ])
+    if store_llm_answers:
+        command.append("--store-llm-answers")
     return command
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    os.environ["FACTORIOAI_STORE_LLM_ANSWERS"] = "1" if args.store_llm_answers else "0"
     reexec_with_system_python()
     executable, _ = check_launch_requirements(
         require_copilot=args.watchdog_check_minutes > 0,
@@ -221,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
             args.ai,
             args.overseer_model,
             args.nib_url,
+            args.store_llm_answers,
         ),
     )
     try:
