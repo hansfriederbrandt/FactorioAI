@@ -207,6 +207,56 @@ def test_packet_iron_plate_gap_keeps_a_targeted_mine_goal_until_closed():
     assert "startup reserve" in trigger_cleared(StubCrew(), goal)
 
 
+def test_nib_requests_are_serialized_across_managers():
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    import openai_bot
+
+    class NibClient:
+        _factorioai_nib = True
+
+    client = NibClient()
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    second_entered = threading.Event()
+
+    def first():
+        def work():
+            first_entered.set()
+            release_first.wait(timeout=2)
+            return "first"
+        return openai_bot.serial_nib_call(client, work)
+
+    def second():
+        def work():
+            second_entered.set()
+            return "second"
+        return openai_bot.serial_nib_call(client, work)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_future = pool.submit(first)
+        assert first_entered.wait(timeout=1)
+        second_future = pool.submit(second)
+        time.sleep(0.05)
+        assert not second_entered.is_set()
+        release_first.set()
+        assert first_future.result(timeout=1) == "first"
+        assert second_future.result(timeout=1) == "second"
+        assert second_entered.is_set()
+
+
+def test_nib_client_is_marked_for_serial_requests():
+    import openai_bot
+    previous = openai_bot._NIB_SERIAL_ENABLED
+    try:
+        client = openai_bot.make_client("nib", "http://127.0.0.1:4444/v1", None)
+        assert getattr(client, "_factorioai_nib", False) is True
+        assert getattr(client, "_factorioai_output_tokens", None) == 6000
+    finally:
+        openai_bot._NIB_SERIAL_ENABLED = previous
+
+
 def test_llm_strategist_does_not_plan_past_a_resource_blocker():
     from brain.brain import LLMStrategist
 

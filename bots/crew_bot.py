@@ -444,9 +444,16 @@ class LLMDirector:
         msgs = [{"role": "system", "content": DIRECTOR_PROMPT.format(skills=skills)},
                 {"role": "user", "content": json.dumps(report, separators=(",", ":"))}]
         nib_limit = getattr(self.client, "_factorioai_output_tokens", None)
-        resp = self.client.chat.completions.create(model=self.model, messages=msgs,
-                                                   response_format={"type": "json_object"},
-                                                   max_tokens=nib_limit or 1024)
+        import openai_bot
+        resp = openai_bot.serial_nib_call(
+            self.client,
+            lambda: self.client.chat.completions.create(
+                model=self.model,
+                messages=msgs,
+                response_format={"type": "json_object"},
+                max_tokens=nib_limit or 1024,
+            ),
+        )
         self.calls += 1
         u = resp.usage
         cached = getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", 0) or 0

@@ -70,6 +70,9 @@ launcher. The option writes `llm_answers.jsonl` in that run's folder under
 `runs/local/<run-id>/`. It records strategist, assessor, overseer, fixer, designer,
 and watchdog answers where those roles run.
 
+When `--provider nib` is used, Nib chat-completion requests are process-wide serialized:
+one manager waits until the active manager's request has finished before sending another.
+
 To run with the scripted strategist instead of an AI strategist using the dedicated launcher:
 
 ```powershell

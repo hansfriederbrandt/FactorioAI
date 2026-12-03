@@ -63,6 +63,18 @@ from arena_sdk import ArenaClient, Run  # noqa: E402
 from llm_common import budgets_spent, dumps, finish, run_tool, system_prompt, tool_specs  # noqa: E402
 from memory import BATCH_PROMPT, MEMO_PROPERTY, MEMORY_PROMPT, Ledger  # noqa: E402
 
+_NIB_REQUEST_LOCK = threading.RLock()
+_NIB_SERIAL_ENABLED = False
+
+
+def serial_nib_call(client: Any, call: Callable[[], Any]) -> Any:
+    """Nib: allow only one in-flight chat-completions request in this process."""
+    if getattr(client, "_factorioai_nib", False) or _NIB_SERIAL_ENABLED:
+        with _NIB_REQUEST_LOCK:
+            return call()
+    return call()
+
+
 PROVIDERS: dict[str, dict[str, Any]] = {
     "openai": {"base_url": None, "key_env": "OPENAI_API_KEY", "model": "gpt-6.1-terra"},
     "ollama": {"base_url": "http://localhost:11434/v1", "key_env": None, "model": "qwen3:8b"},
@@ -201,6 +213,7 @@ class ResponsesAdapter:
 
 
 def make_client(provider: str, base_url: str | None, api_key: str | None):
+    global _NIB_SERIAL_ENABLED
     if provider == "copilot":
         if base_url or api_key:
             raise ValueError("Copilot authentication uses your signed-in account, not an API key or base URL")
@@ -217,6 +230,7 @@ def make_client(provider: str, base_url: str | None, api_key: str | None):
     cfg = PROVIDERS.get(provider, {})
     if provider == "nib":
         base_url = base_url or os.environ.get("NIB_BASE_URL") or cfg.get("base_url")
+        _NIB_SERIAL_ENABLED = True
     else:
         base_url = base_url or cfg.get("base_url")
     if api_key is None:
@@ -227,6 +241,7 @@ def make_client(provider: str, base_url: str | None, api_key: str | None):
     # The OpenAI client insists on a key; local Ollama ignores it.
     client = openai.OpenAI(base_url=base_url, api_key=api_key or "unused")
     client._factorioai_output_tokens = 6000 if provider == "nib" else None
+    client._factorioai_nib = provider == "nib"
     return client
 
 
@@ -606,8 +621,16 @@ def play(run: Run, task: dict, constants: dict, client, model: str, strict: bool
                 break
             stats.turns += 1
             try:
-                resp = client.chat.completions.create(model=model, messages=request(), tools=tools,
-                                                      tool_choice="auto", **extra)
+                resp = serial_nib_call(
+                    client,
+                    lambda: client.chat.completions.create(
+                        model=model,
+                        messages=request(),
+                        tools=tools,
+                        tool_choice="auto",
+                        **extra,
+                    ),
+                )
             except Exception as e:  # noqa: BLE001
                 # e.g. gpt-6.1-terra: "Function tools with reasoning_effort are not supported ... set
                 # reasoning_effort to 'none'". Nothing is billed for the refused call; retry once that way.
@@ -616,8 +639,16 @@ def play(run: Run, task: dict, constants: dict, client, model: str, strict: bool
                 log("model refuses tools with reasoning on; retrying with reasoning_effort='none'")
                 extra["reasoning_effort"] = "none"
                 stats.errors.append("reasoning_effort set to 'none' (the model refused tools with reasoning)")
-                resp = client.chat.completions.create(model=model, messages=request(), tools=tools,
-                                                      tool_choice="auto", **extra)
+                resp = serial_nib_call(
+                    client,
+                    lambda: client.chat.completions.create(
+                        model=model,
+                        messages=request(),
+                        tools=tools,
+                        tool_choice="auto",
+                        **extra,
+                    ),
+                )
             usage = getattr(resp, "usage", None)
             if usage:
                 stats.prompt_tokens = (stats.prompt_tokens or 0) + (usage.prompt_tokens or 0)

@@ -892,6 +892,7 @@ class LLMStrategist:
         self.answer_log = answer_log
 
     def plan(self, rep: dict) -> dict:
+        import openai_bot
         if self.cost_usd >= self.max_cost:
             out = self.fallback.plan(rep)
             out["note"] = "strategist budget spent: opening book"
@@ -913,9 +914,15 @@ class LLMStrategist:
             nib_limit = getattr(self.client, "_factorioai_output_tokens", None)
             client = self.client.with_options(timeout=self.timeout_s, max_retries=1) \
                 if hasattr(self.client, "with_options") else self.client
-            resp = client.chat.completions.create(
-                model=self.model, messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-                response_format={"type": "json_object"}, max_tokens=nib_limit or 2048)
+            resp = openai_bot.serial_nib_call(
+                client,
+                lambda: client.chat.completions.create(
+                    model=self.model,
+                    messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+                    response_format={"type": "json_object"},
+                    max_tokens=nib_limit or 2048,
+                ),
+            )
         except Exception as exc:  # noqa: BLE001 - a failed or slow call never stops the crew
             self.last_latency = round(time.monotonic() - t0, 1)
             self.log(f"[brain] model call failed after {self.last_latency} s ({str(exc)[:120]}); "

@@ -1209,17 +1209,32 @@ class Overseer:
         t0 = time.monotonic()
         try:
             nib_limit = getattr(self.client, "_factorioai_output_tokens", None)
-            resp = client.chat.completions.create(model=self.model, messages=msgs,
-                                                  response_format={"type": "json_object"},
-                                                  max_tokens=nib_limit or 2048, **kw)
+            import openai_bot
+            resp = openai_bot.serial_nib_call(
+                client,
+                lambda: client.chat.completions.create(
+                    model=self.model,
+                    messages=msgs,
+                    response_format={"type": "json_object"},
+                    max_tokens=nib_limit or 2048,
+                    **kw,
+                ),
+            )
         except Exception as exc:  # noqa: BLE001 - a model that refuses reasoning_effort: once without it
             if not kw or "reasoning" not in str(exc):
                 raise
             self.log(f"[overseer] {self.model} refused reasoning_effort={self.effort}; asking without it")
             self.effort = None
-            resp = client.chat.completions.create(model=self.model, messages=msgs,
-                                                  response_format={"type": "json_object"},
-                                                  max_tokens=nib_limit or 2048)
+            import openai_bot
+            resp = openai_bot.serial_nib_call(
+                client,
+                lambda: client.chat.completions.create(
+                    model=self.model,
+                    messages=msgs,
+                    response_format={"type": "json_object"},
+                    max_tokens=nib_limit or 2048,
+                ),
+            )
         self.calls += 1
         u = resp.usage
         if u is not None:

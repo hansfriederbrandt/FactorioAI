@@ -379,12 +379,26 @@ class LLMDesigner:
             raise RuntimeError("designer cost cap reached")
         nib_limit = getattr(self.client, "_factorioai_output_tokens", None)
         if self.effort:                       # the adapter: no response_format, the prompt asks for JSON only
-            resp = self.client.chat.completions.create(model=self.model, messages=messages,
-                                                       max_tokens=nib_limit or 2048)
+            import openai_bot
+            resp = openai_bot.serial_nib_call(
+                self.client,
+                lambda: self.client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    max_tokens=nib_limit or 2048,
+                ),
+            )
         else:
-            resp = self.client.chat.completions.create(model=self.model, messages=messages,
-                                                       response_format={"type": "json_object"},
-                                                       max_tokens=nib_limit or 2048)
+            import openai_bot
+            resp = openai_bot.serial_nib_call(
+                self.client,
+                lambda: self.client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    response_format={"type": "json_object"},
+                    max_tokens=nib_limit or 2048,
+                ),
+            )
         self.calls += 1
         u = resp.usage
         if u is not None:
