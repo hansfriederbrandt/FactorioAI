@@ -58,7 +58,7 @@ def test_messy_model_is_handled_and_run_scored(http, token, memory):
         reply(calls=[tool_call(5, "end_run", {})]),
     ])
     result = openai_bot.play(run, task, constants, model, "fake-model", memory=memory, window=20,
-                             log=lambda *a: None)
+                             log=lambda *a: None, provider="nib")
 
     assert result["status"] == "finished"
     bot = result["bot"]
@@ -69,6 +69,7 @@ def test_messy_model_is_handled_and_run_scored(http, token, memory):
     assert result["budgets_used"]["actions"] == 0
     assert result["budgets_used"]["observes"] == 1
     assert result["budgets_used"]["ticks"] == 36_000
+    assert model.requests[0]["max_tokens"] == 6000
 
     last = model.requests[-1]["messages"]
     # every assistant tool call is answered by exactly one tool message, in order

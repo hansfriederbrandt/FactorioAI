@@ -1348,13 +1348,14 @@ class LLMAssessor:
         if self.cost_usd >= self.max_cost:
             return {"note": "assessor budget spent", "urgent_goals": [], "interrupt": False, "replan": False,
                     "priority": None}
+        nib_limit = getattr(self.client, "_factorioai_output_tokens", None)
         client = self.client.with_options(timeout=self.timeout_s, max_retries=0) \
             if hasattr(self.client, "with_options") else self.client
         resp = client.chat.completions.create(
             model=self.model, response_format={"type": "json_object"},
             messages=[{"role": "system", "content": self.system},
                       {"role": "user", "content": json.dumps(sit, separators=(",", ":"))}],
-            max_tokens=1024)
+            max_tokens=nib_limit or 1024)
         self.calls += 1
         u = resp.usage
         if u is not None:

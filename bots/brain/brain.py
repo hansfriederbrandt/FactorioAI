@@ -885,11 +885,12 @@ class LLMStrategist:
         user = json.dumps({"doctrine": self.doctrine, **rep}, separators=(",", ":"))
         t0 = time.monotonic()
         try:
+            nib_limit = getattr(self.client, "_factorioai_output_tokens", None)
             client = self.client.with_options(timeout=self.timeout_s, max_retries=1) \
                 if hasattr(self.client, "with_options") else self.client
             resp = client.chat.completions.create(
                 model=self.model, messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-                response_format={"type": "json_object"}, max_tokens=2048)
+                response_format={"type": "json_object"}, max_tokens=nib_limit or 2048)
         except Exception as exc:  # noqa: BLE001 - a failed or slow call never stops the crew
             self.last_latency = round(time.monotonic() - t0, 1)
             self.log(f"[brain] model call failed after {self.last_latency} s ({str(exc)[:120]}); "

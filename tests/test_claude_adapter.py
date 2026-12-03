@@ -75,6 +75,7 @@ def test_tools_and_history_and_refusal():
     assert tc.function.name == "place" and json.loads(tc.function.arguments) == {"x": 1}
     assert seen["tools"][0]["input_schema"] == {"type": "object"} and seen["tool_choice"] == {"type": "auto"}
     assert seen["output_config"] == {"effort": "low"}
+    assert seen["max_tokens"] == 32000
     assert [m["role"] for m in seen["messages"]] == ["user", "assistant", "user"]
     r = ClaudeAdapter(_client(_resp([], stop="refusal"), {})).chat.completions.create(
         model="claude-opus-5-5", messages=[{"role": "user", "content": "x"}])

@@ -177,7 +177,7 @@ def cmd_local_run(args) -> None:
                                              max_turns=args.max_turns,
                                              max_cost_usd=None if args.provider == "copilot" else max_cost,
                                              reasoning_effort=effort, log=lambda *a: print(*a, flush=True),
-                                             transcript=note, confirm_early_end=0.25)
+                                             transcript=note, confirm_early_end=0.25, provider=args.provider)
                 finally:
                     tfile.close()
                     close = getattr(llm, "close", None)

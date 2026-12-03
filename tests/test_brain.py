@@ -237,6 +237,10 @@ def test_llm_strategist_times_its_call_and_falls_back():
     assert plan["goals"] == [{"do": "wait"}] and plan["latency_s"] >= 0
     assert ok.opts == {"timeout": 120.0, "max_retries": 1}      # never the client's 10-minute default
     assert ok.sent["max_tokens"] == 2048
+    nib = Fake()
+    nib._factorioai_output_tokens = 6000
+    LLMStrategist(nib, "inkling-2-mini", {}, log=lambda *a: None).plan(rep)
+    assert nib.sent["max_tokens"] == 6000
     s2 = LLMStrategist(Fake(fail=True), "gpt-6.1-terra", {}, log=lambda *a: None)
     out = s2.plan(rep)
     assert "model call failed" in out["note"] and out["goals"]    # the opening book steps in

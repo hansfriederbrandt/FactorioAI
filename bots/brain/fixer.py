@@ -139,13 +139,14 @@ class LLMFixer:
             out["note"] = "fixer budget spent: " + out["note"]
             return out
         try:
+            nib_limit = getattr(self.client, "_factorioai_output_tokens", None)
             client = self.client.with_options(timeout=self.timeout_s, max_retries=0) \
                 if hasattr(self.client, "with_options") else self.client
             resp = client.chat.completions.create(
                 model=self.model, response_format={"type": "json_object"},
                 messages=[{"role": "system", "content": self.system},
                           {"role": "user", "content": json.dumps(sit, separators=(",", ":"), default=str)}],
-                max_tokens=1024)
+                max_tokens=nib_limit or 1024)
         except Exception as exc:  # noqa: BLE001 - a failed call falls back to the rules
             self.log(f"[fixer] model call failed ({str(exc)[:100]}): rules")
             return self.rules.diagnose(sit)

@@ -443,8 +443,10 @@ class LLMDirector:
         skills = "\n".join(f"- {k}: {v}" for k, v in SKILLS.items())
         msgs = [{"role": "system", "content": DIRECTOR_PROMPT.format(skills=skills)},
                 {"role": "user", "content": json.dumps(report, separators=(",", ":"))}]
+        nib_limit = getattr(self.client, "_factorioai_output_tokens", None)
         resp = self.client.chat.completions.create(model=self.model, messages=msgs,
-                                                   response_format={"type": "json_object"}, max_tokens=1024)
+                                                   response_format={"type": "json_object"},
+                                                   max_tokens=nib_limit or 1024)
         self.calls += 1
         u = resp.usage
         cached = getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", 0) or 0

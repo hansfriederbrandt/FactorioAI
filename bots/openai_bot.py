@@ -130,6 +130,7 @@ class ResponsesAdapter:
     def __init__(self, client, reasoning_effort: str | None = "low"):
         self.client, self.effort = client, reasoning_effort
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+        self._factorioai_output_tokens = getattr(client, "_factorioai_output_tokens", None)
 
     @staticmethod
     def _tools(tools: list[dict]) -> list[dict]:
@@ -203,10 +204,14 @@ def make_client(provider: str, base_url: str | None, api_key: str | None):
     if provider == "copilot":
         if base_url or api_key:
             raise ValueError("Copilot authentication uses your signed-in account, not an API key or base URL")
-        return CopilotAdapter()
+        client = CopilotAdapter()
+        client._factorioai_output_tokens = None
+        return client
     if provider == "anthropic":
         from claude_adapter import make_claude_client
-        return make_claude_client(api_key or None)
+        client = make_claude_client(api_key or None)
+        client._factorioai_output_tokens = None
+        return client
     import openai  # imported here so the tests can run without the package
 
     cfg = PROVIDERS.get(provider, {})
@@ -220,7 +225,9 @@ def make_client(provider: str, base_url: str | None, api_key: str | None):
         if env and not api_key:
             raise SystemExit(f"set {env} (or pass --api-key-env) for provider {provider!r}")
     # The OpenAI client insists on a key; local Ollama ignores it.
-    return openai.OpenAI(base_url=base_url, api_key=api_key or "unused")
+    client = openai.OpenAI(base_url=base_url, api_key=api_key or "unused")
+    client._factorioai_output_tokens = 6000 if provider == "nib" else None
+    return client
 
 
 @dataclass
@@ -546,7 +553,8 @@ def play(run: Run, task: dict, constants: dict, client, model: str, strict: bool
          memory: str = "compact", window: int = 3, parallel: bool = True,
          max_turns: int = 300, max_nudges: int = 3, keep_full: int = 6, reasoning_effort: str | None = None,
          max_cost_usd: float | None = None, log: Callable[..., None] = print,
-         transcript: Callable[[dict], None] | None = None, confirm_early_end: float | None = None) -> dict:
+         transcript: Callable[[dict], None] | None = None, confirm_early_end: float | None = None,
+         provider: str | None = None) -> dict:
     """max_cost_usd: stop before a turn that could push the model bill past this (needs the model in PRICES).
     transcript: called once per turn with what the model wrote and called, for later analysis.
     confirm_early_end: an end_run while more than this share of the ticks is left is answered with a
@@ -561,7 +569,11 @@ def play(run: Run, task: dict, constants: dict, client, model: str, strict: bool
     compact = memory == "compact"
     tools = openai_tools(task, strict, memo=compact)
     allowed = {t["function"]["name"] for t in tools}
-    extra: dict[str, Any] = {} if (parallel and not strict) else {"parallel_tool_calls": False}
+    extra: dict[str, Any] = {}
+    if provider == "nib" or getattr(client, "_factorioai_output_tokens", None) == 6000:
+        extra["max_tokens"] = 6000
+    if not parallel or strict:
+        extra["parallel_tool_calls"] = False
     if reasoning_effort:      # reasoning models: thinking tokens are billed as output, the biggest cost left
         extra["reasoning_effort"] = reasoning_effort
     system = system_prompt(task, constants) + (MEMORY_PROMPT if compact else "") + (BATCH_PROMPT if parallel else "")
@@ -790,7 +802,8 @@ def main() -> None:
     try:
         result = play(run, task, rules["constants"], client, model, strict=args.strict, memory=args.memory,
                       window=args.window, parallel=args.parallel and not args.strict, max_turns=args.max_turns,
-                      reasoning_effort=effort, max_cost_usd=args.max_cost, confirm_early_end=0.25)
+                      reasoning_effort=effort, max_cost_usd=args.max_cost, confirm_early_end=0.25,
+                      provider=args.provider)
     finally:
         close = getattr(client, "close", None)
         if close:
