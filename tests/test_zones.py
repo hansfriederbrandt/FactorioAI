@@ -179,6 +179,8 @@ def test_reserve_on_a_tiny_world_reserves_nothing_and_never_raises():
     w.seen = {(x, y) for x in range(-30, 30) for y in range(-30, 30)}
     base = Base()
     site = base.add(Site("steam_power", {}, (0, 0)))
+    base.add(Site("labs", {"count": 2}, (0, 0), powered=True))
+    site.powered = True
     crew = SimpleNamespace(w=w, base=base, kn=KN, log=lambda *a: None, zones=None, _minute=lambda: 5.0)
     note = zones.after_build(crew, site)                       # the first electric build: tries to reserve
     assert crew.zones is not None and w.zones is crew.zones
@@ -187,12 +189,45 @@ def test_reserve_on_a_tiny_world_reserves_nothing_and_never_raises():
     assert zones.after_build(crew, site) == ""                 # tried once: not again at every build
 
 
+def test_zones_and_gate_wait_for_power_and_labs():
+    from brain import zones
+    from brain.modules import Base, Site
+
+    base = Base()
+    power = base.add(Site("steam_power", {"engines": 2}, (0, 0), powered=True))
+    z = SimpleNamespace(reserved=True, is_open=lambda segment: False)
+    crew = SimpleNamespace(
+        base=base,
+        kn=SimpleNamespace(unlocked={"transport-belt"}, researched=set()),
+        zones=z,
+        urgent=[],
+        plan_queue=[],
+        closeout_queue=[],
+        current=None,
+    )
+
+    assert zones.gate_research(crew, z, 30.0) == ""
+    labs = base.add(Site("labs", {"count": 2}, (4, 4), powered=True))
+    crew.base = base
+    assert zones._foundation_ready(crew)
+    assert "automation" in zones.gate_research(crew, z, 31.0)
+
+    labs.powered = False
+    assert zones.gate_research(crew, z, 60.0) == ""
+    labs.powered = True
+    power.powered = False
+    assert zones.gate_research(crew, z, 61.0) == ""
+
+
 def test_the_crew_hook_reserves_at_the_first_electric_build_then_opens_segment_one():
     from atlas.world.scan import MapScan
     from brain import zones
     from brain.modules import MODULES, Site
     scan = MapScan.load(FIXTURE)
     w, base = brain_world(scan)
+    power = next(s for s in base.sites if s.kind == "steam_power")
+    power.powered = True
+    base.add(Site("labs", {"count": 2}, (0, 0), powered=True))
     logs: list = []
     crew = SimpleNamespace(w=w, base=base, kn=KN, log=logs.append, zones=None, _minute=lambda: 12.0)
     old = MODULES["factory"].zones
@@ -524,9 +559,12 @@ def fresh_zones(path=FIXTURE):
 def test_a_segment_opening_queues_its_bus_goal():
     from atlas.world.scan import MapScan
     from brain import zones
-    from brain.modules import MODULES
+    from brain.modules import MODULES, Site
     scan = MapScan.load(FIXTURE)
     w, base = brain_world(scan)
+    power = next(s for s in base.sites if s.kind == "steam_power")
+    power.powered = True
+    base.add(Site("labs", {"count": 2}, (0, 0), powered=True))
     crew = SimpleNamespace(w=w, base=base, kn=KN, log=lambda *a: None, zones=None, _minute=lambda: 12.0,
                            urgent=[], plan_queue=[], closeout_queue=[], current=None)
     old = MODULES["factory"].zones

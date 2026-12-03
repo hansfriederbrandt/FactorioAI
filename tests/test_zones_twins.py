@@ -61,7 +61,10 @@ def test_segment_one_asks_for_the_research_it_waits_on_and_no_longer_waits_for_g
     from types import SimpleNamespace
     scan, w, z, seg = fresh_zones()
     z.opened = {}
-    crew = bus_crew(z, Base())
+    base = Base()
+    base.add(Site("steam_power", {"engines": 2}, (0, 0), powered=True))
+    base.add(Site("labs", {"count": 2}, (4, 4), powered=True))
+    crew = bus_crew(z, base)
     crew.kn = SimpleNamespace(unlocked={"assembling-machine-1", "long-handed-inserter"},
                               researched={"automation", "electric-mining-drill"})
     assert "logistics" in zones.gate_research(crew, z, 30.0)

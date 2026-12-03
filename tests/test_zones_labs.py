@@ -235,6 +235,7 @@ def test_the_build_hook_lays_the_pack_lines_when_the_labs_site_goes_up():
     scan, w, z, seg = fresh_zones()
     labs, _, _ = _blocks(seg)
     base = Base()
+    base.add(Site("steam_power", {"engines": 2}, (0, 0), powered=True))
     crew = bus_crew(z, base)
     _labs_world(crew)
     z.mark_built(labs, (0, 0))

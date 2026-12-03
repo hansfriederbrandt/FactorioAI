@@ -1,5 +1,5 @@
 """Zones: the hybrid floorplan (docs/hybrid-plan.md, section 1). The brain keeps building organically in its START
-YARD; from the first electric build an Atlas floorplan only RESERVES land outside it (the spine out of the yard, the
+YARD; after power and labs are complete an Atlas floorplan only RESERVES land outside it (the spine out of the yard, the
 corridor to the oil, the silo spot, the next era's slots); from segment 1 on, the spine's blocks are placed into
 their slots, designed with Atlas's strip designer, and the bus between them is laid for that era only.
 
@@ -2982,11 +2982,23 @@ def _takers(crew, site, item: str) -> list:
     return out
 
 
+def _foundation_ready(crew) -> bool:
+    """Zones start only after power and labs are built and neither is visibly unpowered."""
+    base = getattr(crew, "base", None)
+    if base is None:
+        return False
+    power = any(getattr(s, "kind", "") == "steam_power" and getattr(s, "powered", None) is not False
+                for s in getattr(base, "sites", []))
+    labs = any(getattr(s, "kind", "") == "labs" and getattr(s, "powered", None) is not False
+               for s in getattr(base, "sites", []))
+    return bool(power and labs)
+
+
 def gate_research(crew, z, now: float) -> str:
     """While the floorplan is reserved and segment 1 is shut for want of research, that research is asked for
     (front of the queue, once a GATE_ASK_MIN): automation, then logistics (underground belts: the bus and every
     slot design cross belts), and electric mining. Returns a note."""
-    if not z.reserved or z.is_open(1):
+    if not _foundation_ready(crew) or not z.reserved or z.is_open(1):
         return ""
     kn = getattr(crew, "kn", None)
     unlocked = set(getattr(kn, "unlocked", ()) or ())
@@ -3110,11 +3122,13 @@ def _plan_power_now(crew, z) -> str:
 
 
 def after_build(crew, site) -> str:
-    """Called by the crew after every build. The first electric build reserves the floorplan; once segment 1's
+    """Called by the crew after every build. Completed power and labs reserve the floorplan; once segment 1's
     conditions hold, the segment opens. Never raises: zones are an aid, never a reason for a build to fail."""
     if not ENABLED:
         return ""
     try:
+        if not _foundation_ready(crew):
+            return ""
         w = crew.w
         z = getattr(crew, "zones", None)
         if z is None:
