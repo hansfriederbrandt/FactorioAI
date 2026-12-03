@@ -18,6 +18,10 @@ from .config import load_settings
 COPILOT_FUSION_MODEL = "fusion"
 
 
+def nib_model_name(default: str) -> str:
+    return os.environ.get("NIB_MODEL", default)
+
+
 def _settings(args):
     s = load_settings(args.config)
     if getattr(args, "backend", None):
@@ -190,7 +194,7 @@ def cmd_local_run(args) -> None:
                     copilot_model = openai_bot.PROVIDERS["copilot"]["model"]
                     nib_model = openai_bot.PROVIDERS["nib"]["model"]
                     if args.provider == "nib":
-                        nib_model = os.environ.get("NIB_MODEL", nib_model)
+                        nib_model = nib_model_name(nib_model)
                     designer_model = (
                         copilot_model if args.provider == "copilot"
                         else nib_model if args.provider == "nib"
@@ -300,7 +304,6 @@ def cmd_local_run(args) -> None:
                                     daily_cap=args.daily_max_cost,
                                     shutdown_models=copilot_clients.close if args.provider == "copilot" else None)
             elif args.bot == "atlas":
-                import os
                 from atlas.bot import play as atlas_play  # type: ignore
                 stop = os.environ.get("ATLAS_STOP_AFTER") or None        # short checks: stop after a phase
                 cap = float(os.environ["ATLAS_MAX_MINUTES"]) if os.environ.get("ATLAS_MAX_MINUTES") else None

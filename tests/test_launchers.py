@@ -107,6 +107,13 @@ def test_arena_local_run_accepts_nib_base_url(monkeypatch):
     assert captured["base_url"] == "http://127.0.0.1:4444/v1"
 
 
+def test_arena_nib_model_environment_default(monkeypatch):
+    import arena.cli
+
+    monkeypatch.setenv("NIB_MODEL", "inkling-test-model")
+    assert arena.cli.nib_model_name("inkling-2-mini") == "inkling-test-model"
+
+
 def test_atlas_launcher_uses_atlas_and_accepts_game_length_alias():
     args = start_bot_atlas.build_parser().parse_args([
         "--game-length-minutes", "45",
