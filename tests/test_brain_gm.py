@@ -475,6 +475,8 @@ def test_any_item_running_short_is_an_alert_not_only_coal():
     crew = _crew()
     crew.w.stats = {"items": {"iron-plate": {"made_per_min": 10.0, "used_per_min": 40.0}}}
     crew.w.inventory = {"iron-plate": 30}
+    crew.base.add(Site("steam_power", {"engines": 1}, (50, 0), powered=True))
+    crew.base.add(Site("labs", {"count": 2}, (60, 0)))
     a = next(a for a in crew.alerts() if a["key"] == "plate-supply-iron-plate")
     # sized to the gap (supply.supply_goal): 30/min short x 1.3 at 15/min a burner drill (no electric drills yet)
     assert a["fix"] == {"do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 3, "into": "furnace",

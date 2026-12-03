@@ -189,6 +189,18 @@ def opening_without_power(crew) -> bool:
     return not crew.base.of("steam_power") and "power-on" not in (getattr(crew.w, "milestones", None) or {})
 
 
+def bootstrap_resources_done(crew) -> bool:
+    reached = getattr(crew.w, "milestones", None) or {}
+    if "bootstrap-resources" in reached:
+        return True
+    ladder = getattr(crew, "milestone_ladder", None) or []
+    for milestone in ladder:
+        if milestone.get("id") == "bootstrap-resources":
+            name = str(milestone.get("name") or "")
+            return bool(name and name in reached)
+    return False
+
+
 def labs_idle_fix(crew) -> dict | None:
     """A rule-floor fix for idle or missing labs: build the opening lab pair first, queue technology once
     a lab exists, or use the opening blocker as the fallback. This closes the impossible research state before
@@ -1016,7 +1028,12 @@ def detect(crew) -> list[dict]:
         plate_supply = f["item"] in ("iron-plate", "copper-plate")
         fix = supply_fix(crew, f["item"], -f["net"])
         if plate_supply and fix:
-            fix = {**fix, "reflex": f"plate-supply:{f['item']}"}
+            if not bootstrap_resources_done(crew) and f["made"] < 10:
+                fix = {**fix, "reflex": f"bootstrap-supply:{f['item']}"}
+            elif not base.of("steam_power") or not base.of("labs"):
+                fix = None
+            else:
+                fix = {**fix, "reflex": f"plate-supply:{f['item']}"}
         out.append({"level": "urgent" if plate_supply else "warn",
                     "key": f"plate-supply-{f['item']}" if plate_supply else f"short-{f['item']}",
                     "what": f"{f['item']}: used {f['used']}/min, made {f['made']}/min, {f['stock']} on hand "

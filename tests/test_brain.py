@@ -72,12 +72,15 @@ def test_opening_book_measures_iron_and_caps_failed_burner_mines():
         "research": {},
         "production_per_min": {"iron-plate": {"made": 20, "used": 60}},
     }
-    assert s.plan(rep)["goals"][0] == {
-        "do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 5,
-        "reflex": "plate-supply:iron-plate",
-    }
+    assert s.plan(rep)["goals"][0]["resource"] == "coal"
 
-    rep["base"].append({"kind": "steam_power", "count": 1})
+    rep["base"].extend([
+        {"kind": "steam_power", "count": 1},
+        {"kind": "labs", "count": 2},
+        {"kind": "burner_mine", "resource": "coal", "count": 2},
+        {"kind": "burner_mine", "resource": "stone", "count": 1},
+    ])
+    rep["researched"] = ["steam-power", "automation-science-pack", "automation"]
     assert s.plan(rep)["goals"][0] == {
         "do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 5,
         "reflex": "plate-supply:iron-plate",
@@ -132,8 +135,8 @@ def test_copper_gap_precedes_unrelated_opening_builds_until_labs_exist():
     }
 
     assert s.plan(rep)["goals"][0] == {
-        "do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 1,
-        "reflex": "plate-supply:copper-plate",
+        "do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 2,
+        "reflex": "bootstrap-supply:copper-plate",
     }
 
 
@@ -154,7 +157,13 @@ def test_bootstrap_and_plate_supply_do_not_duplicate_plate_mine_goals():
     }
     bootstrap = s._bootstrap_resource_goal(rep)
     plate = s._measured_burner_plate_goal(rep, "copper-plate")
-    assert bootstrap is None
+    assert bootstrap == {
+        "do": "build",
+        "module": "burner_mine",
+        "resource": "iron-ore",
+        "count": 2,
+        "reflex": "bootstrap-supply:iron-plate",
+    }
     assert plate is not None
     assert plate["reflex"].startswith("plate-supply:")
 
@@ -172,6 +181,72 @@ def test_bootstrap_iron_is_not_expanded_once_it_reaches_the_target():
     }
     assert s._bootstrap_resource_goal(rep) is None
     assert s._measured_burner_plate_goal(rep, "iron-plate") is None
+
+
+def test_bootstrap_reflexes_expand_to_iron_and_copper_plates():
+    from brain.brain import ScriptedStrategist
+
+    s = ScriptedStrategist()
+    rep = {
+        "base": [{"kind": "burner_mine", "resource": "coal", "count": 2},
+                 {"kind": "burner_mine", "resource": "stone", "count": 1}],
+        "researched": [],
+        "recent_results": [],
+        "research": {},
+        "production_per_min": {
+            "coal": {"made": 10.0, "used": 3.0},
+            "stone": {"made": 10.0, "used": 2.0},
+            "iron-plate": {"made": 4.0, "used": 12.0},
+            "copper-plate": {"made": 3.0, "used": 8.0},
+        },
+    }
+    assert s._bootstrap_resource_goal(rep) == {
+        "do": "build",
+        "module": "burner_mine",
+        "resource": "iron-ore",
+        "count": 2,
+        "reflex": "bootstrap-supply:iron-plate",
+    }
+
+
+def test_plate_supply_alert_is_blocked_until_power_and_labs_exist():
+    from brain.brain import ScriptedStrategist
+
+    s = ScriptedStrategist()
+    common = {
+        "base": [
+            {"kind": "burner_mine", "resource": "coal", "count": 2},
+            {"kind": "burner_mine", "resource": "iron-ore", "count": 2},
+            {"kind": "burner_mine", "resource": "stone", "count": 1},
+            {"kind": "burner_mine", "resource": "copper-ore", "count": 2},
+        ],
+        "researched": ["steam-power"],
+        "recent_results": [],
+        "research": {},
+        "production_per_min": {
+            "iron-plate": {"made": 12.0, "used": 20.0},
+            "copper-plate": {"made": 10.0, "used": 10.0},
+        },
+        "alerts": [{
+            "level": "urgent",
+            "what": "iron-plate: used 20/min, made 12/min",
+            "fix": {
+                "do": "build",
+                "module": "burner_mine",
+                "resource": "iron-ore",
+                "count": 2,
+                "reflex": "plate-supply:iron-plate",
+            },
+        }],
+    }
+
+    assert s.plan(common)["goals"][0]["module"] == "steam_power"
+
+    with_power_labs = {**common, "base": common["base"] + [
+        {"kind": "steam_power", "count": 1},
+        {"kind": "labs", "count": 2},
+    ]}
+    assert s.plan(with_power_labs)["goals"][0]["reflex"] == "plate-supply:iron-plate"
 
 
 def test_bootstrap_coal_reserve_wins_over_copper_but_stays_bounded():

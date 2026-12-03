@@ -417,8 +417,15 @@ class ScriptedStrategist:
                 "reflex": f"plate-supply:{plate}"}
 
     @staticmethod
+    def _opening_plate_goal(rep: dict, plate: str, plate_supply_ready: bool) -> dict | None:
+        goal = ScriptedStrategist._measured_burner_plate_goal(rep, plate)
+        if goal is not None and not plate_supply_ready:
+            goal = {**goal, "reflex": f"bootstrap-supply:{plate}"}
+        return goal
+
+    @staticmethod
     def _bootstrap_resource_goal(rep: dict) -> dict | None:
-        """Keep coal and stone bootstrap deficits separate from the plate-supply goal."""
+        """Keep coal, stone, iron plate and copper plate bootstrap deficits separate from later plate supply."""
         production = rep.get("production_per_min") or {}
         base_status = rep.get("base_status") or {}
         item_status = base_status.get("items") if isinstance(base_status, dict) else {}
@@ -472,6 +479,25 @@ class ScriptedStrategist:
                 if count > 0:
                     return {"do": "build", "module": "burner_mine", "resource": "stone", "count": count,
                             "into": "chest", "reflex": "bootstrap-supply:stone"}
+
+        for plate in ("iron-plate", "copper-plate"):
+            if not available(plate):
+                continue
+            made, used = rate(plate)
+            deficit = max(10.0 - made, 0.0)
+            if deficit <= 0.0:
+                continue
+            ore = {"iron-plate": "iron-ore", "copper-plate": "copper-ore"}[plate]
+            existing = sum(
+                int(s.get("count", 1))
+                for s in rep.get("base", [])
+                if s.get("kind") == "burner_mine" and s.get("resource") == ore
+            )
+            count = max(1, math.ceil((deficit * 1.3 + 12.0) / 15.0))
+            count = min(8, count, max(0, 10 - existing))
+            if count > 0:
+                return {"do": "build", "module": "burner_mine", "resource": ore, "count": count,
+                        "reflex": f"bootstrap-supply:{plate}"}
         return None
 
     @staticmethod
@@ -560,6 +586,12 @@ class ScriptedStrategist:
         # alerts first: whatever is going wrong right now (coal, power) comes before the next step of the book
         for a in sorted(rep.get("alerts") or [], key=lambda a: a["level"] != "urgent"):
             g = a.get("fix")
+            if g and str(g.get("reflex") or "").startswith("plate-supply:"):
+                base = rep.get("base") or []
+                power_ready = any(s.get("kind") == "steam_power" for s in base)
+                labs_ready = any(s.get("kind") == "labs" for s in base)
+                if not power_ready or not labs_ready:
+                    continue
             if g and json.dumps(g, sort_keys=True) not in failed:
                 return {"note": f"alert: {a['what'][:120]}", "doctrine": self.doctrine, "goals": [g]}
         # a failure that names its own fix ("build pumpjacks first ({...})"): do that next
@@ -612,6 +644,9 @@ class ScriptedStrategist:
             production = rep.get("production_per_min") or {}
             base_status = rep.get("base_status") or {}
             item_status = base_status.get("items") if isinstance(base_status, dict) else {}
+            base = rep.get("base") or []
+            plate_supply_ready = (any(s.get("kind") == "steam_power" for s in base)
+                                  and any(s.get("kind") == "labs" for s in base))
             for plate in ("iron-plate", "copper-plate"):
                 made = used = 0.0
                 rate = production.get(plate)
@@ -628,7 +663,7 @@ class ScriptedStrategist:
                 gap = max(0.0, used - made)
                 if gap > 0.0:
                     plate_gaps.append((gap, plate))
-            if plate_gaps:
+            if plate_gaps and plate_supply_ready:
                 labs_missing = self._count(rep, "labs") == 0
                 copper_gap = next((gap for gap, plate in plate_gaps if plate == "copper-plate"), None)
                 if labs_missing and copper_gap is not None:
@@ -642,6 +677,8 @@ class ScriptedStrategist:
         steam_reached = "steam-power" in done
         steps: list[tuple[bool, dict]] = []
         coal_constrained = self._coal_constrained(rep)
+        plate_supply_ready = (self._count(rep, "steam_power") >= 1
+                              and self._count(rep, "labs") >= 1)
         if steam_reached:
             steps.append((self._count(rep, "steam_power") >= 1,
                           {"do": "build", "module": "steam_power", "engines": 2}))
@@ -651,17 +688,17 @@ class ScriptedStrategist:
             (self._count(rep, "burner_mine", resource="coal") >= 2,         # fuel from chests from the start
              {"do": "build", "module": "burner_mine", "resource": "coal", "count": 2}),
             (self._count(rep, "burner_mine", resource="iron-ore") >= 2,
-             self._measured_burner_plate_goal(rep, "iron-plate")),
+             self._opening_plate_goal(rep, "iron-plate", plate_supply_ready)),
             (self._count(rep, "burner_mine", resource="stone") >= 1,
              {"do": "build", "module": "burner_mine", "resource": "stone", "count": 1}),
             (coal_constrained or self._count(rep, "burner_mine", resource="copper-ore") >= 2,
-             self._measured_burner_plate_goal(rep, "copper-plate")),
+             self._opening_plate_goal(rep, "copper-plate", plate_supply_ready)),
             (self._count(rep, "steam_power") >= 1, {"do": "build", "module": "steam_power", "engines": 2}),
             (self._count(rep, "labs") >= 1, {"do": "build", "module": "labs", "count": 2}),
             ("automation" in done, {"do": "research", "tech": "automation"}),
             ("electric-mining-drill" in done, {"do": "research", "tech": "electric-mining-drill"}),
             (self._count(rep, "burner_mine", resource="copper-ore") >= 4,
-             self._measured_burner_plate_goal(rep, "copper-plate")),
+             self._opening_plate_goal(rep, "copper-plate", plate_supply_ready)),
             ("logistics" in done, {"do": "research", "tech": "logistics"}),
             (self._rate(rep, "automation-science-pack") >= 6,
              {"do": "build", "module": "factory", "item": "automation-science-pack",

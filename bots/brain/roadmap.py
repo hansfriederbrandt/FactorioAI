@@ -420,6 +420,7 @@ def next_step(crew, science: dict, power: dict, path: list[str]) -> dict | None:
                 continue
             goal = supply_goal(crew, item, max(10.0 - made, 1.0), headroom=1.1)
             if goal is not None:
+                goal["reflex"] = f"bootstrap-supply:{item}"
                 return goal
     if not base.of("steam_power"):
         return {"do": "build", "module": "steam_power", "engines": 1}
@@ -440,6 +441,7 @@ def next_step(crew, science: dict, power: dict, path: list[str]) -> dict | None:
             from .supply import supply_goal
             goal = supply_goal(crew, item, used - made, headroom=1.3)
             if goal is not None:
+                goal["reflex"] = f"plate-supply:{item}"
                 return goal
     # Once power and labs exist, seed the opening red-science prerequisite before expanding
     # resource and science factories.  Later technologies stay in the existing roadmap order.
@@ -470,6 +472,7 @@ def next_step(crew, science: dict, power: dict, path: list[str]) -> dict | None:
                 from .supply import supply_goal      # sized to the gap; a full patch gets an outpost
                 g = supply_goal(crew, item, need - supply.get(item, 0.0), headroom=1.0)
                 if g is not None:
+                    g["reflex"] = f"plate-supply:{item}"
                     return g
     # steel the workshop takes (and the silo's 1000) from a belt-fed column, not furnaces fed by hand; belt
     # factories and the floorplan's slot blocks (their bus head) want steel too (steel_demand)
