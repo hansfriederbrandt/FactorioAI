@@ -257,11 +257,26 @@ class BurnerMine(Module):
         out = {"burner-mining-drill": n}
         if self._into(p) == "furnace":
             out["stone-furnace"] = n
-        elif w.trees_near(30) or w.inventory.get("wood", 0) > 0:
+        elif w.inventory.get("wooden-chest", 0) >= n or w.inventory.get("wood", 0) >= 2 * n or w.trees_near(30):
             out["wooden-chest"] = n                     # 2 wood, against 8 iron plates for an iron chest
         else:
             out["iron-chest"] = n                       # no trees close by: plates beat a long walk for wood
         return out
+
+    def prepare_chest(self, w: FreeWorld, n: int) -> str:
+        """Get enough nearby wood for every chest in this burner-mine build, then fall back to iron."""
+        held = w.inventory.get("wooden-chest", 0)
+        need = max(0, n - held)
+        if need:
+            wood_needed = 2 * need
+            if w.inventory.get("wood", 0) < wood_needed and w.trees_near(30):
+                try:
+                    w.chop(wood_needed - w.inventory.get("wood", 0), within=30)
+                except BuildError:
+                    pass
+            if w.inventory.get("wood", 0) >= wood_needed:
+                w.craft("wooden-chest", need)
+        return "wooden-chest" if w.inventory.get("wooden-chest", 0) > 0 else "iron-chest"
 
     # The drill's output goes out of its facing side; the furnace (or chest) sits there. Generated per spot,
     # in all four directions, so irregular patches and crowded ground still get drills.
@@ -323,14 +338,7 @@ class BurnerMine(Module):
             w.go(*nearest)
         w.observe(32)
         site = Site(self.name, {"resource": resource, "count": 0, "into": into}, nearest)
-        chest = "wooden-chest" if w.inventory.get("wooden-chest", 0) > 0 else "iron-chest"
-        if resource in ("coal", "stone"):
-            held = w.inventory.get("wooden-chest", 0)
-            need = max(0, n - held)
-            if need and w.inventory.get("wood", 0) >= 2 * need:
-                w.craft("wooden-chest", need)
-            if w.inventory.get("wooden-chest", 0) > 0:
-                chest = "wooden-chest"
+        chest = self.prepare_chest(w, n) if into == "chest" else ""
         plate = {"iron-ore": "iron-plate", "copper-ore": "copper-plate", "stone": "stone-brick"}.get(resource, "")
         placed = 0
         for attempt in range(3):

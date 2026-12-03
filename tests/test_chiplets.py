@@ -64,6 +64,39 @@ def test_burner_mines_prefer_wooden_chests_for_bootstrap_coal():
     assert kit["wooden-chest"] == 2 and "iron-chest" not in kit
 
 
+def test_burner_mines_gather_one_wood_kit_for_multiple_chests():
+    from brain.modules import BurnerMine
+
+    w = world(ore={"coal": {(x, y) for x in range(0, 8) for y in range(0, 8)}})
+    w.inventory = {"wood": 2}
+    chopped = []
+    crafted = []
+    w.trees_near = lambda radius: True
+    w.chop = lambda wood, within=None: chopped.append((wood, within)) or (
+        w.inventory.__setitem__("wood", w.inventory["wood"] + wood) or wood
+    )
+
+    def craft(recipe, times):
+        crafted.append((recipe, times))
+        w.inventory["wood"] -= 2 * times
+        w.inventory["wooden-chest"] = w.inventory.get("wooden-chest", 0) + times
+
+    w.craft = craft
+    chest = BurnerMine().prepare_chest(w, 4)
+    assert chest == "wooden-chest"
+    assert chopped == [(6, 30)]
+    assert crafted == [("wooden-chest", 4)]
+
+
+def test_burner_mines_keep_iron_chests_when_no_nearby_wood():
+    from brain.modules import BurnerMine
+
+    w = world(ore={"coal": {(x, y) for x in range(0, 8) for y in range(0, 8)}})
+    w.inventory = {}
+    w.trees_near = lambda radius: False
+    assert BurnerMine().prepare_chest(w, 3) == "iron-chest"
+
+
 def test_factory_chiplet_for_a_mall_item():
     from brain.modules import Factory
     from brain.knowledge import Knowledge
