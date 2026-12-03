@@ -42,6 +42,10 @@ To start the hosted bot run with a fixed game duration and watchdog interval:
 python .\start_bot.py --game-minutes 90 --watchdog-check-minutes 10
 ```
 
+To start the Nib server using the `Ubuntu-24.04` WSL distribution and
+`/home/bregor/nib/start-server.sh`, run `python .\start_nib.py`. The server
+remains in the foreground; press Ctrl+C to stop it.
+
 To enable or disable both brain AI roles:
 
 ```powershell
