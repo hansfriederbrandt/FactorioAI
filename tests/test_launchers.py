@@ -7,6 +7,7 @@ import start_bot_nib
 import start_watchdog as start_watchdog_script
 import stop_all
 import stop_bot
+import stop_nib
 import stop_watchdog
 from launcher_common import start_watchdog
 
@@ -89,6 +90,45 @@ def test_nib_launcher_defaults_to_local_nib_provider():
     assert command[command.index("--model") + 1] == "inkling-2-mini"
     assert command[command.index("--overseer-model") + 1] == "inkling-2-mini"
     assert command[command.index("--base-url") + 1] == "http://127.0.0.1:4444/v1"
+
+
+def test_stop_nib_reports_no_running_server(monkeypatch, capsys):
+    monkeypatch.setattr(stop_nib.shutil, "which", lambda name: "wsl.exe" if name == "wsl.exe" else None)
+    monkeypatch.setattr(stop_nib, "nib_running", lambda timeout=1.0: False)
+
+    assert stop_nib.stop_nib() is None
+    assert "No running Nib server found." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("force,signal", [(False, "-TERM"), (True, "-KILL")])
+def test_stop_nib_stops_wsl_server(monkeypatch, force, signal):
+    calls = []
+    running = iter([True, False])
+    monkeypatch.setattr(stop_nib.shutil, "which", lambda name: "wsl.exe" if name == "wsl.exe" else None)
+    monkeypatch.setattr(stop_nib, "nib_running", lambda timeout=1.0: next(running))
+
+    def run(args, **_kwargs):
+        calls.append(args)
+        return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(stop_nib.subprocess, "run", run)
+    monkeypatch.setattr(stop_nib.time, "sleep", lambda _seconds: None)
+
+    stop_nib.stop_nib(force=force)
+    command = calls[0][6]
+    assert signal in command
+    assert "[b]uild/nib serve" in command
+
+
+def test_stop_all_reports_nib_failure(monkeypatch, capsys):
+    monkeypatch.setattr(stop_all, "reexec_with_system_python", lambda: None)
+    monkeypatch.setattr(stop_bot, "main", lambda _args: 0)
+    monkeypatch.setattr(stop_watchdog, "main", lambda _args: 0)
+    monkeypatch.setattr(stop_nib, "main", lambda _args: 1)
+    monkeypatch.setattr(stop_bot, "_get_bot_processes", lambda: [])
+    monkeypatch.setattr(stop_all, "_remove_arena_containers", lambda force=False: 0)
+
+    assert stop_all.main([]) == 1
 
 
 def test_arena_local_run_accepts_nib_base_url(monkeypatch):
@@ -562,12 +602,17 @@ def test_stop_all_stops_both_and_waits_for_bot(monkeypatch, force):
     monkeypatch.setattr(stop_all, "reexec_with_system_python", lambda: None)
     monkeypatch.setattr(stop_bot, "main", lambda args: calls.append(("bot", args)) or 0)
     monkeypatch.setattr(stop_watchdog, "main", lambda args: calls.append(("watchdog", args)) or 0)
+    monkeypatch.setattr(stop_nib, "main", lambda args: calls.append(("nib", args)) or 0)
     monkeypatch.setattr(stop_bot, "_get_bot_processes", lambda: next(processes))
     monkeypatch.setattr(stop_all, "_remove_arena_containers", lambda force=False: 0)
     monkeypatch.setattr(stop_all.time, "sleep", lambda _seconds: None)
 
     assert stop_all.main(["--force"] if force else []) == 0
-    assert calls == [("bot", ["--force"] if force else []), ("watchdog", ["--force"] if force else [])]
+    assert calls == [
+        ("bot", ["--force"] if force else []),
+        ("watchdog", ["--force"] if force else []),
+        ("nib", ["--force"] if force else []),
+    ]
 
 
 @pytest.mark.parametrize("bot_result,watchdog_result", [(1, 0), (0, 1)])
@@ -576,17 +621,19 @@ def test_stop_all_reports_failure_and_attempts_both(monkeypatch, bot_result, wat
     monkeypatch.setattr(stop_all, "reexec_with_system_python", lambda: None)
     monkeypatch.setattr(stop_bot, "main", lambda _args: calls.append("bot") or bot_result)
     monkeypatch.setattr(stop_watchdog, "main", lambda _args: calls.append("watchdog") or watchdog_result)
+    monkeypatch.setattr(stop_nib, "main", lambda _args: calls.append("nib") or 0)
     monkeypatch.setattr(stop_bot, "_get_bot_processes", lambda: [])
     monkeypatch.setattr(stop_all, "_remove_arena_containers", lambda force=False: 0)
 
     assert stop_all.main([]) == 1
-    assert calls == ["bot", "watchdog"]
+    assert calls == ["bot", "watchdog", "nib"]
 
 
 def test_stop_all_reports_bot_timeout(monkeypatch, capsys):
     monkeypatch.setattr(stop_all, "reexec_with_system_python", lambda: None)
     monkeypatch.setattr(stop_bot, "main", lambda _args: 0)
     monkeypatch.setattr(stop_watchdog, "main", lambda _args: 0)
+    monkeypatch.setattr(stop_nib, "main", lambda _args: 0)
     monkeypatch.setattr(stop_bot, "_get_bot_processes", lambda: [{"ProcessId": 123}])
     monkeypatch.setattr(stop_all, "_remove_arena_containers", lambda force=False: 0)
     monkeypatch.setattr(stop_all, "BOT_STOP_TIMEOUT_SECONDS", 0)
@@ -604,10 +651,11 @@ def test_stop_all_attempts_watchdog_when_bot_stop_raises(monkeypatch, capsys):
 
     monkeypatch.setattr(stop_bot, "main", fail)
     monkeypatch.setattr(stop_watchdog, "main", lambda _args: calls.append("watchdog") or 0)
+    monkeypatch.setattr(stop_nib, "main", lambda _args: calls.append("nib") or 0)
     monkeypatch.setattr(stop_all, "_remove_arena_containers", lambda force=False: 0)
 
     assert stop_all.main([]) == 1
-    assert calls == ["watchdog"]
+    assert calls == ["watchdog", "nib"]
     assert "process lookup failed" in capsys.readouterr().err
 
 

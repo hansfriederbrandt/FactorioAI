@@ -50,7 +50,8 @@ class Tier(_Cfg):
 
 
 class Milestone(_Cfg):
-    """One step of a progression ladder (score type "milestones"). Exactly one condition:
+    """One step of a progression ladder (score type "milestones"). Later milestones remain locked until the
+    immediately previous milestone in this ordered list is reached. Exactly one condition:
 
     - tech: the technology is researched
     - item + per_minute (+ window minutes): made at that rate over the last `window` minutes (and every item in

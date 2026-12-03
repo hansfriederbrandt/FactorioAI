@@ -130,16 +130,19 @@ def live_points(sc: Score, stats: dict) -> int:
 def milestone_breakdown(sc: Score, reached: dict[str, int], start_tick: int, budget_ticks: int) -> dict:
     """Pure scoring of a milestone ladder from {milestone id: tick first reached}.
 
-    Each reached milestone scores its points, plus up to time_bonus x points for reaching it early (full bonus
+    Later milestones count only after every earlier rung has been reached. Each reached milestone scores its points,
+    plus up to time_bonus x points for reaching it early (full bonus
     at the start, none at the end of the build time). Higher milestones carry more points, so getting further
     always beats getting somewhere faster unless the organizer sets a large time_bonus.
     """
     rows, total, furthest = [], 0, None
     horizon = sc.bonus_horizon_ticks or budget_ticks
+    previous_reached = True
     for m in sc.milestones:
         t = reached.get(m.id)
-        if t is None:
+        if not previous_reached or t is None:
             rows.append({"id": m.id, "name": m.name, "points": m.points, "reached": False})
+            previous_reached = False
             continue
         elapsed = max(0, int(t) - start_tick)
         bonus = int(m.points * sc.time_bonus * max(0, horizon - elapsed) / horizon) if horizon else 0

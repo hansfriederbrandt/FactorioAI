@@ -189,3 +189,24 @@ def test_milestone_breakdown_points_and_time_bonus():
     assert bd["score"] == 150 and bd["reached"] == 1 and not bd["complete"]   # half the time left: +50%
     assert bd["furthest"] == "A" and bd["milestones"][0]["game_minute"] == 10.0
     assert milestone_breakdown(sc, {}, 0, 72000)["score"] == 0
+
+
+def test_later_milestones_stay_locked_until_the_predecessor_is_reached():
+    sc = Score.model_validate({"type": "milestones", "milestones": [
+        {"id": "a", "name": "A", "points": 100, "tech": "automation"},
+        {"id": "b", "name": "B", "points": 300, "item": "logistic-science-pack", "per_minute": 10},
+        {"id": "c", "name": "C", "points": 500, "tech": "steel-processing"}]})
+
+    bd = milestone_breakdown(sc, {"b": 1000, "c": 2000}, start_tick=0, budget_ticks=72000)
+
+    assert bd["reached"] == 0
+    assert bd["furthest"] is None
+    assert bd["complete"] is False
+    assert all(not row["reached"] for row in bd["milestones"])
+
+    bd = milestone_breakdown(sc, {"a": 1000, "c": 3000}, start_tick=0, budget_ticks=72000)
+    assert bd["reached"] == 1
+    assert bd["furthest"] == "A"
+    assert bd["milestones"][0]["reached"] is True
+    assert bd["milestones"][1]["reached"] is False
+    assert bd["milestones"][2]["reached"] is False

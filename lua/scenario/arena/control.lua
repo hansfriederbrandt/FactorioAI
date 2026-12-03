@@ -1444,8 +1444,15 @@ local function milestone_met(m)
 end
 
 local function check_milestones()
+  -- Milestones are a ladder: never check or retain a rung until the rung immediately before it is reached.
+  local previous_reached = true
   for _, m in ipairs(storage.milestones or {}) do
-    if not storage.reached[m.id] and milestone_met(m) then storage.reached[m.id] = game.tick end
+    if not previous_reached then
+      storage.reached[m.id] = nil
+    elseif not storage.reached[m.id] and milestone_met(m) then
+      storage.reached[m.id] = game.tick
+    end
+    previous_reached = storage.reached[m.id] ~= nil
   end
 end
 

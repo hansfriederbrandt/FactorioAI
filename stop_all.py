@@ -1,4 +1,4 @@
-"""Stop the bot, watchdog, and any running arena Docker containers."""
+"""Stop the bot, watchdog, Nib server, and any running arena Docker containers."""
 from __future__ import annotations
 
 import sys
@@ -8,6 +8,7 @@ import time
 
 import stop_bot
 import stop_watchdog
+import stop_nib
 from launcher_common import reexec_with_system_python
 
 BOT_STOP_TIMEOUT_SECONDS = 15 * 60
@@ -87,6 +88,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Could not stop the bot: {exc}", file=sys.stderr)
         bot_result = 1
     watchdog_result = stop_watchdog.main(["--force"] if args.force else [])
+    try:
+        nib_result = stop_nib.main(["--force"] if args.force else [])
+    except (OSError, RuntimeError) as exc:
+        print(f"Could not stop the Nib server: {exc}", file=sys.stderr)
+        nib_result = 1
 
     if bot_result == 0:
         deadline = time.monotonic() + BOT_STOP_TIMEOUT_SECONDS
@@ -103,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
             bot_result = 1
 
     container_result = _remove_arena_containers(force=args.force)
-    return 1 if bot_result or watchdog_result or container_result else 0
+    return 1 if bot_result or watchdog_result or nib_result or container_result else 0
 
 
 if __name__ == "__main__":
