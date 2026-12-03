@@ -91,6 +91,22 @@ def test_nib_launcher_defaults_to_local_nib_provider():
     assert command[command.index("--base-url") + 1] == "http://127.0.0.1:4444/v1"
 
 
+def test_arena_local_run_accepts_nib_base_url(monkeypatch):
+    import arena.cli
+
+    captured = {}
+    monkeypatch.setattr(arena.cli, "cmd_local_run", lambda args: captured.update(vars(args)))
+
+    arena.cli.main([
+        "local-run",
+        "--provider", "nib",
+        "--base-url", "http://127.0.0.1:4444/v1",
+    ])
+
+    assert captured["provider"] == "nib"
+    assert captured["base_url"] == "http://127.0.0.1:4444/v1"
+
+
 def test_atlas_launcher_uses_atlas_and_accepts_game_length_alias():
     args = start_bot_atlas.build_parser().parse_args([
         "--game-length-minutes", "45",

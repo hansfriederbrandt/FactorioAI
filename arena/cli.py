@@ -608,6 +608,8 @@ def main(argv: list[str] | None = None) -> None:
                         "0: no daily cap")
     p.add_argument("--provider", choices=["openai", "anthropic", "ollama", "ollama-cloud", "copilot", "nib"], default="openai",
                    help="openai bot provider; copilot uses your signed-in GitHub Copilot account; nib uses a local Nib server")
+    p.add_argument("--base-url",
+                   help="OpenAI-compatible provider API base URL (for example http://127.0.0.1:4444/v1)")
     p.add_argument("--model", help="openai bot: model name (default: the provider's default)")
     p.add_argument("--max-cost", type=float,
                    help="openai bot: stop before the API bill passes this (USD); unavailable with Copilot")
