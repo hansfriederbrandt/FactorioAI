@@ -72,6 +72,40 @@ def test_a_job_just_done_is_not_queued_again_at_once():
     assert not ag.propose(crew, link, "foreman")[0]
 
 
+def test_overseer_resumes_bootstrap_roadmap_before_a_resource_detour_plan():
+    crew, w, minute = _crew()
+    w.milestones = {"bootstrap-resources": 16 * 3600}
+    crew.milestone_ladder = [{"id": "bootstrap-resources", "name": "Bootstrap resources"}]
+    crew.plan_queue = []
+    crew.urgent = []
+    crew.overseer_forbid = []
+    changed = apply_orders(crew, {
+        "assessment": "bootstrap is done",
+        "plan": [{"do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 2}],
+        "plan_why": "the overseer prefers copper",
+    }, log=lambda *a: None)
+    assert crew.urgent[0]["module"] == "steam_power"
+    assert crew.plan_queue[0]["module"] == "steam_power"
+    assert any("roadmap resumed" in c for c in changed)
+
+
+def test_roadmap_seeds_first_research_after_power_and_labs():
+    from brain.roadmap import next_step
+
+    crew, w, minute = _crew()
+    crew.base.add(Site("steam_power", {"engines": 1}, (9, 9), powered=True))
+    crew.base.add(Site("labs", {"count": 2}, (0, 0)))
+    w.inventory = {}
+    w.stats = {}
+    w.research = {"current": None, "queue": {}}
+    crew.kn.researched = set()
+    crew.kn.tech_path = lambda _tech: ["automation-science-pack", "automation"]
+    crew.power_status = lambda: {"headroom_kw": 6000, "capacity_kw": 9000,
+                                 "demand_kw": 3000, "stations": 1}
+    goal = next_step(crew, {}, crew.power_status(), ["automation-science-pack", "automation"])
+    assert goal == {"do": "research", "tech": "automation-science-pack"}
+
+
 def test_the_overseer_does_not_order_a_second_research_station():
     crew, w, minute = _crew()
     crew.current = {"goal": {"do": "build", "module": "research_station", "count": 2}, "tick": 0}

@@ -67,7 +67,7 @@ def test_opening_book_measures_iron_and_caps_failed_burner_mines():
     s = ScriptedStrategist()
     rep = {
         "base": [{"kind": "burner_mine", "resource": "iron-ore", "count": 2}],
-        "researched": ["steam-power"],
+        "researched": [],
         "recent_results": [],
         "research": {},
         "production_per_min": {"iron-plate": {"made": 20, "used": 60}},
@@ -97,7 +97,7 @@ def test_opening_book_sizes_iron_and_copper_plate_mines_from_the_live_gap():
             {"kind": "steam_power", "count": 1},
             {"kind": "labs", "count": 2},
         ],
-        "researched": ["steam-power"],
+        "researched": ["steam-power", "automation-science-pack", "automation"],
         "recent_results": [],
         "research": {},
         "production_per_min": {
@@ -122,7 +122,7 @@ def test_copper_gap_precedes_unrelated_opening_builds_until_labs_exist():
     s = ScriptedStrategist()
     rep = {
         "base": [{"kind": "burner_mine", "resource": "copper-ore", "count": 2}],
-        "researched": ["steam-power"],
+        "researched": [],
         "recent_results": [],
         "research": {},
         "production_per_min": {
@@ -143,7 +143,7 @@ def test_bootstrap_iron_is_not_expanded_once_it_reaches_the_target():
     s = ScriptedStrategist()
     rep = {
         "base": [{"kind": "burner_mine", "resource": "iron-ore", "count": 9}],
-        "researched": ["steam-power"],
+        "researched": ["steam-power", "automation-science-pack", "automation"],
         "recent_results": [],
         "research": {},
         "production_per_min": {"iron-plate": {"made": 51.0, "used": 51.0}},
@@ -152,7 +152,7 @@ def test_bootstrap_iron_is_not_expanded_once_it_reaches_the_target():
     assert s._measured_burner_plate_goal(rep, "iron-plate") is None
 
 
-def test_bootstrap_coal_deficit_waits_for_copper_then_stays_bounded():
+def test_bootstrap_coal_reserve_wins_over_copper_but_stays_bounded():
     from brain.brain import ScriptedStrategist
 
     s = ScriptedStrategist()
@@ -162,7 +162,7 @@ def test_bootstrap_coal_deficit_waits_for_copper_then_stays_bounded():
             {"kind": "steam_power", "count": 1},
             {"kind": "labs", "count": 2},
         ],
-        "researched": ["steam-power"],
+        "researched": ["steam-power", "automation-science-pack", "automation"],
         "recent_results": [],
         "research": {},
         "production_per_min": {
@@ -171,14 +171,61 @@ def test_bootstrap_coal_deficit_waits_for_copper_then_stays_bounded():
             "iron-plate": {"made": 3.0, "used": 10.0},
         },
     }
-    assert s.plan(rep)["goals"][0]["resource"] == "copper-ore"
-
-    rep["production_per_min"]["copper-plate"] = {"made": 6.0, "used": 6.0}
     coal = s.plan(rep)["goals"][0]
     assert coal == {
         "do": "build", "module": "burner_mine", "resource": "coal", "count": 2,
-        "into": "chest", "reflex": "bootstrap-supply:coal",
+        "into": "chest", "reflex": "coal-reserve",
     }
+
+
+def test_roadmap_resumes_power_labs_and_first_research_after_bootstrap():
+    from brain.brain import ScriptedStrategist
+
+    s = ScriptedStrategist()
+    rep = {
+        "base": [{"kind": "burner_mine", "resource": "coal", "count": 2},
+                 {"kind": "burner_mine", "resource": "copper-ore", "count": 2}],
+        "researched": ["steam-power"],
+        "recent_results": [],
+        "research": {},
+        "production_per_min": {"copper-plate": {"made": 5.5, "used": 7.3}},
+    }
+    assert s.plan(rep)["goals"][0] == {
+        "do": "build", "module": "steam_power", "engines": 1,
+        "reflex": "roadmap-prerequisite:steam-power",
+    }
+
+    rep["base"].append({"kind": "steam_power", "count": 1})
+    assert s.plan(rep)["goals"][0] == {
+        "do": "build", "module": "labs", "count": 2,
+        "reflex": "roadmap-prerequisite:labs",
+    }
+
+    rep["base"].append({"kind": "labs", "count": 2})
+    assert s.plan(rep)["goals"][0] == {
+        "do": "research", "tech": "automation-science-pack",
+        "reflex": "roadmap-prerequisite:research",
+    }
+
+
+def test_coal_reserve_wins_before_unrelated_expansion_but_stays_bounded():
+    from brain.brain import ScriptedStrategist
+
+    s = ScriptedStrategist()
+    rep = {
+        "base": [{"kind": "burner_mine", "resource": "coal", "count": 2},
+                 {"kind": "burner_mine", "resource": "copper-ore", "count": 2}],
+        "researched": [],
+        "recent_results": [],
+        "research": {},
+        "coal": {"mined_per_min": 30.0, "burned_per_min": 32.7, "net_per_min": -2.7,
+                 "stock": 17, "minutes_left": 6.3},
+        "production_per_min": {"copper-plate": {"made": 5.5, "used": 7.3}},
+    }
+    goal = s.plan(rep)["goals"][0]
+    assert goal["module"] == "burner_mine" and goal["resource"] == "coal"
+    assert 1 <= goal["count"] <= 8
+    assert goal["reflex"] == "coal-reserve"
 
 
 def test_packet_iron_plate_gap_keeps_a_targeted_mine_goal_until_closed():

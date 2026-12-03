@@ -649,6 +649,9 @@ def is_foundation_goal(goal: dict | None) -> bool:
         return True
     if goal.get("do") == "build" and goal.get("module") in ("labs", "steam_power", "research_station"):
         return True
+    if goal.get("do") == "research" and str(goal.get("tech") or "") in (
+            "automation-science-pack", "automation"):
+        return True
     return is_red_science_frontier(goal)
 
 

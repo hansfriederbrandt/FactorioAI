@@ -489,6 +489,72 @@ class ScriptedStrategist:
         return None
 
     @staticmethod
+    def _coal_reserve_goal(rep: dict) -> dict | None:
+        """Restore a measured coal reserve before unrelated expansion detours."""
+        coal = rep.get("coal") or {}
+        production = rep.get("production_per_min") or {}
+        if not isinstance(coal, dict):
+            coal = {}
+        row = production.get("coal")
+        mined = float(coal.get("mined_per_min") or 0)
+        burned = float(coal.get("burned_per_min") or 0)
+        net = float(coal.get("net_per_min") or 0)
+        left = coal.get("minutes_left")
+        if isinstance(row, dict):
+            mined = float(row.get("made") or row.get("made_per_min") or mined)
+            burned = float(row.get("used") or row.get("used_per_min") or burned)
+            net = mined - burned
+        elif isinstance(row, (int, float)):
+            mined = float(row)
+        if burned <= 0:
+            return None
+        reserve_gap = max(burned * 1.25 - mined, -net, 0.0)
+        stock = float(coal.get("stock") or 0)
+        try:
+            left = float(left) if left is not None else (stock / -net if net < 0 else None)
+        except (TypeError, ValueError):
+            left = None
+        if reserve_gap <= 0 and (left is None or left >= 30):
+            return None
+        existing = sum(
+            int(s.get("count", 1))
+            for s in rep.get("base", [])
+            if s.get("kind") == "burner_mine" and s.get("resource") == "coal"
+        )
+        count = max(1, math.ceil((reserve_gap * 1.3 + 12.0) / 12.75))
+        count = min(8, count, max(0, 10 - existing))
+        if count <= 0:
+            return None
+        return {"do": "build", "module": "burner_mine", "resource": "coal", "count": count,
+                "into": "chest", "reflex": "coal-reserve"}
+
+    @staticmethod
+    def _roadmap_prerequisite_goal(rep: dict, done: set) -> dict | None:
+        """Keep bootstrap overrides from skipping power, labs, or first roadmap research."""
+        base = rep.get("base") or []
+        steam = any(s.get("kind") == "steam_power" for s in base)
+        labs = any(s.get("kind") == "labs" for s in base)
+        if "steam-power" not in done:
+            return None
+        if not steam:
+            return {"do": "build", "module": "steam_power", "engines": 1,
+                    "reflex": "roadmap-prerequisite:steam-power"}
+        if not labs:
+            return {"do": "build", "module": "labs", "count": 2,
+                    "reflex": "roadmap-prerequisite:labs"}
+
+        research = rep.get("research") or {}
+        queue = set(research.get("queue") or [])
+        current = research.get("current")
+        if current:
+            return None
+        for tech in ("automation-science-pack", "automation"):
+            if tech not in done and tech not in queue:
+                return {"do": "research", "tech": tech,
+                    "reflex": "roadmap-prerequisite:research"}
+        return None
+
+    @staticmethod
     def _coal_constrained(rep: dict) -> bool:
         if rep.get("short_coal_belts"):
             return True
@@ -540,6 +606,16 @@ class ScriptedStrategist:
                 g = {"do": "connect", "site": site["id"]}
                 if json.dumps(g, sort_keys=True) not in failed:
                     return {"note": f"site {site['id']} has no power", "doctrine": self.doctrine, "goals": [g]}
+        prerequisite = self._roadmap_prerequisite_goal(rep, done)
+        if prerequisite is not None:
+            key = json.dumps(prerequisite, sort_keys=True)
+            if key not in failed:
+                return {"note": "roadmap prerequisite: power, labs, then first research",
+                        "doctrine": self.doctrine, "goals": [prerequisite]}
+        coal_reserve = self._coal_reserve_goal(rep)
+        if coal_reserve is not None and json.dumps(coal_reserve, sort_keys=True) not in failed:
+            return {"note": "coal reserve needs restoration before unrelated expansion",
+                    "doctrine": self.doctrine, "goals": [coal_reserve]}
         if "electric-mining-drill" not in done:
             g = self._bootstrap_resource_goal(rep)
             if g is not None and json.dumps(g, sort_keys=True) not in failed:

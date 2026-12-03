@@ -441,6 +441,14 @@ def next_step(crew, science: dict, power: dict, path: list[str]) -> dict | None:
             goal = supply_goal(crew, item, used - made, headroom=1.3)
             if goal is not None:
                 return goal
+    # Once power and labs exist, seed the opening red-science prerequisite before expanding
+    # resource and science factories.  Later technologies stay in the existing roadmap order.
+    rs = getattr(crew.w, "research", None) or {}
+    if not rs.get("current"):
+        queued = set(rs.get("queue") or [])
+        for tech in ("automation-science-pack", "automation"):
+            if tech not in researched and tech not in queued:
+                return {"do": "research", "tech": tech}
     # electric furnaces right after blue science (docs/hybrid-plan.md, section 5): the coal-fed smelters are then
     # swapped one by one (assess.electric_swap_alerts) and the coal hauling ends
     amp = electric_smelting_step(crew, science)

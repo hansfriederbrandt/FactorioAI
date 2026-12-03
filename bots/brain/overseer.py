@@ -1011,6 +1011,35 @@ def _refused(crew, now_tick: float, who: str, goal: dict, why: str) -> None:
     except Exception:  # noqa: BLE001 - a crew without an agenda: the change list still says it
         pass
 
+def roadmap_resume_goals(crew) -> list[dict]:
+    """Do not let a bootstrap override displace the roadmap's first unfinished prerequisite."""
+    reached = getattr(crew.w, "milestones", None) or {}
+    ladder = getattr(crew, "milestone_ladder", None) or []
+    bootstrap_done = "bootstrap-resources" in reached
+    if not bootstrap_done:
+        milestone_names = [str(m.get("name") or "") for m in ladder if m.get("id") == "bootstrap-resources"]
+        bootstrap_done = bool(milestone_names and any(name in reached for name in milestone_names))
+    if not bootstrap_done:
+        return []
+    base = getattr(crew, "base", None)
+    if base is None:
+        return []
+    if not base.of("steam_power"):
+        return [{"do": "build", "module": "steam_power", "engines": 1,
+                 "reflex": "overseer-roadmap:steam-power"}]
+    if not base.of("labs"):
+        return [{"do": "build", "module": "labs", "count": 2,
+                 "reflex": "overseer-roadmap:labs"}]
+    research = getattr(crew.w, "research", None) or {}
+    if research.get("current"):
+        return []
+    done = set(getattr(crew.kn, "researched", None) or set()) | set(research.get("queue") or [])
+    nxt = next((tech for tech in ("automation-science-pack", "automation") if tech not in done), None)
+    if nxt is None:
+        return []
+    return [{"do": "research", "tech": nxt, "reflex": "overseer-roadmap:research"}]
+
+
 def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> list[str]:
     """Carry out the overseer's orders. Returns what changed. Runs in the main thread (a checkpoint)."""
     w = crew.w
@@ -1062,6 +1091,17 @@ def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> l
         changed.append(f"forbidden, taken out of the queues: {taken}")
         for t in taken:
             event("dropped", goal=t, why="forbidden by the overseer", where="overseer forbid")
+    resume_goals = roadmap_resume_goals(crew)
+    if resume_goals:
+        queued = {_bare(g) for g in crew.urgent} | ({_bare(crew.current["goal"])} if crew.current else set())
+        resume_goals = [g for g in resume_goals if _bare(g) not in queued]
+        if resume_goals:
+            at = rules_end(crew.urgent)
+            crew.urgent[at:at] = [{**g, "reflex": f"overseer-roadmap: {note}"} for g in resume_goals]
+            changed += [f"roadmap resumed: {_short(g)}" for g in resume_goals]
+            from .agenda import agenda_of
+            for g in resume_goals:
+                agenda_of(crew).record(now / 3600, "overseer", "roadmap resume", g, note)
     busy = {_bare(g) for g in crew.urgent} | ({_bare(crew.current["goal"])} if crew.current else set())
     orders = []
     for g in (d.get("orders") or []):
@@ -1121,6 +1161,11 @@ def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> l
                 continue
             goals.append(g)
         goals = goals[:PLAN_MAX]
+        resume_goals = roadmap_resume_goals(crew)
+        if resume_goals:
+            resume_keys = {_bare(g) for g in resume_goals}
+            if not any(_bare(g) in resume_keys for g in goals):
+                goals = resume_goals + goals
         drop_forbidden(crew, goals)
         # remembered by key (not tagged: an untagged goal is the plan's own, which pauses and ages as such), so
         # a strategist plan after this one keeps what it does not cover
