@@ -222,8 +222,8 @@ class Agenda:
         record = attempts.setdefault(key, {"minute": now, "count": 0})
         record["count"] += 1
         if record["count"] > REPEAT_GOAL_LIMIT:
-            why = (f"started {record['count']}x; bounded at {REPEAT_GOAL_LIMIT}; demote this target "
-                   "and repair an alternate supply or replacement")
+            why = (f"started {record['count']}x; bounded at {REPEAT_GOAL_LIMIT}; redirect this target "
+                   "to the missing foundation or a health check")
             self.record(now, "agenda", "repeat-held", goal, why)
             return why
         return None

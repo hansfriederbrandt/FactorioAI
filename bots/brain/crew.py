@@ -3980,6 +3980,71 @@ class Crew:
             self.gather("coal", have + min(short, self.FEED_HAND_MINE_MAX))
         return max(1, min(count, self.w.inventory.get("coal", 0)))
 
+    def verify_goal_completion(self, goal: dict) -> str | None:
+        """Verify supply-affecting goals left the target healthy before success is recorded."""
+        if not isinstance(goal, dict):
+            return None
+        site = None
+        if goal.get("do") == "feed" and goal.get("site") is not None:
+            site = self.base.get(goal["site"])
+        elif goal.get("do") in ("build", "replace"):
+            mod = (goal.get("with") or {}).get("module") if goal.get("do") == "replace" else goal.get("module")
+            resource = (goal.get("with") or {}).get("resource") if goal.get("do") == "replace" else goal.get("resource")
+            item = (goal.get("with") or {}).get("item") if goal.get("do") == "replace" else goal.get("item")
+            candidates = [
+                s for s in reversed(self.base.sites)
+                if s.kind == mod
+                and (resource is None or s.params.get("resource") == resource)
+                and (item is None or s.params.get("item") == item)
+            ]
+            site = candidates[0] if candidates else None
+        if site is None:
+            return None
+        try:
+            cx, cy = site.centre
+            names = sorted({e[0] for e in site.entities if e[0] not in POLES})
+            radius = min(32, max(6, int(max(
+                (math.dist((e[1], e[2]), (cx, cy)) for e in site.entities),
+                default=0,
+            )) + 3))
+            d = self.w.observe(radius, x=cx, y=cy, include=["entities"], names=names[:20])
+            own = {(e[1], e[2]) for e in site.entities}
+            health: dict[str, int] = {}
+            for e in d.get("entities") or []:
+                if (e["x"], e["y"]) not in own:
+                    continue
+                status = str(e.get("status") or "")
+                if status:
+                    health[status] = health.get(status, 0) + 1
+            site.health = health
+            if goal.get("do") == "feed" and goal.get("item") == "coal":
+                dry = int(health.get("no_fuel", 0))
+                if dry:
+                    return f"coal feed left site {site.id} ({site.kind}) with {dry} machine(s) still out of fuel"
+            if site.kind in ("smelter_column", "burner_mine", "electric_mine", "factory"):
+                blocked = sum(int(v) for k, v in health.items()
+                              if k in ("no_fuel", "no_ingredients", "item_ingredient_shortage",
+                                       "waiting_for_source_items"))
+                working = int(health.get("working", 0))
+                if blocked and working == 0:
+                    return f"site {site.id} ({site.kind}) remains supply-blocked after the supply goal"
+        except Exception as exc:  # noqa: BLE001 - observation failure is not a successful health proof
+            self.log(f"[crew] post-goal health check skipped: {type(exc).__name__}: {str(exc)[:120]}")
+        return None
+
+    def repeat_redirect(self, goal: dict) -> dict:
+        """The alternate next goal after an identical target has started repeatedly without progress."""
+        if not isinstance(goal, dict):
+            return {"do": "wait", "seconds": 60, "reflex": "agenda: repeated target"}
+        if not self.base.of("labs"):
+            return {"do": "build", "module": "labs", "count": 2,
+                    "reflex": "agenda: repeated target redirected to labs"}
+        if not self.base.of("steam_power"):
+            return {"do": "build", "module": "steam_power", "engines": 2,
+                    "reflex": "agenda: repeated target redirected to power"}
+        return {"do": "wait", "seconds": 60,
+                "reflex": "agenda: repeated target redirected to a health check"}
+
     def feed(self, site_id, item: str, count: int) -> str:
         """Put `count` of an item into a site: a power station's boiler chest, else its burners' fuel slots."""
         site = self.base.get(site_id)

@@ -468,6 +468,11 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
                     for g in removed:
                         tel.event("dropped", goal=_short(g), why=repeated[:200], where="repeat budget")
                         log(f"[bot] {_short(g)} dropped: {repeated}")
+                redirect = crew.repeat_redirect(goal)
+                goals.insert(0, redirect)
+                tel.event("redirect", goal=_short(redirect), why=repeated[:200],
+                          from_goal=_short(goal))
+                log(f"[bot] repeated target redirected: {_short(goal)} -> {_short(redirect)}")
                 results.append({"goal": goal, "ok": False, "game_minutes": 0, "result": repeated[:400]})
                 continue
             try:                                        # a move ordered for a cause that is gone by now
@@ -499,7 +504,17 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
             world.enter("run-goal")
             try:
                 msg, ok = crew.run_goal(goal), True
-                fails_in_row = 0
+                if ok:
+                    try:
+                        probe = crew.verify_goal_completion(goal)
+                        if probe:
+                            msg, ok = probe, False
+                            fails_in_row += 1
+                    except Exception as exc:  # noqa: BLE001 - health verification never bypasses a goal bug
+                        msg, ok = f"post-goal health check crashed: {type(exc).__name__}: {str(exc)[:160]}", False
+                        fails_in_row += 1
+                if ok:
+                    fails_in_row = 0
             except Preempted as exc:                    # something more urgent: do it, then carry on with this
                 msg, ok, paused = f"paused for: {exc}", True, True
                 if crew.drop_current:                   # the overseer or the stall guard: not again

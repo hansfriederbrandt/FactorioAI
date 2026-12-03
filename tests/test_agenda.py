@@ -30,6 +30,16 @@ def test_identical_goals_are_deduplicated_and_start_attempts_are_bounded():
     assert held is not None and "bounded" in held
 
 
+def test_repeated_target_redirects_to_missing_labs():
+    crew, w, minute = _crew()
+    goal = {"do": "build", "module": "burner_mine", "resource": "stone", "count": 1,
+            "reflex": "bootstrap-supply:stone"}
+    redirect = crew.repeat_redirect(goal)
+    assert redirect["do"] == "build"
+    assert redirect["module"] == "labs"
+    assert redirect["count"] == 2
+
+
 def test_triage_cannot_requeue_what_the_overseer_dropped():
     crew, w, minute = _crew()
     ag = agenda_of(crew)

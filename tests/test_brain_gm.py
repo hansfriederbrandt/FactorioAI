@@ -265,6 +265,48 @@ def test_blocker_points_past_burner_mines():
     assert crew.blocker()["module"] == "labs"
 
 
+def test_post_goal_health_check_flags_a_coal_feed_that_stays_dry():
+    crew = _crew()
+    coal = _mine(crew, "coal")
+    crew.w.observe = lambda *a, **kw: {
+        "entities": [
+            {"x": 1.0, "y": 1.0, "name": "burner-mining-drill", "status": "no_fuel"},
+            {"x": 3.0, "y": 1.0, "name": "burner-mining-drill", "status": "no_fuel"},
+        ],
+    }
+    result = crew.verify_goal_completion({
+        "do": "feed",
+        "site": coal.id,
+        "item": "coal",
+        "count": 20,
+    })
+    assert "still out of fuel" in result
+    assert coal.health["no_fuel"] == 2
+
+
+def test_post_goal_health_check_flags_a_still_starved_smelter():
+    crew = _crew()
+    column = crew.base.add(Site(
+        "smelter_column",
+        {"resource": "iron-plate", "count": 2},
+        (0, 0),
+        entities=[("stone-furnace", 1, 1, "north")],
+    ))
+    crew.w.observe = lambda *a, **kw: {
+        "entities": [
+            {"x": 1.0, "y": 1.0, "name": "stone-furnace", "status": "no_ingredients"},
+        ],
+    }
+    result = crew.verify_goal_completion({
+        "do": "build",
+        "module": "smelter_column",
+        "resource": "iron-plate",
+        "count": 2,
+    })
+    assert "remains supply-blocked" in result
+    assert column.health["no_ingredients"] == 1
+
+
 def test_foreman_stays_out_of_the_way_of_a_build():
     crew = _crew()
     calls = []
