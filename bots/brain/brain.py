@@ -586,6 +586,16 @@ class ScriptedStrategist:
         # alerts first: whatever is going wrong right now (coal, power) comes before the next step of the book
         for a in sorted(rep.get("alerts") or [], key=lambda a: a["level"] != "urgent"):
             g = a.get("fix")
+            if g and (
+                g.get("do") == "research"
+                or g.get("module") in ("labs", "research_station")
+            ):
+                base = rep.get("base") or []
+                power_ready = any(s.get("kind") == "steam_power" for s in base)
+                if power_ready:
+                    bootstrap = self._bootstrap_resource_goal(rep)
+                    if bootstrap is not None and json.dumps(bootstrap, sort_keys=True) not in failed:
+                        g = bootstrap
             if g and str(g.get("reflex") or "").startswith("plate-supply:"):
                 base = rep.get("base") or []
                 power_ready = any(s.get("kind") == "steam_power" for s in base)
@@ -625,7 +635,7 @@ class ScriptedStrategist:
                 if json.dumps(g, sort_keys=True) not in failed:
                     return {"note": f"site {site['id']} has no power", "doctrine": self.doctrine, "goals": [g]}
         prerequisite = self._roadmap_prerequisite_goal(rep, done)
-        if prerequisite is not None:
+        if prerequisite is not None and prerequisite.get("module") == "steam_power":
             key = json.dumps(prerequisite, sort_keys=True)
             if key not in failed:
                 return {"note": "roadmap prerequisite: power, labs, then first research",
@@ -639,6 +649,11 @@ class ScriptedStrategist:
             if g is not None and json.dumps(g, sort_keys=True) not in failed:
                 return {"note": f"{g.get('reflex', 'bootstrap supply')} is below the 5/min bootstrap target",
                         "doctrine": self.doctrine, "goals": [g]}
+        if prerequisite is not None:
+            key = json.dumps(prerequisite, sort_keys=True)
+            if key not in failed:
+                return {"note": "roadmap prerequisite: power, labs, then first research",
+                        "doctrine": self.doctrine, "goals": [prerequisite]}
         if "electric-mining-drill" not in done:
             plate_gaps = []
             production = rep.get("production_per_min") or {}

@@ -184,6 +184,31 @@ def test_missing_labs_get_a_lab_build_before_any_research():
                                    "reflex": "rules:labs-missing"}
 
 
+def test_missing_labs_wait_for_copper_bootstrap():
+    from brain import supply
+    from brain.assess import labs_idle_fix
+
+    crew, w, minute = _crew()
+    crew.base.add(Site("steam_power", {"engines": 1}, (9, 9)))
+    w.research = {"current": None, "queue": {}}
+    w.stats = {"items": {
+        "copper-plate": {"made_per_min": 0.0, "used_per_min": 5.0},
+    }}
+
+    supply_goal = supply.supply_goal
+    supply.supply_goal = lambda crew, item, short, headroom=1.3: {
+        "do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 2,
+        "reflex": "bootstrap-supply:copper-plate",
+    }
+    try:
+        assert labs_idle_fix(crew) == {
+            "do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 2,
+            "reflex": "bootstrap-supply:copper-plate",
+        }
+    finally:
+        supply.supply_goal = supply_goal
+
+
 def test_plate_gate_supplies_a_plate_before_a_lab_or_research_goal():
     from brain import supply
     from brain.roadmap import next_step

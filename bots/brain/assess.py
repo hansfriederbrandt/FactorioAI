@@ -201,12 +201,41 @@ def bootstrap_resources_done(crew) -> bool:
     return False
 
 
+def bootstrap_copper_fix(crew) -> dict | None:
+    """A copper plate mine is the opening prerequisite for lab circuits, so establish it before lab placement."""
+    if opening_without_power(crew):
+        return None
+    items = (crew.w.stats or {}).get("items") or {}
+    row = items.get("copper-plate") or {}
+    if not row:
+        return None
+    made = float(row.get("made_per_min") or 0)
+    if made >= 10:
+        return None
+    existing = sum(
+        int(s.params.get("count", 1))
+        for s in crew.base.of("burner_mine")
+        if s.params.get("resource") == "copper-ore"
+    )
+    if existing >= 2:
+        return None
+    used = float(row.get("used_per_min") or 0)
+    from .supply import supply_goal
+    goal = supply_goal(crew, "copper-plate", max(10.0 - made, used - made, 1.0), headroom=1.1)
+    if goal is not None:
+        goal["reflex"] = "bootstrap-supply:copper-plate"
+    return goal
+
+
 def labs_idle_fix(crew) -> dict | None:
     """A rule-floor fix for idle or missing labs: build the opening lab pair first, queue technology once
     a lab exists, or use the opening blocker as the fallback. This closes the impossible research state before
     the assessor has to wait for the foreman's patrol."""
     base, w = crew.base, crew.w
     if not base.of("labs"):
+        copper = bootstrap_copper_fix(crew)
+        if copper is not None:
+            return copper
         return {"do": "build", "module": "labs", "count": 2, "reflex": "rules:labs-missing"}
     if (w.research or {}).get("current"):
         return None

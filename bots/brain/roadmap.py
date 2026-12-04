@@ -427,8 +427,6 @@ def next_step(crew, science: dict, power: dict, path: list[str]) -> dict | None:
     # power before anything else: every machine stalls on a short network, so it is fixed ahead of building
     if power["headroom_kw"] < POWER_RESERVE_KW:
         return {"do": "build", "module": "steam_power", "engines": 2}
-    if not base.of("labs"):
-        return {"do": "build", "module": "labs", "count": 2}
     # A research goal is not executable while iron or copper is at zero stock with measured use above made.
     # Repair the plate chain before advancing a technology or workshop plan.
     items = (getattr(crew.w, "stats", None) or {}).get("items") or {}
@@ -445,6 +443,8 @@ def next_step(crew, science: dict, power: dict, path: list[str]) -> dict | None:
             if goal is not None:
                 goal["reflex"] = f"plate-supply:{item}"
                 return goal
+    if not base.of("labs"):
+        return {"do": "build", "module": "labs", "count": 2}
     # Once power and labs exist, seed the opening red-science prerequisite before expanding
     # resource and science factories.  Later technologies stay in the existing roadmap order.
     rs = getattr(crew.w, "research", None) or {}

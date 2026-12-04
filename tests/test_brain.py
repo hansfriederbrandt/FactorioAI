@@ -140,6 +140,36 @@ def test_copper_gap_precedes_unrelated_opening_builds_until_labs_exist():
     }
 
 
+def test_missing_lab_alert_defers_to_copper_bootstrap():
+    from brain.brain import ScriptedStrategist
+
+    s = ScriptedStrategist()
+    rep = {
+        "base": [{"kind": "steam_power", "count": 1}],
+        "researched": ["steam-power"],
+        "recent_results": [],
+        "research": {},
+        "production_per_min": {
+            "coal": {"made": 10.0, "used": 3.0},
+            "stone": {"made": 10.0, "used": 2.0},
+            "iron-plate": {"made": 10.0, "used": 8.0},
+            "copper-plate": {"made": 0.0, "used": 5.0},
+        },
+        "alerts": [{
+            "level": "urgent",
+            "key": "labs-missing",
+            "what": "research cannot start because the base has no labs",
+            "fix": {"do": "build", "module": "labs", "count": 2,
+                    "reflex": "rules:labs-missing"},
+        }],
+    }
+
+    assert s.plan(rep)["goals"][0] == {
+        "do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 2,
+        "reflex": "bootstrap-supply:copper-plate",
+    }
+
+
 def test_bootstrap_and_plate_supply_do_not_duplicate_plate_mine_goals():
     from brain.brain import ScriptedStrategist
 
@@ -285,7 +315,7 @@ def test_roadmap_resumes_power_labs_and_first_research_after_bootstrap():
         "researched": ["steam-power"],
         "recent_results": [],
         "research": {},
-        "production_per_min": {"copper-plate": {"made": 5.5, "used": 7.3}},
+        "production_per_min": {"copper-plate": {"made": 10.0, "used": 7.3}},
     }
     assert s.plan(rep)["goals"][0] == {
         "do": "build", "module": "steam_power", "engines": 1,
