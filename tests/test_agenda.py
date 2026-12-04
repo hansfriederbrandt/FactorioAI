@@ -203,6 +203,28 @@ def test_plate_gate_supplies_a_plate_before_a_lab_or_research_goal():
     assert goal["module"] == "burner_mine" and goal["resource"] == "iron-ore"
 
 
+def test_plate_reserve_gate_promotes_copper_before_research():
+    from brain import supply
+    from brain.roadmap import next_step
+
+    crew, w, minute = _crew()
+    crew.base.add(Site("steam_power", {"engines": 1}, (9, 9)))
+    crew.base.add(Site("labs", {"count": 2}, (0, 0)))
+    w.inventory = {"iron-plate": 30, "copper-plate": 8}
+    w.stats = {"items": {
+        "iron-plate": {"made_per_min": 20.0, "used_per_min": 18.0},
+        "copper-plate": {"made_per_min": 5.1, "used_per_min": 6.1},
+    }}
+    supply_goal = supply.supply_goal
+    supply.supply_goal = lambda crew, item, short, headroom=1.3: {
+        "do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 2}
+    try:
+        goal = next_step(crew, {}, {"headroom_kw": 6000}, ["automation"])
+    finally:
+        supply.supply_goal = supply_goal
+    assert goal["module"] == "burner_mine" and goal["resource"] == "copper-ore"
+
+
 def test_labs_first_builds_their_power_first_when_there_is_none():
     crew, w, minute = _crew()
     built = []

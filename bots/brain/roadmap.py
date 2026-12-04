@@ -433,11 +433,13 @@ def next_step(crew, science: dict, power: dict, path: list[str]) -> dict | None:
     # Repair the plate chain before advancing a technology or workshop plan.
     items = (getattr(crew.w, "stats", None) or {}).get("items") or {}
     inventory = getattr(crew.w, "inventory", None) or {}
+    plate_reserve = 12.0
     for item, ore in (("iron-plate", "iron-ore"), ("copper-plate", "copper-ore")):
         row = items.get(item) or {}
         made = float(row.get("made_per_min") or 0)
         used = float(row.get("used_per_min") or 0)
-        if used > made and float(inventory.get(item, 0) or 0) <= 0:
+        stock = float(inventory.get(item, 0) or 0)
+        if used > made and stock < plate_reserve:
             from .supply import supply_goal
             goal = supply_goal(crew, item, used - made, headroom=1.3)
             if goal is not None:
