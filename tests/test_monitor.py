@@ -55,6 +55,56 @@ def test_monitor_upgrade_render_preserves_details_and_drafts():
     assert 'replacement.focus({ preventScroll: true })' in html
 
 
+def test_monitor_renders_run_when_watchdog_reports_fail():
+    import shutil
+    import subprocess
+
+    import pytest
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is needed to exercise the monitor JavaScript")
+    html = (Path(__file__).resolve().parents[1] / "arena" / "monitor.html").read_text(encoding="utf-8")
+    script = r"""
+const html = require("fs").readFileSync(0, "utf8");
+let current = "run", upgradesSignature = JSON.stringify([{ id: "alert" }]), failed = true, rendered = null;
+const elements = { upgradeList: {}, status: {} };
+const $ = id => elements[id];
+const esc = s => String(s);
+const document = { hidden: false };
+const loadWatchdog = async () => {};
+const getJSON = async path => {
+    if (path === "/api/upgrades") {
+        if (failed) throw new Error("404");
+        return { alerts: [{ id: "alert" }] };
+    }
+    return { id: "run", calls: 101 };
+};
+const render = run => { rendered = run; };
+const renderUpgrades = alerts => {
+    const signature = JSON.stringify(alerts);
+    if (signature === upgradesSignature) return;
+    upgradesSignature = signature;
+    elements.upgradeList.innerHTML = "reports restored";
+};
+eval(html.slice(html.indexOf("async function loadUpgrades()"), html.indexOf("async function loadRuns()")));
+eval(html.slice(html.indexOf("async function tick()"), html.indexOf('$("run").addEventListener("change"')));
+(async () => {
+    await tick();
+    await new Promise(resolve => setImmediate(resolve));
+    if (!rendered || rendered.calls !== 101 || !elements.upgradeList.innerHTML.includes("404"))
+        throw new Error("run data must render despite a watchdog error");
+    failed = false;
+    await tick();
+    await new Promise(resolve => setImmediate(resolve));
+    if (elements.upgradeList.innerHTML !== "reports restored")
+        throw new Error("watchdog reports must recover after an error");
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, "-e", script], input=html, encoding="utf-8", capture_output=True)
+    assert result.returncode == 0, result.stderr
+
+
 def test_python_trace_endpoint_serves_detailed_calls(tmp_path):
     from http.server import ThreadingHTTPServer
     from threading import Thread

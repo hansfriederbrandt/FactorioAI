@@ -1,6 +1,6 @@
 """Launch the hosted Factorio brain bot and its persistent watchdog."""
 # Options:
-#   --specwaittime SECONDS (default 120; 0 skips spectator wait)
+#   --specwaittime SECONDS (default 10; 0 skips spectator wait)
 #   --gamespeed SPEED (default 2; valid range 0.25-8)
 #   --game-minutes MINUTES / --game-length-minutes (default 60; range 1-10080)
 #   --watchdog-check-minutes MINUTES / --watchdog-interval-minutes (default 20; range 1-1440)
@@ -27,7 +27,7 @@ from launcher_common import (
 MONITOR_PORT = 8730
 TASK = "freeplay-open"
 CLOCK_SPEED = 2
-SPECTATOR_WAIT_SECONDS = 120
+SPECTATOR_WAIT_SECONDS = 10
 DEFAULT_MODEL = "mai-code-2-flash"
 
 

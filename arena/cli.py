@@ -129,7 +129,7 @@ def cmd_local_run(args) -> None:
         url = None
         if args.monitor:                              # the live page reads the run folders; it never touches the game
             from .monitor import start_monitor
-            url = start_monitor(s.runs_dir, args.monitor)
+            url = start_monitor(s.runs_dir.parent, args.monitor)
             if url:
                 print(f"monitor: {url}#{session.id}", flush=True)
         copilot_clients = ExitStack()

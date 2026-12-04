@@ -642,6 +642,7 @@ async function loadUpgrades() {
     const data = await getJSON("/api/upgrades");
     renderUpgrades(data.alerts || []);
   } catch (error) {
+    upgradesSignature = "";
     $("upgradeList").innerHTML = `<div class="empty">Could not load watchdog reports: ${esc(error.message)}</div>`;
   }
 }
@@ -1050,12 +1051,9 @@ async function tick() {
   if (document.hidden) return;
   await loadWatchdog();
   if (!current) return;
+  loadUpgrades();
   try {
-    const [run, upgrades] = await Promise.all([
-      getJSON("/api/runs/" + current), getJSON("/api/upgrades"),
-    ]);
-    render(run);
-    renderUpgrades(upgrades.alerts || []);
+    render(await getJSON("/api/runs/" + current));
   } catch { $("status").textContent = "no data"; }
 }
 $("run").addEventListener("change", e => { current = e.target.value; location.hash = current; tick(); });
