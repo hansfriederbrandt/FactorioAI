@@ -458,18 +458,76 @@ def test_stopping_bot_gracefully_leaves_watchdog_running(monkeypatch):
                         lambda: pytest.fail("watchdog must not be stopped"), raising=False)
     monkeypatch.setattr(stop_bot, "_stop_bot_processes",
                         lambda: pytest.fail("graceful stop should not kill the bot"))
+    monkeypatch.setattr(stop_bot, "_wait_for_bot_processes", lambda timeout=None: True)
+    monkeypatch.setattr(stop_bot, "_remove_freeplay_containers", lambda: 0)
 
     def request(url, **kwargs):
         requests.append((url, kwargs))
         if url.endswith("/api/runs"):
             return [{"id": "run-1", "task": "freeplay-open", "status": "active", "brain": True}]
+        if url.endswith("/api/overlay/latest"):
+            return {"id": "run-1", "live": {"status": "playing"}, "stale": False, "finished": False}
         return {"ok": True}
 
     monkeypatch.setattr(stop_bot, "_request_json", request)
 
     assert stop_bot.main([]) == 0
-    assert requests[1][0].endswith("/api/runs/run-1/control")
-    assert requests[1][1]["data"] == {"cmd": "stop"}
+    assert requests[-1][0].endswith("/api/runs/run-1/control")
+    assert requests[-1][1]["data"] == {"cmd": "stop"}
+
+
+def test_stopping_bot_selects_live_run_when_multiple_records_are_active(monkeypatch):
+    requests = []
+    monkeypatch.setattr(stop_bot, "_stop_bot_processes",
+                        lambda: pytest.fail("live run must be stopped gracefully"))
+    monkeypatch.setattr(stop_bot, "_wait_for_bot_processes", lambda timeout=None: True)
+    monkeypatch.setattr(stop_bot, "_remove_freeplay_containers", lambda: 0)
+
+    def request(url, **kwargs):
+        requests.append((url, kwargs))
+        if url.endswith("/api/runs"):
+            return [
+                {"id": "run-new", "task": "freeplay-open", "status": "active", "brain": True},
+                {"id": "run-old", "task": "freeplay-open", "status": "active", "brain": True},
+            ]
+        if url.endswith("/api/overlay/latest"):
+            return {"id": "run-new", "live": {"status": "playing"}, "stale": False, "finished": False}
+        return {"ok": True}
+
+    monkeypatch.setattr(stop_bot, "_request_json", request)
+
+    assert stop_bot.main([]) == 0
+    assert requests[-1][0].endswith("/api/runs/run-new/control")
+
+
+def test_stop_bot_processes_without_a_running_bot_removes_stale_freeplay_containers(monkeypatch):
+    monkeypatch.setattr(stop_bot, "_get_bot_processes", lambda: [])
+    removed = []
+    monkeypatch.setattr(stop_bot, "_remove_freeplay_containers",
+                        lambda: removed.append(True) or 0)
+
+    assert stop_bot._stop_bot_processes() is True
+    assert removed == [True]
+
+
+def test_force_stopping_bot_also_removes_freeplay_containers(monkeypatch):
+    monkeypatch.setattr(stop_bot, "_get_bot_processes",
+                        lambda: [{"ProcessId": 4321, "Name": "python.exe"}])
+    removed = []
+    monkeypatch.setattr(stop_bot.shutil, "which",
+                        lambda name: "taskkill.exe" if name == "taskkill.exe"
+                        else "docker" if name == "docker" else None)
+    monkeypatch.setattr(stop_bot.subprocess, "run",
+                        lambda *_args, **_kwargs: type("Result", (), {
+                            "returncode": 0,
+                            "stdout": "",
+                            "stderr": "",
+                        })())
+    monkeypatch.setattr(stop_bot, "_remove_freeplay_containers",
+                        lambda: removed.append(True) or 0)
+
+    assert stop_bot._stop_bot_processes() is True
+    assert removed == [True]
 
 
 @pytest.mark.parametrize("force", [False, True])
