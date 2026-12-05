@@ -82,7 +82,7 @@ def test_opening_book_measures_iron_and_caps_failed_burner_mines():
     ])
     rep["researched"] = ["steam-power", "automation-science-pack", "automation"]
     assert s.plan(rep)["goals"][0] == {
-        "do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 5,
+        "do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 3,
         "reflex": "plate-supply:iron-plate",
     }
 
@@ -93,8 +93,6 @@ def test_opening_book_sizes_iron_and_copper_plate_mines_from_the_live_gap():
     s = ScriptedStrategist()
     rep = {
         "base": [
-            {"kind": "burner_mine", "resource": "iron-ore", "count": 2},
-            {"kind": "burner_mine", "resource": "copper-ore", "count": 2},
             {"kind": "burner_mine", "resource": "coal", "count": 2},
             {"kind": "burner_mine", "resource": "stone", "count": 1},
             {"kind": "steam_power", "count": 1},
@@ -119,12 +117,44 @@ def test_opening_book_sizes_iron_and_copper_plate_mines_from_the_live_gap():
     }
 
 
+def test_plate_supply_subtracts_standing_and_pending_mines():
+    from brain.brain import ScriptedStrategist
+
+    s = ScriptedStrategist()
+    rep = {
+        "base": [{"kind": "burner_mine", "resource": "iron-ore", "count": 2}],
+        "researched": [],
+        "recent_results": [],
+        "research": {},
+        "production_per_min": {"iron-plate": {"made": 7.5, "used": 10.3}},
+    }
+    assert s._measured_burner_plate_goal(rep, "iron-plate") is None
+
+    rep["base"] = []
+    rep["pending_goals"] = [
+        {"do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 2},
+        {"do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 3},
+        {"do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 2},
+    ]
+    assert s._measured_burner_plate_goal(rep, "iron-plate") is None
+    assert s._bootstrap_resource_goal(rep) is None
+
+    rep["pending_goals"] = []
+    assert s._measured_burner_plate_goal(rep, "iron-plate") == {
+        "do": "build",
+        "module": "burner_mine",
+        "resource": "iron-ore",
+        "count": 2,
+        "reflex": "plate-supply:iron-plate",
+    }
+
+
 def test_copper_gap_precedes_unrelated_opening_builds_until_labs_exist():
     from brain.brain import ScriptedStrategist
 
     s = ScriptedStrategist()
     rep = {
-        "base": [{"kind": "burner_mine", "resource": "copper-ore", "count": 2}],
+        "base": [],
         "researched": [],
         "recent_results": [],
         "research": {},
@@ -175,8 +205,7 @@ def test_bootstrap_and_plate_supply_do_not_duplicate_plate_mine_goals():
 
     s = ScriptedStrategist()
     rep = {
-        "base": [{"kind": "burner_mine", "resource": "iron-ore", "count": 2},
-                 {"kind": "burner_mine", "resource": "copper-ore", "count": 2}],
+        "base": [],
         "researched": [],
         "recent_results": [],
         "research": {},
@@ -185,17 +214,20 @@ def test_bootstrap_and_plate_supply_do_not_duplicate_plate_mine_goals():
             "copper-plate": {"made": 1.2, "used": 9.0},
         },
     }
-    bootstrap = s._bootstrap_resource_goal(rep)
-    plate = s._measured_burner_plate_goal(rep, "copper-plate")
-    assert bootstrap == {
+    assert s._bootstrap_resource_goal(rep) == {
         "do": "build",
         "module": "burner_mine",
         "resource": "iron-ore",
         "count": 2,
         "reflex": "bootstrap-supply:iron-plate",
     }
-    assert plate is not None
-    assert plate["reflex"].startswith("plate-supply:")
+    assert s._measured_burner_plate_goal(rep, "copper-plate")["reflex"].startswith("plate-supply:")
+
+    rep["pending_goals"] = [
+        {"do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 2},
+        {"do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 2},
+    ]
+    assert s._bootstrap_resource_goal(rep) is None
 
 
 def test_bootstrap_iron_is_not_expanded_once_it_reaches_the_target():
@@ -310,8 +342,7 @@ def test_roadmap_prerequisites_wait_for_bootstrap_resources():
 
     s = ScriptedStrategist()
     rep = {
-        "base": [{"kind": "burner_mine", "resource": "coal", "count": 2},
-                 {"kind": "burner_mine", "resource": "copper-ore", "count": 2}],
+        "base": [{"kind": "burner_mine", "resource": "coal", "count": 2}],
         "bootstrap_resources_done": False,
         "researched": ["steam-power"],
         "recent_results": [],
@@ -380,7 +411,7 @@ def test_packet_iron_plate_gap_keeps_a_targeted_mine_goal_until_closed():
 
     s = ScriptedStrategist()
     rep = {
-        "base": [{"kind": "burner_mine", "resource": "iron-ore", "count": 2}],
+        "base": [],
         "researched": ["steam-power"],
         "recent_results": [],
         "research": {},

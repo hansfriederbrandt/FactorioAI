@@ -205,6 +205,20 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
         upgrades = mine_upgrades(crew)[:4]
     except Exception:  # noqa: BLE001
         upgrades = []
+    current = getattr(crew, "current", None)
+    pending_goals = []
+    if isinstance(current, dict) and isinstance(current.get("goal"), dict):
+        pending_goals.append(current["goal"])
+    for queue_name in ("urgent", "plan_queue", "closeout_queue"):
+        pending_goals.extend(g for g in (getattr(crew, queue_name, None) or []) if isinstance(g, dict))
+    seen_pending = set()
+    unique_pending_goals = []
+    for goal in pending_goals:
+        key = json.dumps({k: v for k, v in goal.items() if k != "reflex"}, sort_keys=True, default=str)
+        if key not in seen_pending:
+            seen_pending.add(key)
+            unique_pending_goals.append(goal)
+    pending_goals = unique_pending_goals
     out = {
         "agenda": shared,
         "bottleneck": neck,
@@ -222,6 +236,7 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
         "can_build_now": sorted(kn.entities[e]["type"] + ":" + e for e in kn.entities
                                 if kn.recipe_for(e, hand=True))[:60],
         "base": [_brief_site(crew, s) for s in base.sites],
+        "pending_goals": [_brief_goal(g) for g in pending_goals],
         "blocked_on": crew.blocker(),        # the next tier everything waits on (None: all of it stands)
         "burner_drills": crew.burner_drills(),
         "refactor_hints": crew.hints(),
@@ -389,10 +404,8 @@ class ScriptedStrategist:
         return sum(float(s.get("per_minute", 0)) for s in rep["base"] if s["kind"] == "factory" and s.get("item") == item)
 
     @staticmethod
-    def _measured_burner_plate_goal(rep: dict, plate: str) -> dict | None:
-        """Size an opening plate mine from the live gap, symmetrically for iron and copper."""
-        ore = {"iron-plate": "iron-ore", "copper-plate": "copper-ore"}[plate]
-        existing = ScriptedStrategist._count(rep, "burner_mine", resource=ore)
+    def _plate_rates(rep: dict, plate: str) -> tuple[float, float]:
+        """Live made/used plate rates from the game stats or measured base status."""
         made = used = 0.0
         rate = (rep.get("production_per_min") or {}).get(plate)
         if isinstance(rate, dict):
@@ -406,23 +419,81 @@ class ScriptedStrategist:
             if isinstance(plate_status, dict):
                 made = float(plate_status.get("made_per_min") or made)
                 used = float(plate_status.get("used_per_min") or used)
-        deficit = max(5.0 - made, used - made, 0.0)
+        return made, used
+
+    @staticmethod
+    def _standing_mine_drills(rep: dict, ore: str) -> int:
+        """Drills already standing for this resource, across burner, electric and outpost mines."""
+        return sum(
+            int(s.get("count", 1))
+            for s in (rep.get("base") or [])
+            if s.get("kind") in ("burner_mine", "electric_mine", "outpost")
+            and s.get("resource") == ore
+        )
+
+    @staticmethod
+    def _pending_mine_drills(rep: dict, ore: str) -> int:
+        """Drills in the running or queued mine goals that are committed to this resource."""
+        goals = []
+        if isinstance(rep.get("pending_goals"), list):
+            goals.extend(rep["pending_goals"])
+        current = rep.get("current_goal")
+        if isinstance(current, dict):
+            nested = current.get("goal")
+            goals.append(nested if isinstance(nested, dict) else current)
+        for key in ("urgent_goals", "plan_goals", "closeout_goals", "plan_queue", "urgent_queue"):
+            value = rep.get(key)
+            if isinstance(value, list):
+                goals.extend(g for g in value if isinstance(g, dict))
+
+        committed_by_target: dict[tuple, int] = {}
+        for goal in goals:
+            if not isinstance(goal, dict):
+                continue
+            with_goal = goal.get("with") if isinstance(goal.get("with"), dict) else {}
+            module = goal.get("module") or with_goal.get("module")
+            resource = goal.get("resource") or with_goal.get("resource")
+            if module not in ("burner_mine", "electric_mine", "outpost") or resource != ore:
+                continue
+            mine_count = goal.get("count") or with_goal.get("count") or 1
+            try:
+                mine_count = max(1, int(mine_count))
+            except (TypeError, ValueError):
+                mine_count = 1
+            target = (goal.get("do"), goal.get("site"), module, resource)
+            committed_by_target[target] = max(committed_by_target.get(target, 0), mine_count)
+        return sum(committed_by_target.values())
+
+    @staticmethod
+    def _plate_supply_goal(rep: dict, plate: str, bootstrap: bool = False) -> dict | None:
+        """One plate-mine sizing path for iron and copper, subtracting standing and committed drills."""
+        ore = {"iron-plate": "iron-ore", "copper-plate": "copper-ore"}[plate]
+        made, used = ScriptedStrategist._plate_rates(rep, plate)
+        deficit = max((10.0 if bootstrap else 5.0) - made, 0.0)
+        if not bootstrap:
+            deficit = max(deficit, used - made)
         if deficit <= 0.0:
             return None
         startup_reserve = 12.0
-        count = max(1, math.ceil((deficit * 1.3 + startup_reserve) / 15.0))
-        count = min(8, count, max(0, 10 - existing))
+        required_total = max(1, math.ceil((deficit * 1.3 + startup_reserve) / 15.0))
+        committed = (
+            ScriptedStrategist._standing_mine_drills(rep, ore)
+            + ScriptedStrategist._pending_mine_drills(rep, ore)
+        )
+        count = min(8, max(0, required_total - committed))
         if count <= 0:
             return None
         return {"do": "build", "module": "burner_mine", "resource": ore, "count": count,
-                "reflex": f"plate-supply:{plate}"}
+                "reflex": f"{'bootstrap-supply' if bootstrap else 'plate-supply'}:{plate}"}
+
+    @staticmethod
+    def _measured_burner_plate_goal(rep: dict, plate: str) -> dict | None:
+        """Size an opening plate mine from the live gap, symmetrically for iron and copper."""
+        return ScriptedStrategist._plate_supply_goal(rep, plate, bootstrap=False)
 
     @staticmethod
     def _opening_plate_goal(rep: dict, plate: str, plate_supply_ready: bool) -> dict | None:
-        goal = ScriptedStrategist._measured_burner_plate_goal(rep, plate)
-        if goal is not None and not plate_supply_ready:
-            goal = {**goal, "reflex": f"bootstrap-supply:{plate}"}
-        return goal
+        return ScriptedStrategist._plate_supply_goal(rep, plate, bootstrap=not plate_supply_ready)
 
     @staticmethod
     def _bootstrap_resource_goal(rep: dict) -> dict | None:
@@ -484,21 +555,9 @@ class ScriptedStrategist:
         for plate in ("iron-plate", "copper-plate"):
             if not available(plate):
                 continue
-            made, used = rate(plate)
-            deficit = max(10.0 - made, 0.0)
-            if deficit <= 0.0:
-                continue
-            ore = {"iron-plate": "iron-ore", "copper-plate": "copper-ore"}[plate]
-            existing = sum(
-                int(s.get("count", 1))
-                for s in rep.get("base", [])
-                if s.get("kind") == "burner_mine" and s.get("resource") == ore
-            )
-            count = max(1, math.ceil((deficit * 1.3 + 12.0) / 15.0))
-            count = min(8, count, max(0, 10 - existing))
-            if count > 0:
-                return {"do": "build", "module": "burner_mine", "resource": ore, "count": count,
-                        "reflex": f"bootstrap-supply:{plate}"}
+            goal = ScriptedStrategist._plate_supply_goal(rep, plate, bootstrap=True)
+            if goal is not None:
+                return goal
         return None
 
     @staticmethod
