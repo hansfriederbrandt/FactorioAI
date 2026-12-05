@@ -15,8 +15,12 @@ from pathlib import Path
 from launcher_common import ROOT, reexec_with_system_python, watchdog_status
 
 WATCHDOG_PORT = 8740
-WATCHDOG_PROCESS_PATTERN = re.compile(r"(?i)(?:^|[\\/\s\"])stream[\\/]watchdog\.py(?:\s|\"|$)")
+WATCHDOG_PROCESS_PATTERN = re.compile(r"(?i)(?:^|[\\/\s\"])stream[\\/]copilot_watchdog\.py(?:\s|\"|$)")
+LEGACY_WATCHDOG_PROCESS_PATTERN = re.compile(r"(?i)(?:^|[\\/\s\"])stream[\\/]watchdog\.py(?:\s|\"|$)")
 WATCHDOG_SCRIPT_PATTERN = re.compile(
+    r'(?i)(?:^|\s)(?:"([^"]*stream[\\/]copilot_watchdog\.py)"|([^\s"]*stream[\\/]copilot_watchdog\.py))(?=\s|$)'
+)
+LEGACY_WATCHDOG_SCRIPT_PATTERN = re.compile(
     r'(?i)(?:^|\s)(?:"([^"]*stream[\\/]watchdog\.py)"|([^\s"]*stream[\\/]watchdog\.py))(?=\s|$)'
 )
 
@@ -30,7 +34,7 @@ $ErrorActionPreference = 'Stop'
 $listeners = @(Get-NetTCPConnection -State Listen)
 $watchdogs = @(Get-CimInstance Win32_Process | Where-Object {
     $_.Name -match '(?i)^python(?:w|[0-9.]*)?\\.exe$' -and
-    $_.CommandLine -match '(?i)stream[\\\\/]watchdog\\.py' -and
+    $_.CommandLine -match '(?i)stream[\\\\/](?:copilot_)?watchdog\\.py' -and
     $_.CommandLine -notmatch '(?i)(?:^|\\s)--(?:token|packet|check-now|postmortem|reset-counters|vet-seeds)(?:\\s|=|$)'
 })
 $processes = @{}
@@ -71,12 +75,18 @@ ConvertTo-Json -InputObject @($items) -Compress
 def _is_repository_watchdog(command: str, status: dict | None = None, pid: int | None = None) -> bool:
     match = WATCHDOG_SCRIPT_PATTERN.search(command)
     if not match:
+        match = LEGACY_WATCHDOG_SCRIPT_PATTERN.search(command)
+    if not match:
         return False
     script = Path(match.group(1) or match.group(2))
     if not script.is_absolute():
         if not status or status.get("pid") != pid or not isinstance(status.get("root"), str):
             raise RuntimeError("Cannot verify a watchdog started with a relative script path; leaving it running.")
         return os.path.normcase(os.path.realpath(status["root"])) == os.path.normcase(os.path.realpath(ROOT))
+    if "copilot_watchdog.py" in script.name.lower():
+        return os.path.normcase(os.path.realpath(script)) == os.path.normcase(
+            os.path.realpath(ROOT / "stream" / "copilot_watchdog.py")
+        )
     return os.path.normcase(os.path.realpath(script)) == os.path.normcase(
         os.path.realpath(ROOT / "stream" / "watchdog.py")
     )
@@ -101,12 +111,14 @@ def stop_watchdog(force: bool = False) -> None:
     targets = {}
     for listener in listeners:
         pid, port, command = listener["pid"], listener["port"], listener["command"] or ""
-        if not WATCHDOG_PROCESS_PATTERN.search(command):
+        is_copilot = bool(WATCHDOG_PROCESS_PATTERN.search(command))
+        is_legacy = bool(LEGACY_WATCHDOG_PROCESS_PATTERN.search(command))
+        if not is_copilot and not is_legacy:
             if port == WATCHDOG_PORT:
                 raise RuntimeError("Port 8740 belongs to another process; leaving it running.")
             continue
-        match = WATCHDOG_SCRIPT_PATTERN.search(command)
-        if match and not Path(match.group(1) or match.group(2)).is_absolute():
+        script_match = WATCHDOG_SCRIPT_PATTERN.search(command) or LEGACY_WATCHDOG_SCRIPT_PATTERN.search(command)
+        if script_match and not Path(script_match.group(1) or script_match.group(2)).is_absolute():
             if not port:
                 raise RuntimeError(f"Cannot verify watchdog PID {pid} without a listening API; leaving it running.")
             status = watchdog_status(timeout=5, port=port)

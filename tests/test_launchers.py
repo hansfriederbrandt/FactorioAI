@@ -488,6 +488,23 @@ def test_stopping_watchdog_waits_for_active_work(monkeypatch):
     assert killed == [["taskkill.exe", "/PID", "4321", "/F"]]
 
 
+def test_stopping_copilot_watchdog_recognizes_repository_process(monkeypatch):
+    killed = []
+    command = f'python "{stop_watchdog.ROOT / "stream" / "copilot_watchdog.py"}"'
+    monkeypatch.setattr(stop_watchdog, "_listeners",
+                        lambda: [{"pid": 4321, "port": 8740, "command": command}])
+    monkeypatch.setattr(stop_watchdog, "_process_command_line", lambda _pid: command)
+    monkeypatch.setattr(stop_watchdog, "watchdog_status",
+                        lambda **_kwargs: {"busy": False})
+    monkeypatch.setattr(stop_watchdog.shutil, "which", lambda _name: "taskkill.exe")
+    monkeypatch.setattr(stop_watchdog.subprocess, "run",
+                        lambda args, **_kwargs: killed.append(args) or type("Result", (), {"returncode": 0})())
+
+    stop_watchdog.stop_watchdog()
+
+    assert killed == [["taskkill.exe", "/PID", "4321", "/F"]]
+
+
 @pytest.mark.parametrize("port", [8740, 0])
 def test_force_stopping_watchdog_does_not_wait_for_status(monkeypatch, port):
     killed = []
