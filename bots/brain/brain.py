@@ -450,6 +450,8 @@ class ScriptedStrategist:
         for goal in goals:
             if not isinstance(goal, dict):
                 continue
+            if goal.get("do") in ("replace", "remove"):
+                continue
             with_goal = goal.get("with") if isinstance(goal.get("with"), dict) else {}
             module = goal.get("module") or with_goal.get("module")
             resource = goal.get("resource") or with_goal.get("resource")
@@ -526,13 +528,12 @@ class ScriptedStrategist:
             made, used = rate("coal")
             deficit = max(5.0 - made, used - made, 0.0)
             if deficit > 0.0:
-                existing = sum(
-                    int(s.get("count", 1))
-                    for s in rep.get("base", [])
-                    if s.get("kind") == "burner_mine" and s.get("resource") == "coal"
+                existing = (
+                    ScriptedStrategist._standing_mine_drills(rep, "coal")
+                    + ScriptedStrategist._pending_mine_drills(rep, "coal")
                 )
-                count = max(1, math.ceil((deficit * 1.3 + 12.0) / 12.75))
-                count = min(8, count, max(0, 10 - existing))
+                required = max(1, math.ceil((deficit * 1.3 + 12.0) / 12.75))
+                count = min(8, max(0, required - existing))
                 if count > 0:
                     return {"do": "build", "module": "burner_mine", "resource": "coal", "count": count,
                             "into": "chest", "reflex": "bootstrap-supply:coal"}
@@ -588,13 +589,12 @@ class ScriptedStrategist:
             left = None
         if reserve_gap <= 0 and (left is None or left >= 30):
             return None
-        existing = sum(
-            int(s.get("count", 1))
-            for s in rep.get("base", [])
-            if s.get("kind") == "burner_mine" and s.get("resource") == "coal"
+        existing = (
+            ScriptedStrategist._standing_mine_drills(rep, "coal")
+            + ScriptedStrategist._pending_mine_drills(rep, "coal")
         )
-        count = max(1, math.ceil((reserve_gap * 1.3 + 12.0) / 12.75))
-        count = min(8, count, max(0, 10 - existing))
+        required = max(1, math.ceil((reserve_gap * 1.3 + 12.0) / 12.75))
+        count = min(8, max(0, required - existing))
         if count <= 0:
             return None
         return {"do": "build", "module": "burner_mine", "resource": "coal", "count": count,
@@ -762,7 +762,8 @@ class ScriptedStrategist:
             steps.append((self._count(rep, "labs") >= 1,
                           {"do": "build", "module": "labs", "count": 2}))
         steps.extend([
-            (self._count(rep, "burner_mine", resource="coal") >= 2,         # fuel from chests from the start
+            (self._standing_mine_drills(rep, "coal") + self._pending_mine_drills(rep, "coal") >= 2,
+             # fuel from chests from the start; standing and in-hand capacity count together
              {"do": "build", "module": "burner_mine", "resource": "coal", "count": 2}),
             (self._count(rep, "burner_mine", resource="iron-ore") >= 2,
              self._opening_plate_goal(rep, "iron-plate", plate_supply_ready)),

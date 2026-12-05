@@ -94,6 +94,8 @@ def _pending_mine_drills(crew, resource: str) -> int:
 
     committed_by_target: dict[tuple, int] = {}
     for goal in goals:
+        if goal.get("do") in ("replace", "remove"):
+            continue
         with_goal = goal.get("with") if isinstance(goal.get("with"), dict) else {}
         module = goal.get("module") or with_goal.get("module")
         mine_resource = goal.get("resource") or with_goal.get("resource")
@@ -322,6 +324,23 @@ def supply_goal(crew, item: str, short_per_min: float, headroom: float = HEADROO
     from .overseer import forbidden
 
     want = short_per_min * headroom
+    if item == "coal":
+        preflight = mine_recovery_preflight(crew, "coal")
+        if preflight:
+            return preflight
+        if not _patch_full(crew, "coal"):
+            committed = (
+                _standing_mine_drills(crew, "coal")
+                + _pending_mine_drills(crew, "coal")
+            )
+            per_drill = ELECTRIC_ORE if _electric(crew) else (BURNER_ORE - BURNER_SELF)
+            required = max(2, math.ceil(want / max(per_drill, 0.01)))
+            if committed >= required:
+                return None
+            want = max(0.0, want - committed * per_drill)
+            if want <= 0:
+                return None
+
     if item in PLATES:
         resource = PLATES[item]
         preflight = mine_recovery_preflight(crew, resource)

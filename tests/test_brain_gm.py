@@ -399,7 +399,8 @@ def test_coal_deficit_is_an_alert_and_the_supervisor_answers_it_once():
     crew.w.inventory = {"coal": 60}                             # 60 coal at -25/min: ~2.4 minutes left
     alerts = {a["key"]: a for a in crew.alerts()}
     assert alerts["coal-deficit"]["level"] == "urgent" and "runs out" in alerts["coal-deficit"]["what"]
-    assert alerts["coal-deficit"]["fix"]["resource"] == "coal" and alerts["coal-deficit"]["fix"]["count"] >= 3
+    fix = alerts["coal-deficit"]["fix"]
+    assert fix["resource"] == "coal" and 1 <= fix["count"] <= 2
     coal.health = {"no_fuel": 2, "working": 0}                  # its own drills ran dry
     sup = Supervisor(None, log=lambda *a: None)
     crew.current = {"goal": {"do": "build", "module": "factory", "item": "x"}, "tick": 0, "urgent": False}

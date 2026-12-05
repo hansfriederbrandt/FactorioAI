@@ -64,6 +64,27 @@ def test_before_electric_drills_the_same_gap_gets_burner_drills(kn):
     assert coal["module"] == "burner_mine" and coal["count"] == 3 and coal["into"] == "chest"
 
 
+def test_coal_supply_uses_standing_and_pending_mines(kn):
+    crew = _crew(kn, electric=False)
+    crew.base.add(Site("burner_mine", {"resource": "coal", "count": 2, "into": "chest"}, (0, 0)))
+
+    assert supply.supply_goal(crew, "coal", 3.5) is None
+
+    crew.base.sites.clear()
+    crew.current = {
+        "goal": {"do": "build", "module": "burner_mine", "resource": "coal", "count": 2,
+                  "into": "chest"},
+    }
+    assert supply.supply_goal(crew, "coal", 3.5) is None
+
+    crew.current = None
+    crew.plan_queue = [
+        {"do": "build", "module": "burner_mine", "resource": "coal", "count": 2,
+         "into": "chest"},
+    ]
+    assert supply.supply_goal(crew, "coal", 3.5) is None
+
+
 def test_plate_supply_uses_pending_and_standing_mines(kn):
     crew = _crew(kn, electric=False)
     crew.base.add(Site("burner_mine", {"resource": "iron-ore", "count": 2, "into": "furnace"}, (0, 0)))

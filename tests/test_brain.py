@@ -317,7 +317,7 @@ def test_bootstrap_coal_reserve_wins_over_copper_but_stays_bounded():
     s = ScriptedStrategist()
     rep = {
         "base": [
-            {"kind": "burner_mine", "resource": "coal", "count": 2},
+            {"kind": "burner_mine", "resource": "coal", "count": 1},
             {"kind": "steam_power", "count": 1},
             {"kind": "labs", "count": 2},
         ],
@@ -332,7 +332,7 @@ def test_bootstrap_coal_reserve_wins_over_copper_but_stays_bounded():
     }
     coal = s.plan(rep)["goals"][0]
     assert coal == {
-        "do": "build", "module": "burner_mine", "resource": "coal", "count": 2,
+        "do": "build", "module": "burner_mine", "resource": "coal", "count": 1,
         "into": "chest", "reflex": "coal-reserve",
     }
 
@@ -403,6 +403,36 @@ def test_coal_reserve_wins_before_unrelated_expansion_but_stays_bounded():
     assert goal["module"] == "burner_mine" and goal["resource"] == "coal"
     assert 1 <= goal["count"] <= 8
     assert goal["reflex"] == "coal-reserve"
+
+
+def test_coal_reserve_subtracts_standing_and_pending_mines():
+    from brain.brain import ScriptedStrategist
+
+    s = ScriptedStrategist()
+    rep = {
+        "base": [{"kind": "burner_mine", "resource": "coal", "count": 4}],
+        "pending_goals": [],
+        "researched": [],
+        "recent_results": [],
+        "research": {},
+        "coal": {"mined_per_min": 30.0, "burned_per_min": 30.0, "net_per_min": 0.0,
+                 "stock": 300, "minutes_left": 100.0},
+        "production_per_min": {},
+    }
+    assert s._coal_reserve_goal(rep) is None
+
+    rep["base"] = []
+    rep["coal"] = {"mined_per_min": 30.0, "burned_per_min": 32.7, "net_per_min": -2.7,
+                   "stock": 17, "minutes_left": 6.3}
+    rep["pending_goals"] = [
+        {"do": "build", "module": "burner_mine", "resource": "coal", "count": 2,
+         "into": "chest"},
+    ]
+    goal = s._coal_reserve_goal(rep)
+    assert goal is not None and goal["count"] == 1
+
+    rep["pending_goals"] = []
+    assert s._coal_reserve_goal(rep)["resource"] == "coal"
 
 
 def test_packet_iron_plate_gap_keeps_a_targeted_mine_goal_until_closed():
