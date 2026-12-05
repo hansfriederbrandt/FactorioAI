@@ -215,6 +215,7 @@ def report(crew: Crew, task: dict, last_results: list[dict]) -> dict:
         "game_minute": round(w.now_tick() / 3600, 1),
         "minutes_left": round(w.minutes_left, 1),
         "milestones_reached": [m["name"] for m in milestones if m["id"] in reached],
+        "bootstrap_resources_done": "bootstrap-resources" in reached,
         "next_milestones": [m["name"] for m in milestones if m["id"] not in reached][:4],
         "research": w.research,
         "researched": sorted(t for t in kn.researched if not kn.techs.get(t, {}).get("researched_at_start")),
@@ -543,6 +544,8 @@ class ScriptedStrategist:
     @staticmethod
     def _roadmap_prerequisite_goal(rep: dict, done: set) -> dict | None:
         """Keep bootstrap overrides from skipping power, labs, or first roadmap research."""
+        if not rep.get("bootstrap_resources_done", False):
+            return None
         base = rep.get("base") or []
         steam = any(s.get("kind") == "steam_power" for s in base)
         labs = any(s.get("kind") == "labs" for s in base)

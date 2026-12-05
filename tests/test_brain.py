@@ -305,6 +305,24 @@ def test_bootstrap_coal_reserve_wins_over_copper_but_stays_bounded():
     }
 
 
+def test_roadmap_prerequisites_wait_for_bootstrap_resources():
+    from brain.brain import ScriptedStrategist
+
+    s = ScriptedStrategist()
+    rep = {
+        "base": [{"kind": "burner_mine", "resource": "coal", "count": 2},
+                 {"kind": "burner_mine", "resource": "copper-ore", "count": 2}],
+        "bootstrap_resources_done": False,
+        "researched": ["steam-power"],
+        "recent_results": [],
+        "research": {},
+        "production_per_min": {"copper-plate": {"made": 5.5, "used": 7.3}},
+    }
+
+    goal = s.plan(rep)["goals"][0]
+    assert goal["reflex"] == "bootstrap-supply:copper-plate"
+
+
 def test_roadmap_resumes_power_labs_and_first_research_after_bootstrap():
     from brain.brain import ScriptedStrategist
 
@@ -312,6 +330,7 @@ def test_roadmap_resumes_power_labs_and_first_research_after_bootstrap():
     rep = {
         "base": [{"kind": "burner_mine", "resource": "coal", "count": 2},
                  {"kind": "burner_mine", "resource": "copper-ore", "count": 2}],
+        "bootstrap_resources_done": True,
         "researched": ["steam-power"],
         "recent_results": [],
         "research": {},
