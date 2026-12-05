@@ -542,13 +542,12 @@ class ScriptedStrategist:
             made, used = rate("stone")
             deficit = max(5.0 - made, used - made, 0.0)
             if deficit > 0.0:
-                existing = sum(
-                    int(s.get("count", 1))
-                    for s in rep.get("base", [])
-                    if s.get("kind") == "burner_mine" and s.get("resource") == "stone"
+                existing = (
+                    ScriptedStrategist._standing_mine_drills(rep, "stone")
+                    + ScriptedStrategist._pending_mine_drills(rep, "stone")
                 )
-                count = max(1, math.ceil(deficit * 1.3 / 15.0))
-                count = min(8, count, max(0, 10 - existing))
+                required = max(1, math.ceil(deficit * 1.3 / 15.0))
+                count = min(8, max(0, required - existing))
                 if count > 0:
                     return {"do": "build", "module": "burner_mine", "resource": "stone", "count": count,
                             "into": "chest", "reflex": "bootstrap-supply:stone"}
@@ -767,7 +766,7 @@ class ScriptedStrategist:
              {"do": "build", "module": "burner_mine", "resource": "coal", "count": 2}),
             (self._count(rep, "burner_mine", resource="iron-ore") >= 2,
              self._opening_plate_goal(rep, "iron-plate", plate_supply_ready)),
-            (self._count(rep, "burner_mine", resource="stone") >= 1,
+            (self._standing_mine_drills(rep, "stone") + self._pending_mine_drills(rep, "stone") >= 1,
              {"do": "build", "module": "burner_mine", "resource": "stone", "count": 1}),
             (coal_constrained or self._count(rep, "burner_mine", resource="copper-ore") >= 2,
              self._opening_plate_goal(rep, "copper-plate", plate_supply_ready)),

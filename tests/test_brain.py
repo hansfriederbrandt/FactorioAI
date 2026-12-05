@@ -149,6 +149,24 @@ def test_plate_supply_subtracts_standing_and_pending_mines():
     }
 
 
+def test_bootstrap_stone_does_not_duplicate_pending_mine_goals():
+    from brain.brain import ScriptedStrategist
+
+    s = ScriptedStrategist()
+    rep = {
+        "base": [],
+        "researched": [],
+        "recent_results": [],
+        "research": {},
+        "production_per_min": {"stone": {"made": 0.0, "used": 5.0}},
+        "pending_goals": [
+            {"do": "build", "module": "burner_mine", "resource": "stone", "count": 1},
+        ],
+    }
+
+    assert s._bootstrap_resource_goal(rep) is None
+
+
 def test_copper_gap_precedes_unrelated_opening_builds_until_labs_exist():
     from brain.brain import ScriptedStrategist
 

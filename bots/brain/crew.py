@@ -4087,17 +4087,22 @@ class Crew:
     def blocker(self) -> dict | None:
         """The next tier of the base that everything after it waits on (power, labs, the research that
         unlocks automation, the first automated science), as a goal; None once all of it stands."""
+        from .supply import _standing_mine_drills, _pending_mine_drills
+
         b, kn = self.base, self.kn
-        if not self.coal_mines():                  # fuel from a chest, not from trees or hands
+        capacity = lambda resource: (
+            _standing_mine_drills(self, resource) + _pending_mine_drills(self, resource)
+        )
+        if capacity("coal") < 2:                   # fuel from a chest, not from trees or hands
             return {"do": "build", "module": "burner_mine", "resource": "coal", "count": 2}
         if not b.of("steam_power"):
-            if self.burner_drills("iron-ore") < 2:
+            if capacity("iron-ore") < 2:
                 return {"do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 2,
                         "into": "furnace"}
-            if self.burner_drills("stone") < 1:
+            if capacity("stone") < 1:
                 return {"do": "build", "module": "burner_mine", "resource": "stone", "count": 1,
                         "into": "chest"}
-            if self.burner_drills("copper-ore") < 2:
+            if capacity("copper-ore") < 2:
                 return {"do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 2,
                         "into": "furnace"}
         if not b.of("steam_power"):

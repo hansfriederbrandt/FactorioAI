@@ -265,6 +265,17 @@ def test_blocker_points_past_burner_mines():
     assert crew.blocker()["module"] == "labs"
 
 
+def test_blocker_does_not_return_stone_mine_when_one_is_pending():
+    crew = _crew()
+    _mine(crew, "coal")
+    _mine(crew, "iron-ore", "iron-plate")
+    crew.plan_queue = [
+        {"do": "build", "module": "burner_mine", "resource": "stone", "count": 1},
+    ]
+
+    assert crew.blocker()["resource"] == "copper-ore"
+
+
 def test_post_goal_health_check_flags_a_coal_feed_that_stays_dry():
     crew = _crew()
     coal = _mine(crew, "coal")
