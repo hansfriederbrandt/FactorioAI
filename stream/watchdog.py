@@ -46,7 +46,6 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "stream"))
 from arena.monitor import Runs, _json, _running, _tail_lines, request_control, request_resume, saves  # noqa: E402
-from launcher_common import reexec_with_system_python  # noqa: E402
 
 RUNS = ROOT / "runs"
 WATCH = RUNS / "watch"                      # runs/ is git-ignored
@@ -1942,7 +1941,6 @@ def run_postmortem(d: Path, model: str | None = None) -> dict:
 
 
 def main() -> None:
-    reexec_with_system_python()
     p = argparse.ArgumentParser(description="Periodic Copilot review of the run, including stopped runs, with monitor approvals.")
     p.add_argument("--interval", type=float, default=20, help="minutes between reviews (20)")
     p.add_argument("--unsure-interval", type=float, default=20, help="minutes to the next review after 'unsure'")

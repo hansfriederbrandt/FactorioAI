@@ -9,8 +9,6 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
-from launcher_common import reexec_with_system_python
-
 NIB_DISTRIBUTION = "Ubuntu-24.04"
 NIB_HEALTH_URL = "http://127.0.0.1:4444/health"
 
@@ -68,7 +66,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    reexec_with_system_python()
     try:
         stop_nib(force=args.force)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:

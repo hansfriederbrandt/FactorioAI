@@ -123,7 +123,7 @@ Watch it in the game: join as a spectator (Factorio 2.1.24, Multiplayer > Connec
 adding your Factorio username to `docker/config/server-whitelist.json`).
 
 On Windows, start Docker Desktop and sign in to Copilot CLI once (`copilot`), then double-click
-`start_bot.bat`. It checks Docker, the Factorio image, system Python dependencies and Copilot authentication,
+`start_bot.bat`. It checks Docker, the Factorio image, Python dependencies and Copilot authentication,
 then starts the `freeplay-open` brain run and opens the live monitor. Install missing dependencies with
 `python -m pip install --user -e ".[copilot]"`. Factorio spectators have 120 seconds to join after the server starts.
 To start the Atlas variant, run `python .\start_bot_atlas.py`.

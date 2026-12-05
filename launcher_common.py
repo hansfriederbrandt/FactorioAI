@@ -25,35 +25,6 @@ def fail(message: str) -> None:
     raise SystemExit(1)
 
 
-def system_python_executable() -> str:
-    executable = shutil.which("python")
-    if not executable:
-        executable = shutil.which("python3")
-    if not executable:
-        fail("Python not found on PATH. Install Python and ensure 'python' is available.")
-    resolved = str(Path(executable).resolve())
-    if not Path(resolved).is_file():
-        fail("Could not find the system Python executable.")
-    result = subprocess.run(
-        [resolved, "-c", "import sys; print(sys.version_info >= (3, 11))"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode or result.stdout.strip() != "True":
-        fail("System Python 3.11 or newer is required.")
-    return resolved
-
-
-def reexec_with_system_python() -> str:
-    executable = system_python_executable()
-    current = os.path.normcase(os.path.realpath(sys.executable))
-    target = os.path.normcase(os.path.realpath(executable))
-    if current != target:
-        os.execv(executable, [executable, str(Path(sys.argv[0]).resolve()), *sys.argv[1:]])
-    return executable
-
-
 def require_python_dependencies(executable: str, require_copilot: bool = True, require_openai: bool = False) -> None:
     imports = "import fastapi, yaml, httpx" \
         + (", copilot" if require_copilot else "") \
@@ -159,9 +130,9 @@ def check_launch_requirements(
     if issues:
         fail("Please resolve these prerequisites first:\n - " + "\n - ".join(issues))
 
-    executable = system_python_executable()
-    print(f"System Python: {executable}")
-    print("Checking global Python dependencies...")
+    executable = str(Path(sys.executable).resolve())
+    print(f"Python: {executable}")
+    print("Checking Python dependencies...")
     require_python_dependencies(
         executable,
         require_copilot=require_copilot,
@@ -278,7 +249,6 @@ def start_watchdog(executable: str, interval_minutes: float) -> None:
             _reuse_watchdog(interval_minutes)
             return
 
-        executable = system_python_executable()
         args = [executable, str(ROOT / "stream" / "watchdog.py"), "--interval", str(interval_minutes)]
         creationflags = getattr(subprocess, "DETACHED_PROCESS", 0)
         with (WATCH_DIR / "watchdog.out").open("a", encoding="utf-8") as stdout, \

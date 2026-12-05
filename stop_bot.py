@@ -9,8 +9,6 @@ import sys
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from launcher_common import reexec_with_system_python
-
 TASKS = ("freeplay-green", "freeplay-open")
 MONITOR_URL = "http://127.0.0.1:8730"
 BOT_PROCESS_PATTERN = (r"arena\.cli\s+local-run\b(?=.*--backend\s+factorio(?:\s|$))"
@@ -90,7 +88,6 @@ def _stop_bot_processes() -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    reexec_with_system_python()
     if not args.force:
         try:
             runs = _request_json(f"{MONITOR_URL}/api/runs", timeout=3)

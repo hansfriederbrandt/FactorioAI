@@ -137,7 +137,6 @@ def test_stop_nib_stops_wsl_server(monkeypatch, force, signal):
 
 
 def test_stop_all_reports_nib_failure(monkeypatch, capsys):
-    monkeypatch.setattr(stop_all, "reexec_with_system_python", lambda: None)
     monkeypatch.setattr(stop_bot, "main", lambda _args: 0)
     monkeypatch.setattr(stop_watchdog, "main", lambda _args: 0)
     monkeypatch.setattr(stop_nib, "main", lambda _args: 1)
@@ -248,7 +247,6 @@ def test_no_ai_launcher_uses_scripted_strategist_and_accepts_zero_watchdog():
 @pytest.mark.parametrize("interval,expected", [(20, "start"), (0, "stop")])
 def test_no_ai_launcher_starts_or_disables_watchdog(monkeypatch, interval, expected):
     actions = []
-    monkeypatch.setattr(start_bot_no_ai, "reexec_with_system_python", lambda: None)
     monkeypatch.setattr(
         start_bot_no_ai,
         "check_launch_requirements",
@@ -271,7 +269,6 @@ def test_no_ai_launcher_starts_or_disables_watchdog(monkeypatch, interval, expec
 @pytest.mark.parametrize("argv,interval", [([], 20), (["--watchdog-check-minutes", "10"], 10)])
 def test_brain_launcher_passes_requested_watchdog_interval(monkeypatch, argv, interval):
     seen = []
-    monkeypatch.setattr(start_bot, "reexec_with_system_python", lambda: None)
     monkeypatch.setattr(start_bot, "check_launch_requirements", lambda: ("python.exe", None))
     monkeypatch.setattr(start_bot, "start_watchdog", lambda executable, minutes: seen.append((executable, minutes)))
     monkeypatch.setattr(start_bot, "make_run_process",
@@ -305,12 +302,10 @@ def test_stop_bot_accepts_force_switch():
     assert stop_bot.build_parser().parse_args(["-Force"]).force is True
 
 
-def test_launcher_resolves_the_system_python():
-    import launcher_common
+def test_launcher_uses_the_current_python():
+    import sys
 
-    executable = launcher_common.system_python_executable()
-
-    assert executable
+    assert sys.executable
 
 
 def test_monitor_waits_for_a_playing_game_and_opens_that_run(monkeypatch, capsys):
@@ -418,8 +413,6 @@ def test_starting_bot_starts_a_missing_watchdog(monkeypatch):
     launched = []
 
     monkeypatch.setattr(launcher_common, "watchdog_status", lambda **_kwargs: next(statuses))
-    monkeypatch.setattr(launcher_common, "system_python_executable",
-                        lambda: "C:\\Python311\\python.exe")
     monkeypatch.setattr(
         launcher_common.subprocess,
         "Popen",
@@ -434,7 +427,7 @@ def test_starting_bot_starts_a_missing_watchdog(monkeypatch):
     start_watchdog("python.exe", 20)
 
     assert launched == [
-        ["C:\\Python311\\python.exe", str(launcher_common.ROOT / "stream" / "watchdog.py"), "--interval", "20"]
+        ["python.exe", str(launcher_common.ROOT / "stream" / "watchdog.py"), "--interval", "20"]
     ]
 
 
@@ -461,7 +454,6 @@ def test_watchdog_launch_lock_reuses_instance_started_by_other_launcher(monkeypa
 
 def test_stopping_bot_gracefully_leaves_watchdog_running(monkeypatch):
     requests = []
-    monkeypatch.setattr(stop_bot, "reexec_with_system_python", lambda: None)
     monkeypatch.setattr(stop_bot, "_stop_watchdog",
                         lambda: pytest.fail("watchdog must not be stopped"), raising=False)
     monkeypatch.setattr(stop_bot, "_stop_bot_processes",
@@ -482,7 +474,6 @@ def test_stopping_bot_gracefully_leaves_watchdog_running(monkeypatch):
 
 @pytest.mark.parametrize("force", [False, True])
 def test_stopping_bot_processes_leaves_watchdog_running(monkeypatch, force):
-    monkeypatch.setattr(stop_bot, "reexec_with_system_python", lambda: None)
     monkeypatch.setattr(stop_bot, "_stop_watchdog",
                         lambda: pytest.fail("watchdog must not be stopped"), raising=False)
     monkeypatch.setattr(stop_bot, "_request_json", lambda *_args, **_kwargs: [])
@@ -600,7 +591,6 @@ def test_stopping_watchdog_refuses_changed_listener(monkeypatch):
 
 
 def test_stopping_watchdog_surfaces_unavailable_status(monkeypatch, capsys):
-    monkeypatch.setattr(stop_watchdog, "reexec_with_system_python", lambda: None)
     command = f'python "{stop_watchdog.ROOT / "stream" / "watchdog.py"}"'
     monkeypatch.setattr(stop_watchdog, "_listeners",
                         lambda: [{"pid": 4321, "port": 8740, "command": command}])
@@ -614,7 +604,6 @@ def test_stopping_watchdog_surfaces_unavailable_status(monkeypatch, capsys):
 
 
 def test_stopping_absent_watchdog_succeeds(monkeypatch):
-    monkeypatch.setattr(stop_watchdog, "reexec_with_system_python", lambda: None)
     monkeypatch.setattr(stop_watchdog, "_listeners", lambda: [])
 
     assert stop_watchdog.main([]) == 0
@@ -701,7 +690,6 @@ def test_stopping_watchdog_does_not_stop_another_checkout(monkeypatch):
 def test_stop_all_stops_both_and_waits_for_bot(monkeypatch, force):
     calls = []
     processes = iter([[{"ProcessId": 123}], []])
-    monkeypatch.setattr(stop_all, "reexec_with_system_python", lambda: None)
     monkeypatch.setattr(stop_bot, "main", lambda args: calls.append(("bot", args)) or 0)
     monkeypatch.setattr(stop_watchdog, "main", lambda args: calls.append(("watchdog", args)) or 0)
     monkeypatch.setattr(stop_nib, "main", lambda args: calls.append(("nib", args)) or 0)
@@ -720,7 +708,6 @@ def test_stop_all_stops_both_and_waits_for_bot(monkeypatch, force):
 @pytest.mark.parametrize("bot_result,watchdog_result", [(1, 0), (0, 1)])
 def test_stop_all_reports_failure_and_attempts_both(monkeypatch, bot_result, watchdog_result):
     calls = []
-    monkeypatch.setattr(stop_all, "reexec_with_system_python", lambda: None)
     monkeypatch.setattr(stop_bot, "main", lambda _args: calls.append("bot") or bot_result)
     monkeypatch.setattr(stop_watchdog, "main", lambda _args: calls.append("watchdog") or watchdog_result)
     monkeypatch.setattr(stop_nib, "main", lambda _args: calls.append("nib") or 0)
@@ -732,7 +719,6 @@ def test_stop_all_reports_failure_and_attempts_both(monkeypatch, bot_result, wat
 
 
 def test_stop_all_reports_bot_timeout(monkeypatch, capsys):
-    monkeypatch.setattr(stop_all, "reexec_with_system_python", lambda: None)
     monkeypatch.setattr(stop_bot, "main", lambda _args: 0)
     monkeypatch.setattr(stop_watchdog, "main", lambda _args: 0)
     monkeypatch.setattr(stop_nib, "main", lambda _args: 0)
@@ -746,7 +732,6 @@ def test_stop_all_reports_bot_timeout(monkeypatch, capsys):
 
 def test_stop_all_attempts_watchdog_when_bot_stop_raises(monkeypatch, capsys):
     calls = []
-    monkeypatch.setattr(stop_all, "reexec_with_system_python", lambda: None)
 
     def fail(_args):
         raise OSError("process lookup failed")

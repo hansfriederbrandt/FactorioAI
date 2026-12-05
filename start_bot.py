@@ -19,7 +19,6 @@ import sys
 from launcher_common import (
     check_launch_requirements,
     make_run_process,
-    reexec_with_system_python,
     start_watchdog,
     wait_for_monitor,
 )
@@ -153,7 +152,6 @@ def run_arguments(
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     os.environ["FACTORIOAI_STORE_LLM_ANSWERS"] = "1" if args.store_llm_answers else "0"
-    reexec_with_system_python()
     executable, _ = check_launch_requirements()
     print(f"Starting the Factorio server and bot; waiting up to {args.specwaittime} seconds for a spectator.")
     print(f"Game speed: {args.gamespeed:g}x")

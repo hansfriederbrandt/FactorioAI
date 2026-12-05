@@ -15,7 +15,7 @@ Based on [upstream-main-gameplay-review-2026-12-01.md](./upstream-main-gameplay-
 ```powershell
 git switch dev
 git switch -c integrate/upstream-2
-.\.venv\Scripts\python -m pytest -q -m "not slow" 2>&1 | Select-Object -Last 15   # record the pass/fail baseline
+python -m pytest -q -m "not slow" 2>&1 | Select-Object -Last 15   # record the pass/fail baseline
 git diff 783378bad1394a571ee3c8c290afaf707ede9d36 53a5f7c --stat -- bots tests     # the scope
 ```
 
@@ -174,7 +174,7 @@ Fill the `...` cases from the existing stubs in `tests/test_bus_audit.py` (upstr
 ### 1e. Gate
 
 ```powershell
-.\.venv\Scripts\python -m pytest -q tests/test_bus_audit.py tests/test_gaps.py tests/test_chop_stale_trees.py tests/test_belt_integrity.py tests/test_fuel_and_links.py
+python -m pytest -q tests/test_bus_audit.py tests/test_gaps.py tests/test_chop_stale_trees.py tests/test_belt_integrity.py tests/test_fuel_and_links.py
 ```
 
 Live check: run a task with `observe_radius: 20` and a bus line longer than 20 tiles; the log must show no repeated
@@ -239,7 +239,7 @@ call. Tests: `tests/test_decider_traps.py`, `tests/test_goal_caps_and_saves.py`,
 Gate:
 
 ```powershell
-.\.venv\Scripts\python -m pytest -q tests/test_goal_caps_and_saves.py tests/test_decider_traps.py tests/test_agenda.py tests/test_frontier_aging.py tests/test_era_research.py tests/test_overseer_override.py tests/test_bottleneck.py tests/test_brain.py tests/test_overseer.py
+python -m pytest -q tests/test_goal_caps_and_saves.py tests/test_decider_traps.py tests/test_agenda.py tests/test_frontier_aging.py tests/test_era_research.py tests/test_overseer_override.py tests/test_bottleneck.py tests/test_brain.py tests/test_overseer.py
 ```
 
 Live check: a goal that is forced to run past 60 game minutes ends without an override and continues with one; kill the
@@ -278,7 +278,7 @@ Health by output: a site that produced in the last 10 minutes cannot be removed 
 Gate:
 
 ```powershell
-.\.venv\Scripts\python -m pytest -q tests/test_health_by_output.py tests/test_courier_mid_build.py tests/test_kit_gather.py tests/test_remove_stash.py tests/test_less_handcrafting.py tests/test_depot.py tests/test_mall.py tests/test_power_grow.py tests/test_belt_mains.py tests/test_head_columns.py tests/test_mine_upgrades.py tests/test_mine_row_growth.py tests/test_outpost_growth.py tests/test_inventory_room.py tests/test_fuel_and_links.py
+python -m pytest -q tests/test_health_by_output.py tests/test_courier_mid_build.py tests/test_kit_gather.py tests/test_remove_stash.py tests/test_less_handcrafting.py tests/test_depot.py tests/test_mall.py tests/test_power_grow.py tests/test_belt_mains.py tests/test_head_columns.py tests/test_mine_upgrades.py tests/test_mine_row_growth.py tests/test_outpost_growth.py tests/test_inventory_room.py tests/test_fuel_and_links.py
 ```
 
 The last four are dev's own growth/inventory regressions and must keep passing unchanged.
@@ -328,8 +328,8 @@ tears down built blocks (`replan_breaks`, `tests/test_zones_extra_in_place.py`).
 Gate:
 
 ```powershell
-.\.venv\Scripts\python -m pytest -q tests/test_build_order.py tests/test_zones.py tests/test_zones_walk.py tests/test_zones_oil_zone.py tests/test_zones_wells.py tests/test_zones_mall.py tests/test_zones_growth.py tests/test_zones_extra_in_place.py tests/test_zones_later_eras.py tests/test_zones_labs.py tests/test_zones_feeders.py tests/test_slot_blocked_fallback.py tests/test_oil_supply.py tests/test_labs_in_zone.py
-.\.venv\Scripts\python -m pytest -q -m slow tests/test_zones_walk.py          # every era on every map; run before merging
+python -m pytest -q tests/test_build_order.py tests/test_zones.py tests/test_zones_walk.py tests/test_zones_oil_zone.py tests/test_zones_wells.py tests/test_zones_mall.py tests/test_zones_growth.py tests/test_zones_extra_in_place.py tests/test_zones_later_eras.py tests/test_zones_labs.py tests/test_zones_feeders.py tests/test_slot_blocked_fallback.py tests/test_oil_supply.py tests/test_labs_in_zone.py
+python -m pytest -q -m slow tests/test_zones_walk.py          # every era on every map; run before merging
 ```
 
 Several of these skip without the Atlas submodule, `config/catalog.json` or `runs/atlas/maps`; confirm they ran, not
@@ -369,8 +369,8 @@ if args.cmd == "local-run" and not os.environ.get("ARENA_SOFT_EXIT"):
 ## Final validation and release
 
 ```powershell
-.\.venv\Scripts\python -m pytest -q -m "not slow"
-.\.venv\Scripts\python -m pytest -q -m slow
+python -m pytest -q -m "not slow"
+python -m pytest -q -m slow
 git diff --stat dev..integrate/upstream-2 -- bots tests
 ```
 

@@ -12,7 +12,7 @@ import time
 
 from pathlib import Path
 
-from launcher_common import ROOT, reexec_with_system_python, watchdog_status
+from launcher_common import ROOT, watchdog_status
 
 WATCHDOG_PORT = 8740
 WATCHDOG_PROCESS_PATTERN = re.compile(r"(?i)(?:^|[\\/\s\"])stream[\\/]copilot_watchdog\.py(?:\s|\"|$)")
@@ -175,7 +175,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--force", action="store_true",
                         help="stop immediately even if the watchdog is busy")
     args = parser.parse_args(argv)
-    reexec_with_system_python()
     try:
         stop_watchdog(force=args.force)
     except (OSError, RuntimeError) as exc:

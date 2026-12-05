@@ -261,7 +261,7 @@ Phases 1 and 2 are independent and can be built side by side. 0 goes first.
 Unit tests and the fab bench per phase. Real-game checks are run by the user (never started from a session):
 
 ```
-cd freeplay && .venv/Scripts/arena local-run --backend factorio --task freeplay-open --bot brain \
+cd freeplay && python -m arena.cli local-run --backend factorio --task freeplay-open --bot brain \
   --strategist openai --placer llm --designs ai --clock-speed 2 \
   --resume 20261120-092648-dead3d:m00334-auto-133703
 ```

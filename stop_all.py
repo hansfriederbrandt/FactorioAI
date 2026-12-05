@@ -9,7 +9,6 @@ import time
 import stop_bot
 import stop_watchdog
 import stop_nib
-from launcher_common import reexec_with_system_python
 
 BOT_STOP_TIMEOUT_SECONDS = 15 * 60
 
@@ -80,7 +79,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = stop_bot.build_parser()
     parser.description = __doc__
     args = parser.parse_args(argv)
-    reexec_with_system_python()
 
     try:
         bot_result = stop_bot.main(["--force"] if args.force else [])
