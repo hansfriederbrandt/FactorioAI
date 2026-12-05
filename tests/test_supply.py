@@ -124,6 +124,20 @@ def test_copper_expansion_sizes_only_the_remaining_drills(kn):
     assert goal["count"] == 1
 
 
+def test_bootstrap_mine_goals_stop_at_resource_targets(kn):
+    crew = _crew(kn, electric=False)
+    crew.base.add(Site("burner_mine", {"resource": "copper-ore", "count": 2, "into": "furnace"}, (0, 0)))
+    crew.base.add(Site("burner_mine", {"resource": "stone", "count": 1, "into": "chest"}, (20, 20)))
+    crew.base.add(Site("burner_mine", {"resource": "iron-ore", "count": 2, "into": "furnace"}, (40, 40)))
+
+    goals = [
+        {"do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 2},
+        {"do": "build", "module": "burner_mine", "resource": "stone", "count": 2},
+        {"do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 2},
+    ]
+    assert supply.normalize_bootstrap_mine_goals_for_crew(crew, goals) == []
+
+
 def test_blocked_plate_mine_output_is_repaired_before_adding_another_mine(kn):
     crew = _crew(kn)
     mine = crew.base.add(Site("electric_mine", {"resource": "iron-ore", "count": 6, "into": "furnace"},

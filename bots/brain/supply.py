@@ -113,6 +113,53 @@ def _pending_mine_drills(crew, resource: str) -> int:
     return sum(committed_by_target.values())
 
 
+BOOTSTRAP_MINE_TARGETS = {
+    "coal": 2,
+    "stone": 1,
+    "iron-ore": 2,
+    "copper-ore": 2,
+}
+
+
+def normalize_bootstrap_mine_goals(goals: list[dict], standing_mine_drills,
+                                   pending_mine_drills) -> list[dict]:
+    """Cap burner bootstrap mine builds by standing plus pending drill capacity."""
+    local_pending: dict[str, int] = {}
+    out = []
+    for goal in goals or []:
+        if not isinstance(goal, dict):
+            continue
+        resource = goal.get("resource") or (goal.get("with") or {}).get("resource")
+        if goal.get("do") != "build" or goal.get("module") != "burner_mine" or resource not in BOOTSTRAP_MINE_TARGETS:
+            out.append(goal)
+            continue
+        try:
+            requested = max(1, int(goal.get("count") or 1))
+        except (TypeError, ValueError):
+            requested = 1
+        standing = standing_mine_drills(resource)
+        pending = pending_mine_drills(resource)
+        existing = standing + pending + local_pending.get(resource, 0)
+        remaining = BOOTSTRAP_MINE_TARGETS[resource] - existing
+        if remaining <= 0:
+            continue
+        count = min(requested, remaining)
+        if count <= 0:
+            continue
+        normalized = {**goal, "count": count}
+        out.append(normalized)
+        local_pending[resource] = local_pending.get(resource, 0) + count
+    return out
+
+
+def normalize_bootstrap_mine_goals_for_crew(crew, goals: list[dict]) -> list[dict]:
+    return normalize_bootstrap_mine_goals(
+        goals,
+        lambda resource: _standing_mine_drills(crew, resource),
+        lambda resource: _pending_mine_drills(crew, resource),
+    )
+
+
 def mine_recovery_preflight(crew, resource: str) -> dict | None:
     """A mine is not the next expansion when its ore output has nowhere to go or no fresh patch is known.
 

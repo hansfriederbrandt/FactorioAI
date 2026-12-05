@@ -582,6 +582,8 @@ def closeout(crew, why: str) -> list[dict]:
         if key not in seen:
             seen.add(key)
             goals.append(g)
+    from .supply import normalize_bootstrap_mine_goals_for_crew
+    goals = normalize_bootstrap_mine_goals_for_crew(crew, goals)
     return [{**g, "reflex": f"close-out: {why}"[:160]} for g in goals[:CLOSEOUT_MAX_GOALS]]
 
 
