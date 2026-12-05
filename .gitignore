@@ -12,3 +12,6 @@ media/
 *.zip
 *.pkl
 *.log
+
+# generated Graphify AST cache
+graphify-out/cache/
