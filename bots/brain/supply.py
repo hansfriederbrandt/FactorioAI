@@ -53,8 +53,10 @@ def least_units(module: str, resource: str | None, into: str = "furnace") -> int
     return (MIN_UNITS_CHEST if into == "chest" else MIN_UNITS).get(module, 2)
 
 
-def _units(want: float, rate: float, module: str, into: str = "furnace", resource: str | None = None) -> int:
-    return max(least_units(module, resource, into), min(MAX_UNITS.get(module, 12), math.ceil(want / max(rate, 0.01))))
+def _units(want: float, rate: float, module: str, into: str = "furnace", resource: str | None = None,
+           minimum_units: int | None = None) -> int:
+    minimum = least_units(module, resource, into) if minimum_units is None else minimum_units
+    return max(minimum, min(MAX_UNITS.get(module, 12), math.ceil(want / max(rate, 0.01))))
 
 
 def _electric(crew) -> bool:
@@ -238,7 +240,7 @@ def mine_upgrades(crew) -> list[dict]:
     return sorted(out, key=lambda u: -(u["field_drills_about"] - u["drills"]))
 
 
-def mining_options(crew, resource: str, want: float, into: str) -> list[dict]:
+def mining_options(crew, resource: str, want: float, into: str, minimum_units: int | None = None) -> list[dict]:
     """Ways to mine `want` more a minute of a resource (into chests for the ore itself, furnaces for its plate):
     best first. Plate rates are per drill: the slower of the drill and its stone furnace."""
     preflight = mine_recovery_preflight(crew, resource)
@@ -261,7 +263,8 @@ def mining_options(crew, resource: str, want: float, into: str) -> list[dict]:
             n = int(burners[0].params.get("count", 2))
             out.append({"do": "replace", "site": burners[0].id,
                         "with": {"do": "build", "module": "electric_mine", "resource": resource,
-                                 "count": max(_units(want, item_per_unit, "electric_mine", into, resource), min(12, n)),
+                                 "count": max(_units(want, item_per_unit, "electric_mine", into, resource,
+                                                     minimum_units), min(12, n)),
                                  "into": into}})
         # (a field that found no room before may fit once a small mine's ground is cleared)
         field = near_field(crew, resource, want, into, cleared=True) if electric else None
@@ -281,23 +284,26 @@ def mining_options(crew, resource: str, want: float, into: str) -> list[dict]:
         out.append(dense)
     if electric:                  # a row only where the overseer forbids the field (or no field fits: patch full)
         out.append({"do": "build", "module": "electric_mine", "resource": resource,
-                    "count": _units(want, item_per_unit, "electric_mine", into, resource), "into": into})
+                    "count": _units(want, item_per_unit, "electric_mine", into, resource, minimum_units),
+                    "into": into})
     if not electric:              # once electric drills run, never back to hand-fed burners: run 20261124-015025
         out.append({"do": "build", "module": "burner_mine", "resource": resource,   # fell back to them when the
-                    "count": _units(want, burner_per_unit, "burner_mine"), "into": into})   # electric row was banned
+                    "count": _units(want, burner_per_unit, "burner_mine", into, resource, minimum_units),
+                    "into": into})   # electric row was banned
     return out
 
 
-def supply_options(crew, item: str, short_per_min: float, headroom: float = HEADROOM) -> list[dict]:
+def supply_options(crew, item: str, short_per_min: float, headroom: float = HEADROOM,
+                   minimum_units: int | None = None) -> list[dict]:
     """Every way to make `short_per_min` more of `item` (with headroom), best first."""
     if short_per_min <= 0:
         return []
     want = short_per_min * headroom
     kn = crew.kn
     if item in MINABLE:
-        return mining_options(crew, item, want, "chest")
+        return mining_options(crew, item, want, "chest", minimum_units)
     if item in PLATES:
-        return mining_options(crew, PLATES[item], want, "furnace")
+        return mining_options(crew, PLATES[item], want, "furnace", minimum_units)
     if item in SMELTED:
         src, _ = SMELTED[item]
         rate = STEEL.get(_column_furnace(kn), 3.75)
@@ -324,6 +330,7 @@ def supply_goal(crew, item: str, short_per_min: float, headroom: float = HEADROO
     from .overseer import forbidden
 
     want = short_per_min * headroom
+    expansion_minimum = None
     if item == "coal":
         preflight = mine_recovery_preflight(crew, "coal")
         if preflight:
@@ -333,6 +340,7 @@ def supply_goal(crew, item: str, short_per_min: float, headroom: float = HEADROO
                 _standing_mine_drills(crew, "coal")
                 + _pending_mine_drills(crew, "coal")
             )
+            expansion_minimum = 1 if committed > 0 else None
             per_drill = ELECTRIC_ORE if _electric(crew) else (BURNER_ORE - BURNER_SELF)
             required = max(2, math.ceil(want / max(per_drill, 0.01)))
             if committed >= required:
@@ -351,6 +359,7 @@ def supply_goal(crew, item: str, short_per_min: float, headroom: float = HEADROO
                 _standing_mine_drills(crew, resource)
                 + _pending_mine_drills(crew, resource)
             )
+            expansion_minimum = 1 if committed > 0 else None
             electric = _electric(crew)
             per_drill = (
                 min(ELECTRIC_ORE / _ore_per(item, crew.kn), FURNACE["stone-furnace"])
@@ -369,7 +378,7 @@ def supply_goal(crew, item: str, short_per_min: float, headroom: float = HEADROO
     except Exception:  # noqa: BLE001 - stub crews
         hungry = {}
     remaining_want = want
-    for g in supply_options(crew, item, remaining_want / headroom, headroom):
+    for g in supply_options(crew, item, remaining_want / headroom, headroom, expansion_minimum):
         try:
             if hungry and goal_inputs(crew, g) & set(hungry):
                 continue                             # a gear factory while iron ports starve: connect first

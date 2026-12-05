@@ -106,6 +106,24 @@ def test_plate_supply_uses_pending_and_standing_mines(kn):
     assert supply.supply_goal(crew, "iron-plate", 3.5) is None
 
 
+def test_copper_expansion_sizes_only_the_remaining_drills(kn):
+    crew = _crew(kn, electric=False)
+    crew.base.add(Site("burner_mine", {"resource": "copper-ore", "count": 2, "into": "furnace"}, (0, 0)))
+
+    goal = supply.supply_goal(crew, "copper-plate", 30)
+    assert goal["resource"] == "copper-ore"
+    assert goal["count"] == 1
+
+    crew.base.sites.clear()
+    crew.plan_queue = [
+        {"do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 2,
+         "into": "furnace"},
+    ]
+    goal = supply.supply_goal(crew, "copper-plate", 30)
+    assert goal["resource"] == "copper-ore"
+    assert goal["count"] == 1
+
+
 def test_blocked_plate_mine_output_is_repaired_before_adding_another_mine(kn):
     crew = _crew(kn)
     mine = crew.base.add(Site("electric_mine", {"resource": "iron-ore", "count": 6, "into": "furnace"},
