@@ -73,6 +73,42 @@ def _patch_full(crew, resource: str) -> bool:
         return False
 
 
+def _standing_mine_drills(crew, resource: str) -> int:
+    """Drills already standing on mines for one resource."""
+    return sum(
+        int(s.params.get("count", 1))
+        for s in crew.base.sites
+        if s.kind in ("burner_mine", "electric_mine", "outpost")
+        and s.params.get("resource") == resource
+    )
+
+
+def _pending_mine_drills(crew, resource: str) -> int:
+    """Largest drill count committed for this resource in current or queued mine goals."""
+    goals = []
+    current = getattr(crew, "current", None)
+    if isinstance(current, dict) and isinstance(current.get("goal"), dict):
+        goals.append(current["goal"])
+    for queue_name in ("urgent", "plan_queue", "closeout_queue"):
+        goals.extend(g for g in (getattr(crew, queue_name, None) or []) if isinstance(g, dict))
+
+    committed_by_target: dict[tuple, int] = {}
+    for goal in goals:
+        with_goal = goal.get("with") if isinstance(goal.get("with"), dict) else {}
+        module = goal.get("module") or with_goal.get("module")
+        mine_resource = goal.get("resource") or with_goal.get("resource")
+        if module not in ("burner_mine", "electric_mine", "outpost") or mine_resource != resource:
+            continue
+        count = goal.get("count") or with_goal.get("count") or 1
+        try:
+            count = max(1, int(count))
+        except (TypeError, ValueError):
+            count = 1
+        target = (goal.get("do"), goal.get("site"), module, mine_resource)
+        committed_by_target[target] = max(committed_by_target.get(target, 0), count)
+    return sum(committed_by_target.values())
+
+
 def mine_recovery_preflight(crew, resource: str) -> dict | None:
     """A mine is not the next expansion when its ore output has nowhere to go or no fresh patch is known.
 
@@ -284,11 +320,37 @@ def supply_goal(crew, item: str, short_per_min: float, headroom: float = HEADROO
     supply_options and nodes.consumer_block), or None."""
     from .nodes import goal_inputs, starving
     from .overseer import forbidden
+
+    want = short_per_min * headroom
+    if item in PLATES:
+        resource = PLATES[item]
+        preflight = mine_recovery_preflight(crew, resource)
+        if preflight:
+            return preflight
+        if not _patch_full(crew, resource):
+            committed = (
+                _standing_mine_drills(crew, resource)
+                + _pending_mine_drills(crew, resource)
+            )
+            electric = _electric(crew)
+            per_drill = (
+                min(ELECTRIC_ORE / _ore_per(item, crew.kn), FURNACE["stone-furnace"])
+                if electric else
+                min(BURNER_ORE / _ore_per(item, crew.kn), FURNACE["stone-furnace"])
+            )
+            required = max(2, math.ceil(want / max(per_drill, 0.01)))
+            if committed >= required:
+                return None
+            want = max(0.0, want - committed * per_drill)
+            if want <= 0:
+                return None
+
     try:
         hungry = starving(crew)
     except Exception:  # noqa: BLE001 - stub crews
         hungry = {}
-    for g in supply_options(crew, item, short_per_min, headroom):
+    remaining_want = want
+    for g in supply_options(crew, item, remaining_want / headroom, headroom):
         try:
             if hungry and goal_inputs(crew, g) & set(hungry):
                 continue                             # a gear factory while iron ports starve: connect first
