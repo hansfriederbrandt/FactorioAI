@@ -174,6 +174,35 @@ def test_arena_local_run_accepts_store_llm_answers(monkeypatch):
     assert captured["store_llm_answers"] is True
 
 
+def test_game_minute_budgets_match_clock_speed():
+    import arena.cli
+    from types import SimpleNamespace
+
+    class Budget:
+        def model_copy(self, update):
+            return update
+
+    task = SimpleNamespace(clock_speed=1.0, budgets=Budget())
+    budgets = arena.cli.game_minute_budgets(task, 21, 2.0)
+
+    assert budgets["ticks"] == 75600
+    assert budgets["wall_clock_seconds"] == 1530
+
+
+@pytest.mark.parametrize("game_minutes", [0, -1, float("inf"), float("nan")])
+def test_game_minute_budgets_reject_invalid_values(game_minutes):
+    import arena.cli
+    from types import SimpleNamespace
+
+    class Budget:
+        def model_copy(self, update):
+            return update
+
+    task = SimpleNamespace(clock_speed=1.0, budgets=Budget())
+    with pytest.raises(SystemExit, match="--game-minutes"):
+        arena.cli.game_minute_budgets(task, game_minutes, 2.0)
+
+
 def test_arena_nib_model_environment_default(monkeypatch):
     import arena.cli
 

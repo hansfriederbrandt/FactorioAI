@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import sys
 import tempfile
@@ -20,6 +21,16 @@ COPILOT_FUSION_MODEL = "fusion"
 
 def nib_model_name(default: str) -> str:
     return os.environ.get("NIB_MODEL", default)
+
+
+def game_minute_budgets(task, game_minutes: float, clock_speed: float | None):
+    if not math.isfinite(game_minutes) or game_minutes < 1:
+        raise SystemExit("--game-minutes must be a finite number of at least one minute")
+    speed = clock_speed if clock_speed is not None else task.clock_speed or 1.0
+    return task.budgets.model_copy(update={
+        "ticks": max(3600, round(game_minutes * 3600)),
+        "wall_clock_seconds": max(60, round(game_minutes * 60 / max(speed, 0.01)) + 900),
+    })
 
 
 def _settings(args):
@@ -91,16 +102,8 @@ def cmd_local_run(args) -> None:
     if args.clock_speed is not None:                # realtime levels: run the game faster than real time
         s.tasks[args.task] = s.tasks[args.task].model_copy(update={"clock_speed": args.clock_speed})
     if getattr(args, "game_minutes", None) is not None:
-        if args.game_minutes <= 0:
-            raise SystemExit("--game-minutes must be greater than zero")
         task = s.tasks[args.task]
-        speed = args.clock_speed if args.clock_speed is not None else task.clock_speed
-        ticks = max(3600, round(args.game_minutes * 3600))
-        wall_seconds = max(60, round(args.game_minutes * 60 / max(speed, 0.01)) + 900)
-        budgets = task.budgets.model_copy(update={
-            "ticks": ticks,
-            "wall_clock_seconds": wall_seconds,
-        })
+        budgets = game_minute_budgets(task, args.game_minutes, args.clock_speed)
         s.tasks[args.task] = task.model_copy(update={"budgets": budgets})
     tmp = Path(tempfile.mkdtemp(prefix="arena-local-"))
     s.secrets_dir = tmp
