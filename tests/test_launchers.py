@@ -410,10 +410,16 @@ def test_reusing_old_watchdog_reports_that_it_needs_restart(monkeypatch, tmp_pat
 def test_starting_bot_starts_a_missing_watchdog(monkeypatch):
     import launcher_common
 
-    statuses = iter([None, {"busy": False, "playing": False, "model": "mai-code-2-flash"}])
+    statuses = iter([
+        None,
+        None,
+        {"busy": False, "playing": False, "model": "mai-code-2-flash"},
+    ])
     launched = []
 
     monkeypatch.setattr(launcher_common, "watchdog_status", lambda **_kwargs: next(statuses))
+    monkeypatch.setattr(launcher_common, "system_python_executable",
+                        lambda: "C:\\Python311\\python.exe")
     monkeypatch.setattr(
         launcher_common.subprocess,
         "Popen",
@@ -427,7 +433,30 @@ def test_starting_bot_starts_a_missing_watchdog(monkeypatch):
 
     start_watchdog("python.exe", 20)
 
-    assert launched == [["python.exe", str(launcher_common.ROOT / "stream" / "watchdog.py"), "--interval", "20"]]
+    assert launched == [
+        ["C:\\Python311\\python.exe", str(launcher_common.ROOT / "stream" / "watchdog.py"), "--interval", "20"]
+    ]
+
+
+def test_watchdog_launch_lock_reuses_instance_started_by_other_launcher(monkeypatch, tmp_path):
+    import launcher_common
+
+    monkeypatch.setattr(launcher_common, "WATCH_DIR", tmp_path)
+    (tmp_path / "watchdog.launch.lock").write_text("123", encoding="ascii")
+    reused = []
+    statuses = iter([None, {"busy": False, "playing": True, "model": "mai-code-2-flash"}])
+    monotonic = iter([0, 11])
+    monkeypatch.setattr(launcher_common, "watchdog_status",
+                        lambda **_kwargs: next(statuses))
+    monkeypatch.setattr(launcher_common.time, "monotonic", lambda: next(monotonic))
+    monkeypatch.setattr(launcher_common, "_reuse_watchdog",
+                        lambda interval: reused.append(interval))
+    monkeypatch.setattr(launcher_common.subprocess, "Popen",
+                        lambda *_args, **_kwargs: pytest.fail("second launcher must not start watchdog"))
+
+    start_watchdog("python.exe", 20)
+
+    assert reused == [20]
 
 
 def test_stopping_bot_gracefully_leaves_watchdog_running(monkeypatch):

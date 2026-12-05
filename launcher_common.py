@@ -17,6 +17,7 @@ FACTORIO_IMAGE = "factoriotools/factorio:2.1.24"
 WATCHDOG_URL = "http://127.0.0.1:8740"
 WATCHDOG_TOKEN = ROOT / "secrets" / "phone_token"
 WATCH_DIR = ROOT / "runs" / "watch"
+WATCHDOG_LAUNCH_LOCK_TIMEOUT_SECONDS = 10
 
 
 def fail(message: str) -> None:
@@ -206,65 +207,113 @@ def watchdog_status(timeout: float = 1.0, port: int = 8740) -> dict | None:
     return status
 
 
+def _reuse_watchdog(interval_minutes: float) -> None:
+    try:
+        token = WATCHDOG_TOKEN.read_text(encoding="utf-8").strip()
+        request = Request(
+            WATCHDOG_URL + "/api/schedule",
+            data=json.dumps({"interval_minutes": interval_minutes}).encode("utf-8"),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(request, timeout=5) as response:
+            result = json.loads(response.read())
+    except HTTPError as exc:
+        if exc.code == 404:
+            raise RuntimeError("The running watchdog cannot update its schedule. Stop and restart it once "
+                               "to use the updated watchdog.") from exc
+        raise RuntimeError(f"Could not reset the watchdog schedule: HTTP {exc.code}") from exc
+    except (OSError, URLError, TimeoutError, ValueError) as exc:
+        raise RuntimeError(f"Could not reset the watchdog schedule: {exc}") from exc
+    if not isinstance(result, dict) or result.get("ok") is not True \
+            or result.get("interval_minutes") != interval_minutes:
+        raise RuntimeError("Watchdog returned an invalid schedule response.")
+    print(f"Watchdog reused; review interval reset to {interval_minutes:g} minutes: {WATCHDOG_URL}")
+
+
 def start_watchdog(executable: str, interval_minutes: float) -> None:
     try:
         existing = watchdog_status()
     except RuntimeError as exc:
         fail(str(exc))
     if existing is not None:
-        try:
-            token = WATCHDOG_TOKEN.read_text(encoding="utf-8").strip()
-            request = Request(
-                WATCHDOG_URL + "/api/schedule",
-                data=json.dumps({"interval_minutes": interval_minutes}).encode("utf-8"),
-                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-                method="POST",
-            )
-            with urlopen(request, timeout=5) as response:
-                result = json.loads(response.read())
-        except HTTPError as exc:
-            if exc.code == 404:
-                raise RuntimeError("The running watchdog cannot update its schedule. Stop and restart it once "
-                                   "to use the updated watchdog.") from exc
-            raise RuntimeError(f"Could not reset the watchdog schedule: HTTP {exc.code}") from exc
-        except (OSError, URLError, TimeoutError, ValueError) as exc:
-            raise RuntimeError(f"Could not reset the watchdog schedule: {exc}") from exc
-        if not isinstance(result, dict) or result.get("ok") is not True \
-                or result.get("interval_minutes") != interval_minutes:
-            raise RuntimeError("Watchdog returned an invalid schedule response.")
-        print(f"Watchdog reused; review interval reset to {interval_minutes:g} minutes: {WATCHDOG_URL}")
+        _reuse_watchdog(interval_minutes)
         return
 
     WATCH_DIR.mkdir(parents=True, exist_ok=True)
-    args = [executable, str(ROOT / "stream" / "watchdog.py"), "--interval", str(interval_minutes)]
-    creationflags = getattr(subprocess, "DETACHED_PROCESS", 0)
-    with (WATCH_DIR / "watchdog.out").open("a", encoding="utf-8") as stdout, \
-            (WATCH_DIR / "watchdog.err").open("a", encoding="utf-8") as stderr:
-        process = subprocess.Popen(
-            args,
-            cwd=ROOT,
-            stdin=subprocess.DEVNULL,
-            stdout=stdout,
-            stderr=stderr,
-            creationflags=creationflags,
-        )
-
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            fail(f"Watchdog exited with code {process.returncode}. See {WATCH_DIR / 'watchdog.err'}.")
+    lock = WATCH_DIR / "watchdog.launch.lock"
+    lock_created = False
+    deadline = time.monotonic() + WATCHDOG_LAUNCH_LOCK_TIMEOUT_SECONDS
+    while True:
         try:
-            if watchdog_status(timeout=0.5) is not None:
-                print(f"Watchdog started (reviews every {interval_minutes} minutes): {WATCHDOG_URL}")
-                return
-        except RuntimeError:
-            pass
-        time.sleep(0.25)
+            lock_fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            lock_created = True
+            os.write(lock_fd, str(os.getpid()).encode("ascii"))
+            os.close(lock_fd)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime > 30:
+                    lock.unlink(missing_ok=True)
+                    continue
+            except FileNotFoundError:
+                continue
+            if time.monotonic() >= deadline:
+                try:
+                    existing = watchdog_status(timeout=0.5)
+                except RuntimeError:
+                    existing = None
+                if existing is not None:
+                    _reuse_watchdog(interval_minutes)
+                    return
+                fail("Another watchdog launch is already in progress.")
+            time.sleep(0.1)
 
-    if process.poll() is None:
-        process.terminate()
-        process.wait(timeout=5)
-    fail(f"Watchdog did not start listening on port 8740. See {WATCH_DIR / 'watchdog.err'}.")
+    try:
+        try:
+            existing = watchdog_status(timeout=0.5)
+        except RuntimeError:
+            existing = None
+        if existing is not None:
+            _reuse_watchdog(interval_minutes)
+            return
+
+        executable = system_python_executable()
+        args = [executable, str(ROOT / "stream" / "watchdog.py"), "--interval", str(interval_minutes)]
+        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0)
+        with (WATCH_DIR / "watchdog.out").open("a", encoding="utf-8") as stdout, \
+                (WATCH_DIR / "watchdog.err").open("a", encoding="utf-8") as stderr:
+            process = subprocess.Popen(
+                args,
+                cwd=ROOT,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout,
+                stderr=stderr,
+                creationflags=creationflags,
+            )
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                fail(f"Watchdog exited with code {process.returncode}. See {WATCH_DIR / 'watchdog.err'}.")
+            try:
+                if watchdog_status(timeout=0.5) is not None:
+                    print(f"Watchdog started (reviews every {interval_minutes} minutes): {WATCHDOG_URL}")
+                    return
+            except RuntimeError:
+                pass
+            time.sleep(0.25)
+
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+        fail(f"Watchdog did not start listening on port 8740. See {WATCH_DIR / 'watchdog.err'}.")
+    finally:
+        if lock_created:
+            try:
+                lock.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def make_run_process(executable: str, arguments: list[str]) -> subprocess.Popen:
