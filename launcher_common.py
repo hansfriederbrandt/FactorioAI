@@ -15,6 +15,8 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parent
 FACTORIO_IMAGE = "factoriotools/factorio:2.1.24"
 WATCHDOG_URL = "http://127.0.0.1:8740"
+MONITOR_URL = "http://127.0.0.1:8730"
+MONITOR_PORT = 8730
 WATCHDOG_TOKEN = ROOT / "secrets" / "phone_token"
 WATCH_DIR = ROOT / "runs" / "watch"
 WATCHDOG_LAUNCH_LOCK_TIMEOUT_SECONDS = 10
@@ -178,6 +180,58 @@ def watchdog_status(timeout: float = 1.0, port: int = 8740) -> dict | None:
     return status
 
 
+def ensure_monitor(executable: str) -> None:
+    try:
+        with socket.create_connection(("127.0.0.1", MONITOR_PORT), timeout=1):
+            pass
+    except OSError:
+        pass
+    else:
+        try:
+            with urlopen(f"{MONITOR_URL}/api/runs", timeout=2) as response:
+                if response.status == 200:
+                    return
+                raise RuntimeError(f"Port {MONITOR_PORT} returned HTTP {response.status} instead of monitor data.")
+        except HTTPError as exc:
+            raise RuntimeError(f"Port {MONITOR_PORT} is occupied but the monitor API did not respond: HTTP {exc.code}") from exc
+        except (URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Port {MONITOR_PORT} is occupied but the monitor API did not respond.") from exc
+
+    WATCH_DIR.mkdir(parents=True, exist_ok=True)
+    args = [executable, "-c", "import sys; from arena.cli import main; main(['monitor'])"]
+    creationflags = getattr(subprocess, "DETACHED_PROCESS", 0)
+    with (WATCH_DIR / "monitor.out").open("a", encoding="utf-8") as stdout, \
+            (WATCH_DIR / "monitor.err").open("a", encoding="utf-8") as stderr:
+        process = subprocess.Popen(
+            args,
+            cwd=ROOT,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=stderr,
+            creationflags=creationflags,
+        )
+
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(f"Monitor exited with code {process.returncode}. See {WATCH_DIR / 'monitor.err'}.")
+        try:
+            with socket.create_connection(("127.0.0.1", MONITOR_PORT), timeout=0.5):
+                pass
+            with urlopen(f"{MONITOR_URL}/api/runs", timeout=1) as response:
+                if response.status == 200:
+                    print(f"Monitor started: {MONITOR_URL}")
+                    return
+        except (OSError, URLError, TimeoutError, HTTPError):
+            pass
+        time.sleep(0.25)
+
+    if process.poll() is None:
+        process.terminate()
+        process.wait(timeout=5)
+    raise RuntimeError(f"Monitor did not start listening on port {MONITOR_PORT}. See {WATCH_DIR / 'monitor.err'}.")
+
+
 def _reuse_watchdog(interval_minutes: float) -> None:
     try:
         token = WATCHDOG_TOKEN.read_text(encoding="utf-8").strip()
@@ -209,6 +263,7 @@ def start_watchdog(executable: str, interval_minutes: float) -> None:
         fail(str(exc))
     if existing is not None:
         _reuse_watchdog(interval_minutes)
+        ensure_monitor(executable)
         return
 
     WATCH_DIR.mkdir(parents=True, exist_ok=True)
@@ -268,6 +323,7 @@ def start_watchdog(executable: str, interval_minutes: float) -> None:
                 fail(f"Watchdog exited with code {process.returncode}. See {WATCH_DIR / 'watchdog.err'}.")
             try:
                 if watchdog_status(timeout=0.5) is not None:
+                    ensure_monitor(executable)
                     print(f"Watchdog started (reviews every {interval_minutes} minutes): {WATCHDOG_URL}")
                     return
             except RuntimeError:

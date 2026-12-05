@@ -1615,23 +1615,7 @@ class Watchdog:
 
     # ---- monitor and run restart
 
-    monitor: subprocess.Popen | None = None
     _answering: str | None = None             # the alert a restart answers, for its check result
-
-    def ensure_monitor(self) -> None:
-        """The local monitor (port 8730) handles watchdog approvals."""
-        if port_open(8730):
-            return
-        WATCH.mkdir(parents=True, exist_ok=True)
-        fh = open(WATCH / "monitor.log", "ab")
-        self.monitor = subprocess.Popen(
-            [sys.executable, "-c", "import sys; from arena.cli import main; main(['monitor'])"], cwd=str(ROOT),
-            stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **HIDDEN)
-        for _ in range(30):
-            if port_open(8730):
-                break
-            time.sleep(0.5)
-        log("monitor started" if port_open(8730) else "monitor did not come up (see runs/watch/monitor.log)")
 
     # ---- after a restart: check that everything really came back
 
@@ -1744,7 +1728,6 @@ class Watchdog:
     def loop(self) -> None:
         log(f"watchdog: reviews every {self.a.interval} min")
         stats()
-        self.ensure_monitor()
         while True:
             try:
                 self.begin_task()
@@ -1774,8 +1757,16 @@ def status_body(runs: Runs, wd: "Watchdog | None" = None) -> dict:
     d = wd.playing_run() if wd and hasattr(wd, "runs") else runs.latest()
     live = (_json(d / "bot_live.json") or {}) if d else {}
     meta = (_json(d / "meta.json") or {}) if d else {}
+    result = (_json(d / "result.json") or {}) if d else {}
     total = len(((meta.get("task_config") or {}).get("score") or {}).get("milestones", [])) or 1
     gm = live.get("game_minute") or 0
+    live_age = time.time() - float(live.get("updated") or 0)
+    playing = bool(
+        d
+        and not result
+        and live.get("status") in ("playing", "starting")
+        and live_age < 30
+    )
     with LOCK:
         reviewing = bool(wd and (getattr(wd, "reviewing", False) or getattr(wd, "pending_review", False)))
         review_paused = bool(wd and getattr(wd, "review_paused", False))
@@ -1789,7 +1780,7 @@ def status_body(runs: Runs, wd: "Watchdog | None" = None) -> dict:
             "last_review_usage": s.get("last_review_usage"), "last_review_model": s.get("last_review_model"),
             "game_time": f"{int(gm // 60)}:{int(gm % 60):02d}:{int(gm * 60 % 60):02d}",
             "rocket_pct": round(100 * len(live.get("milestones") or {}) / total, 1),
-            "playing": bool(d and _running(d)), "last_check": s.get("last_check"),
+            "playing": playing, "last_check": s.get("last_check"),
             "last_verdict": s.get("last_verdict", "ok"),
             "next_check": datetime.fromtimestamp(next_check, timezone.utc).isoformat(timespec="seconds")
             if d and next_check and not reviewing else None, "note": s.get("note", "")}

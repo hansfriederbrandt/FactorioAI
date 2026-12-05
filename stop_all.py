@@ -5,6 +5,7 @@ import sys
 import shutil
 import subprocess
 import time
+import json
 
 import stop_bot
 import stop_watchdog
@@ -75,6 +76,63 @@ def _remove_arena_containers(force: bool = False) -> int:
     return failed
 
 
+def _monitor_processes() -> list[dict]:
+    powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+    if not powershell:
+        raise RuntimeError("PowerShell is required to locate the monitor process on Windows.")
+    query = r"""
+$items = @(Get-CimInstance Win32_Process | Where-Object {
+    $_.Name -match '(?i)^python(?:w|[0-9.]*)?\.exe$' -and (
+        $_.CommandLine -match '(?i)arena\.cli.*monitor' -or
+        $_.CommandLine -match '(?i)from arena\.cli import main.*monitor'
+    )
+} | Select-Object ProcessId, Name)
+ConvertTo-Json -InputObject $items -Compress
+"""
+    result = subprocess.run(
+        [powershell, "-NoProfile", "-NonInteractive", "-Command", query],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        raise RuntimeError((result.stderr or result.stdout).strip() or "Could not enumerate monitor processes.")
+    if not result.stdout.strip():
+        return []
+    try:
+        processes = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("PowerShell returned invalid monitor process data.") from exc
+    if processes is None:
+        return []
+    return processes if isinstance(processes, list) else [processes]
+
+
+def _stop_monitor() -> int:
+    try:
+        processes = _monitor_processes()
+    except RuntimeError as exc:
+        print(f"Could not locate the monitor process: {exc}", file=sys.stderr)
+        return 1
+    if not processes:
+        print("No running Arena monitor found.")
+        return 0
+    taskkill = shutil.which("taskkill.exe") or shutil.which("taskkill")
+    if not taskkill:
+        print("taskkill is unavailable; the monitor was not stopped.", file=sys.stderr)
+        return 1
+    failed = 0
+    for process in processes:
+        pid = int(process["ProcessId"])
+        result = subprocess.run([taskkill, "/PID", str(pid), "/F"], capture_output=True, text=True, check=False)
+        if result.returncode:
+            print(f"Could not stop monitor PID {pid}: {(result.stderr or result.stdout).strip()}", file=sys.stderr)
+            failed += 1
+            continue
+        print(f"Arena monitor stopped (PID {pid}).")
+    return failed
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = stop_bot.build_parser()
     parser.description = __doc__
@@ -91,6 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, RuntimeError) as exc:
         print(f"Could not stop the Nib server: {exc}", file=sys.stderr)
         nib_result = 1
+    monitor_result = _stop_monitor()
 
     if bot_result == 0:
         deadline = time.monotonic() + BOT_STOP_TIMEOUT_SECONDS
@@ -107,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
             bot_result = 1
 
     container_result = _remove_arena_containers(force=args.force)
-    return 1 if bot_result or watchdog_result or nib_result or container_result else 0
+    return 1 if bot_result or watchdog_result or nib_result or monitor_result or container_result else 0
 
 
 if __name__ == "__main__":

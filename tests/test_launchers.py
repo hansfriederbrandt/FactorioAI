@@ -142,6 +142,7 @@ def test_stop_all_reports_nib_failure(monkeypatch, capsys):
     monkeypatch.setattr(stop_nib, "main", lambda _args: 1)
     monkeypatch.setattr(stop_bot, "_get_bot_processes", lambda: [])
     monkeypatch.setattr(stop_all, "_remove_arena_containers", lambda force=False: 0)
+    monkeypatch.setattr(stop_all, "_stop_monitor", lambda: 0)
 
     assert stop_all.main([]) == 1
 
@@ -378,6 +379,7 @@ def test_starting_bot_reuses_a_running_watchdog(monkeypatch, tmp_path):
                         lambda **_kwargs: {"busy": False, "playing": True, "model": "mai-code-2-flash"})
     monkeypatch.setattr(launcher_common.subprocess, "Popen",
                         lambda *_args, **_kwargs: pytest.fail("should reuse the existing watchdog"))
+    monkeypatch.setattr(launcher_common, "ensure_monitor", lambda _executable: None)
 
     start_watchdog("python.exe", 20)
     assert requests[0].full_url == "http://127.0.0.1:8740/api/schedule"
@@ -423,6 +425,7 @@ def test_starting_bot_starts_a_missing_watchdog(monkeypatch):
         )(),
     )
     monkeypatch.setattr(launcher_common.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(launcher_common, "ensure_monitor", lambda _executable: None)
 
     start_watchdog("python.exe", 20)
 
@@ -446,10 +449,40 @@ def test_watchdog_launch_lock_reuses_instance_started_by_other_launcher(monkeypa
                         lambda interval: reused.append(interval))
     monkeypatch.setattr(launcher_common.subprocess, "Popen",
                         lambda *_args, **_kwargs: pytest.fail("second launcher must not start watchdog"))
+    monkeypatch.setattr(launcher_common, "ensure_monitor", lambda _executable: None)
 
     start_watchdog("python.exe", 20)
 
     assert reused == [20]
+
+
+def test_ensure_monitor_reuses_existing_monitor_without_spawning_duplicate(monkeypatch):
+    import launcher_common
+
+    class Socket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+    monkeypatch.setattr(launcher_common.socket, "create_connection",
+                        lambda *_args, **_kwargs: Socket())
+    monkeypatch.setattr(launcher_common, "urlopen",
+                        lambda *_args, **_kwargs: Response())
+    monkeypatch.setattr(launcher_common.subprocess, "Popen",
+                        lambda *_args, **_kwargs: pytest.fail("existing monitor must not be duplicated"))
+
+    launcher_common.ensure_monitor("python.exe")
 
 
 def test_stopping_bot_gracefully_leaves_watchdog_running(monkeypatch):
@@ -459,7 +492,7 @@ def test_stopping_bot_gracefully_leaves_watchdog_running(monkeypatch):
     monkeypatch.setattr(stop_bot, "_stop_bot_processes",
                         lambda: pytest.fail("graceful stop should not kill the bot"))
     monkeypatch.setattr(stop_bot, "_wait_for_bot_processes", lambda timeout=None: True)
-    monkeypatch.setattr(stop_bot, "_remove_freeplay_containers", lambda: 0)
+    monkeypatch.setattr(stop_bot, "_remove_freeplay_containers", lambda *_args, **_kwargs: 0)
 
     def request(url, **kwargs):
         requests.append((url, kwargs))
@@ -481,7 +514,7 @@ def test_stopping_bot_selects_live_run_when_multiple_records_are_active(monkeypa
     monkeypatch.setattr(stop_bot, "_stop_bot_processes",
                         lambda: pytest.fail("live run must be stopped gracefully"))
     monkeypatch.setattr(stop_bot, "_wait_for_bot_processes", lambda timeout=None: True)
-    monkeypatch.setattr(stop_bot, "_remove_freeplay_containers", lambda: 0)
+    monkeypatch.setattr(stop_bot, "_remove_freeplay_containers", lambda *_args, **_kwargs: 0)
 
     def request(url, **kwargs):
         requests.append((url, kwargs))
@@ -504,7 +537,7 @@ def test_stop_bot_processes_without_a_running_bot_removes_stale_freeplay_contain
     monkeypatch.setattr(stop_bot, "_get_bot_processes", lambda: [])
     removed = []
     monkeypatch.setattr(stop_bot, "_remove_freeplay_containers",
-                        lambda: removed.append(True) or 0)
+                        lambda *_args, **_kwargs: removed.append(True) or 0)
 
     assert stop_bot._stop_bot_processes() is True
     assert removed == [True]
@@ -524,10 +557,35 @@ def test_force_stopping_bot_also_removes_freeplay_containers(monkeypatch):
                             "stderr": "",
                         })())
     monkeypatch.setattr(stop_bot, "_remove_freeplay_containers",
-                        lambda: removed.append(True) or 0)
+                        lambda *_args, **_kwargs: removed.append(True) or 0)
 
     assert stop_bot._stop_bot_processes() is True
     assert removed == [True]
+
+
+def test_stop_bot_removes_only_the_selected_run_container(monkeypatch, tmp_path):
+    run_id = "20261205-152900-abcdef"
+    run_dir = tmp_path / "runs" / "local" / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "meta.json").write_text(
+        '{"backend":{"container":"freeplay-slot0-selected"}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(stop_bot, "ROOT", tmp_path)
+    monkeypatch.setattr(stop_bot, "_arena_freeplay_container_names",
+                        lambda: ["freeplay-slot0-other", "freeplay-slot0-selected"])
+    monkeypatch.setattr(stop_bot.shutil, "which",
+                        lambda name: "docker" if name == "docker" else None)
+    removed = []
+
+    def run(args, **_kwargs):
+        removed.append(args)
+        return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(stop_bot.subprocess, "run", run)
+
+    assert stop_bot._remove_freeplay_containers(run_id) == 0
+    assert removed == [["docker", "rm", "-f", "freeplay-slot0-selected"]]
 
 
 @pytest.mark.parametrize("force", [False, True])
@@ -753,6 +811,7 @@ def test_stop_all_stops_both_and_waits_for_bot(monkeypatch, force):
     monkeypatch.setattr(stop_nib, "main", lambda args: calls.append(("nib", args)) or 0)
     monkeypatch.setattr(stop_bot, "_get_bot_processes", lambda: next(processes))
     monkeypatch.setattr(stop_all, "_remove_arena_containers", lambda force=False: 0)
+    monkeypatch.setattr(stop_all, "_stop_monitor", lambda: 0)
     monkeypatch.setattr(stop_all.time, "sleep", lambda _seconds: None)
 
     assert stop_all.main(["--force"] if force else []) == 0
@@ -771,6 +830,7 @@ def test_stop_all_reports_failure_and_attempts_both(monkeypatch, bot_result, wat
     monkeypatch.setattr(stop_nib, "main", lambda _args: calls.append("nib") or 0)
     monkeypatch.setattr(stop_bot, "_get_bot_processes", lambda: [])
     monkeypatch.setattr(stop_all, "_remove_arena_containers", lambda force=False: 0)
+    monkeypatch.setattr(stop_all, "_stop_monitor", lambda: 0)
 
     assert stop_all.main([]) == 1
     assert calls == ["bot", "watchdog", "nib"]
@@ -782,6 +842,7 @@ def test_stop_all_reports_bot_timeout(monkeypatch, capsys):
     monkeypatch.setattr(stop_nib, "main", lambda _args: 0)
     monkeypatch.setattr(stop_bot, "_get_bot_processes", lambda: [{"ProcessId": 123}])
     monkeypatch.setattr(stop_all, "_remove_arena_containers", lambda force=False: 0)
+    monkeypatch.setattr(stop_all, "_stop_monitor", lambda: 0)
     monkeypatch.setattr(stop_all, "BOT_STOP_TIMEOUT_SECONDS", 0)
 
     assert stop_all.main([]) == 1
@@ -798,6 +859,7 @@ def test_stop_all_attempts_watchdog_when_bot_stop_raises(monkeypatch, capsys):
     monkeypatch.setattr(stop_watchdog, "main", lambda _args: calls.append("watchdog") or 0)
     monkeypatch.setattr(stop_nib, "main", lambda _args: calls.append("nib") or 0)
     monkeypatch.setattr(stop_all, "_remove_arena_containers", lambda force=False: 0)
+    monkeypatch.setattr(stop_all, "_stop_monitor", lambda: 0)
 
     assert stop_all.main([]) == 1
     assert calls == ["watchdog", "nib"]
@@ -842,3 +904,20 @@ def test_stop_all_force_removes_containers(monkeypatch):
 
     assert stop_all._remove_arena_containers(force=True) == 0
     assert calls == [["docker", "rm", "-f", "freeplay-slot0-123456"]]
+
+
+def test_stop_all_stops_monitor_process(monkeypatch):
+    monkeypatch.setattr(stop_all, "_monitor_processes",
+                        lambda: [{"ProcessId": 4321, "Name": "python.exe"}])
+    monkeypatch.setattr(stop_all.shutil, "which",
+                        lambda name: "taskkill.exe" if name == "taskkill.exe" else None)
+    killed = []
+
+    def run(args, **_kwargs):
+        killed.append(args)
+        return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(stop_all.subprocess, "run", run)
+
+    assert stop_all._stop_monitor() == 0
+    assert killed == [["taskkill.exe", "/PID", "4321", "/F"]]

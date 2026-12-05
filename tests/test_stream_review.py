@@ -478,6 +478,7 @@ def test_watchdog_schedule_api_requires_auth_and_valid_interval(tmp_path, monkey
         monkeypatch.setattr(launcher_common, "WATCHDOG_TOKEN", token_file)
         monkeypatch.setattr(launcher_common, "WATCHDOG_URL", f"http://127.0.0.1:{server.server_port}")
         monkeypatch.setattr(launcher_common, "watchdog_status", lambda **_kwargs: {"busy": False})
+        monkeypatch.setattr(launcher_common, "ensure_monitor", lambda _executable: None)
         launcher_common.start_watchdog("python.exe", 20)
         assert dog.a.interval == 20 and dog.next_check is None
     finally:
@@ -575,6 +576,35 @@ def test_watchdog_status_reports_active_tasks(tmp_path, monkeypatch):
 
     dog.active_tasks = 0
     assert w.status_body(Runs(), dog)["busy"] is False
+
+
+def test_watchdog_status_marks_stale_or_finished_run_not_playing(tmp_path, monkeypatch):
+    import json
+    import time
+    import watchdog as w
+
+    monkeypatch.setattr(w, "STATUS", tmp_path / "status.json")
+    monkeypatch.setattr(w, "STATS", tmp_path / "stats.json")
+    run_dir = tmp_path / "runs" / "20261205-150000-abcdef"
+    run_dir.mkdir(parents=True)
+    (run_dir / "meta.json").write_text("{}", encoding="utf-8")
+
+    live = {"status": "playing", "updated": time.time() - 31}
+    (run_dir / "bot_live.json").write_text(json.dumps(live), encoding="utf-8")
+
+    class Runs:
+        def latest(self):
+            return run_dir
+
+    assert w.status_body(Runs())["playing"] is False
+
+    live["updated"] = time.time()
+    (run_dir / "bot_live.json").write_text(json.dumps(live), encoding="utf-8")
+    (run_dir / "result.json").write_text(
+        json.dumps({"status": "void", "end_reason": "stopped_by_organizer"}),
+        encoding="utf-8",
+    )
+    assert w.status_body(Runs())["playing"] is False
 
 
 def test_manual_review_updates_open_report_and_resets_schedule(tmp_path, monkeypatch):
@@ -758,10 +788,23 @@ def test_watchdog_reads_bounded_line_ranges_in_large_files(tmp_path):
             assert read({"path": "bots/large.py", "start_line": start, "end_line": end})["error"]
 
     real_read = w._copilot_tool_handlers(ROOT, False, {})["read_file"]
-    crew = real_read({"path": "bots/brain/crew.py", "start_line": 8298, "end_line": 8360})
+    crew_text = (ROOT / "bots" / "brain" / "crew.py").read_text(encoding="utf-8").splitlines()
+    hand_line = next(i for i, line in enumerate(crew_text, 1) if "def hand_or_automate" in line)
+    packs_line = next(i for i, line in enumerate(crew_text, 1) if "def ensure_packs" in line)
+    crew = real_read({
+        "path": "bots/brain/crew.py",
+        "start_line": max(1, hand_line - 5),
+        "end_line": packs_line + 5,
+    })
     assert "def hand_or_automate" in crew["content"] and "def ensure_packs" in crew["content"]
     assert not crew["truncated"]
-    upkeep = real_read({"path": "bots/brain/upkeep.py", "start_line": 720, "end_line": 760})
+    upkeep_text = (ROOT / "bots" / "brain" / "upkeep.py").read_text(encoding="utf-8").splitlines()
+    next_goal_line = next(i for i, line in enumerate(upkeep_text, 1) if "def next_goal" in line)
+    upkeep = real_read({
+        "path": "bots/brain/upkeep.py",
+        "start_line": max(1, next_goal_line - 5),
+        "end_line": next_goal_line + 40,
+    })
     assert "def next_goal" in upkeep["content"] and not upkeep["truncated"]
 
 

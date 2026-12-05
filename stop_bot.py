@@ -7,12 +7,14 @@ import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 TASKS = ("freeplay-green", "freeplay-open")
 MONITOR_URL = "http://127.0.0.1:8730"
 STOP_REQUEST_TIMEOUT_SECONDS = 30
+ROOT = Path(__file__).resolve().parent
 BOT_PROCESS_PATTERN = (r"arena\.cli\s+local-run\b(?=.*--backend\s+factorio(?:\s|$))"
                        r"(?=.*--task\s+freeplay-(?:green|open)(?:\s|$))"
                        r"(?=.*--bot\s+brain(?:\s|$))")
@@ -146,7 +148,22 @@ def _arena_freeplay_container_names() -> list[str]:
     })
 
 
-def _remove_freeplay_containers() -> int:
+def _run_container_name(run_id: str) -> str | None:
+    if not run_id:
+        return None
+    try:
+        meta_paths = ROOT.glob(f"runs/**/{run_id}/meta.json")
+        for meta_path in meta_paths:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            container = (meta.get("backend") or {}).get("container")
+            if isinstance(container, str) and container:
+                return container
+    except (OSError, json.JSONDecodeError, AttributeError):
+        pass
+    return None
+
+
+def _remove_freeplay_containers(run_id: str | None = None) -> int:
     names = _arena_freeplay_container_names()
     docker = shutil.which("docker")
     if not names:
@@ -154,6 +171,11 @@ def _remove_freeplay_containers() -> int:
     if not docker:
         print("Docker CLI not found; stale freeplay container cleanup could not run.", file=sys.stderr)
         return 1
+    if run_id:
+        target = _run_container_name(run_id)
+        names = [target] if target in names else []
+        if not names:
+            return 0
     failed = 0
     for name in names:
         result = subprocess.run(
@@ -173,7 +195,7 @@ def _remove_freeplay_containers() -> int:
     return failed
 
 
-def _stop_bot_processes() -> bool:
+def _stop_bot_processes(run_id: str | None = None) -> bool:
     try:
         processes = _get_bot_processes()
     except RuntimeError as exc:
@@ -181,7 +203,7 @@ def _stop_bot_processes() -> bool:
         return False
     if not processes:
         print("No running freeplay brain bot found.")
-        return _remove_freeplay_containers() == 0
+        return _remove_freeplay_containers(run_id) == 0
 
     taskkill = shutil.which("taskkill.exe") or shutil.which("taskkill")
     if not taskkill:
@@ -195,7 +217,7 @@ def _stop_bot_processes() -> bool:
             print(f"Could not stop PID {pid}: {(result.stderr or result.stdout).strip()}", file=sys.stderr)
             return False
         print(f"Stopped: {process.get('Name', 'process')}, PID {pid}")
-    return _remove_freeplay_containers() == 0
+    return _remove_freeplay_containers(run_id) == 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -217,11 +239,11 @@ def main(argv: list[str] | None = None) -> int:
                 if isinstance(response, dict) and response.get("ok"):
                     print(f"Stop requested for run {run_id}. The bot will save at its next safe point.")
                     if _wait_for_bot_processes():
-                        cleanup_result = _remove_freeplay_containers()
+                        cleanup_result = _remove_freeplay_containers(run_id)
                         return 0 if cleanup_result == 0 else 1
                     print("The bot did not stop within the grace period; terminating it and cleaning containers.",
                           file=sys.stderr)
-                    stopped = _stop_bot_processes()
+                    stopped = _stop_bot_processes(run_id)
                     return 0 if stopped else 1
                 error = response.get("error", "unknown error") if isinstance(response, dict) else "invalid response"
                 print(f"Monitor could not stop the run gracefully: {error}", file=sys.stderr)

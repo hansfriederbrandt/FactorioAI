@@ -714,7 +714,7 @@ def _handler(runs: Runs):
                 body = json.loads(self.rfile.read(n) or b"{}")
                 out = request_control(d, body.get("cmd")) if m.group(2) == "control" \
                     else request_resume(d, body.get("save"))
-            except Exception as exc:  # noqa: BLE001
+            except (OSError, ValueError, RuntimeError) as exc:
                 out = {"ok": False, "error": str(exc)[:200]}
             self._send(200 if out.get("ok") else 409, json.dumps(out).encode(), "application/json")
     return H

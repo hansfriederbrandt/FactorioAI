@@ -112,7 +112,9 @@ def test_supply_goals_skip_builds_whose_inputs_starve(crew):
     from brain.supply import supply_goal
     g = supply_goal(crew, "iron-gear-wheel", 20)
     assert g is None or g.get("module") not in ("factory", "workshop")
-    assert supply_goal(crew, "iron-plate", 20)["module"] in ("electric_mine", "burner_mine")
+    plate = supply_goal(crew, "iron-plate", 20)
+    assert plate["do"] == "link"
+    assert plate["item"] == "iron-plate"
 
 
 def test_the_assessor_does_not_queue_a_held_back_consumer(crew):

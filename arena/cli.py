@@ -687,7 +687,7 @@ def _claude_defaults(args) -> None:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bots"))
         from dotenv_lite import load_env  # type: ignore
         load_env()
-    except Exception:  # noqa: BLE001 - no .env: keep the flags as given
+    except (ImportError, OSError, ValueError):
         pass
     env = os.environ.get("FACTORIOAI_PROVIDER", "").strip()
     if env and "--provider" not in sys.argv:
