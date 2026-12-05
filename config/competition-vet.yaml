@@ -26,7 +26,7 @@ factorio:
   server_config_dir: docker/config
 
 practice:
-  runs_per_day: 30
+  runs_per_day: 1000
 
 eval:
   open: false              # flip to true on competition day
