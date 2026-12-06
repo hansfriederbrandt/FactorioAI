@@ -792,10 +792,12 @@ def _restore_copilot_changes(root: Path, state: dict) -> None:
 
 
 def _create_copilot_response(client, model: str, messages: list[dict], tools: list[dict],
-                             timeout_seconds: float) -> Any:
-    """Retry one idle timeout; SDK sessions are fresh, so a retry cannot reuse partial tool state."""
+                             timeout_seconds: float, session_prompt: str | None = None) -> Any:
+    """Retry one idle timeout, reusing a persistent session when one was provided."""
     for attempt in range(COPILOT_REQUEST_RETRIES + 1):
         try:
+            if session_prompt is not None:
+                return client.send_session(session_prompt, timeout_seconds)
             return client.chat.completions.create(
                 model=model,
                 messages=messages,
@@ -829,6 +831,55 @@ def _compact_copilot_history(messages: list[dict]) -> None:
         })
 
 
+def _copilot_usage_delta(before: dict | None, after: dict | None) -> dict | None:
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return None
+    numeric_fields = (
+        "api_calls", "prompt_tokens", "cached_input_tokens", "cache_write_tokens",
+        "completion_tokens", "reasoning_tokens", "accepted_prediction_tokens",
+        "rejected_prediction_tokens", "duration_ms",
+    )
+    delta: dict = {}
+    for field in numeric_fields:
+        old = before.get(field)
+        new = after.get(field)
+        if isinstance(old, (int, float)) and isinstance(new, (int, float)):
+            value = new - old
+            if value >= 0:
+                delta[field] = value
+    old_credits = before.get("credits")
+    new_credits = after.get("credits")
+    if isinstance(old_credits, (int, float)) and isinstance(new_credits, (int, float)):
+        delta["credits"] = round(max(0.0, new_credits - old_credits), 9)
+    old_cost = before.get("cost")
+    new_cost = after.get("cost")
+    if isinstance(old_cost, (int, float)) and isinstance(new_cost, (int, float)):
+        delta["cost"] = round(max(0.0, new_cost - old_cost), 9)
+    old_models = before.get("models") or {}
+    new_models = after.get("models") or {}
+    models = {}
+    for name, count in new_models.items():
+        before_count = old_models.get(name, 0) if isinstance(old_models, dict) else 0
+        difference = count - before_count
+        if difference > 0:
+            models[name] = difference
+    if models:
+        delta["models"] = models
+    if after.get("requested_model"):
+        delta["requested_model"] = after["requested_model"]
+    old_details = before.get("token_details") or {}
+    new_details = after.get("token_details") or {}
+    details = {}
+    for name, count in new_details.items():
+        before_count = old_details.get(name, 0) if isinstance(old_details, dict) else 0
+        difference = count - before_count
+        if difference > 0:
+            details[name] = difference
+    if details:
+        delta["token_details"] = details
+    return delta
+
+
 def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
                 state: dict | None = None, max_turns: int = COPILOT_REVIEW_TURNS,
                 timeout_seconds: float = COPILOT_REQUEST_TIMEOUT_SECONDS,
@@ -839,32 +890,62 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
 
     state = state if state is not None else {"originals": {}, "changed": set(),
                                              "tests_run": False, "tests_passed": False}
+    state.setdefault("usage_turns", [])
     client = None
+    persistent_session = False
     try:
         client = make_client("copilot", None, None)
         tools = _copilot_tool_specs(edits)
         handlers = _copilot_tool_handlers(root, edits, state)
+        system_prompt = (
+            "You are the FactorioAI code reviewer/fixer running through the Copilot SDK. "
+            "Use only the supplied tools. You cannot invoke shell commands or access paths outside their limits. "
+            "Return the exact JSON object requested by the user prompt when finished."
+        )
         messages = [
-            {"role": "system", "content": (
-                "You are the FactorioAI code reviewer/fixer running through the Copilot SDK. "
-                "Use only the supplied tools. You cannot invoke shell commands or access paths outside their limits. "
-                "Return the exact JSON object requested by the user prompt when finished."
-            )},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
         ]
+        persistent_session = all(hasattr(client, name) for name in (
+            "open_session", "send_session", "close_session", "usage_summary",
+        ))
+        if persistent_session:
+            client.open_session(model, system_prompt, tools, parallel_tool_calls=False)
+        session_prompt = prompt
         tool_call_count = 0
         tool_budget = COPILOT_FIX_TOOL_CALLS if edits else COPILOT_REVIEW_TOOL_CALLS
         forced_finish = False
         for turn in range(max_turns):
             request_tools = [] if forced_finish else tools
-            response = _create_copilot_response(client, model, messages, request_tools, timeout_seconds)
+            usage_before = (
+                client.usage_summary()
+                if hasattr(client, "usage_summary") and callable(client.usage_summary)
+                else None
+            )
+            response = _create_copilot_response(
+                client,
+                model,
+                messages,
+                request_tools,
+                timeout_seconds,
+                session_prompt if persistent_session else None,
+            )
+            usage_after = (
+                client.usage_summary()
+                if hasattr(client, "usage_summary") and callable(client.usage_summary)
+                else None
+            )
+            turn_usage = _copilot_usage_delta(usage_before, usage_after)
+            if turn_usage:
+                turn_usage["turn"] = turn
+                state["usage_turns"].append(turn_usage)
             message = response.choices[0].message
             calls = list(message.tool_calls or [])
             content = message.content or ""
             if answer_log is not None:
                 from bots.brain.llm_log import log_answer
                 usage = getattr(response, "usage", None)
-                usage_row = None
+                usage_row = turn_usage
                 if usage is not None:
                     usage_row = {
                         "prompt_tokens": getattr(usage, "prompt_tokens", None),
@@ -924,7 +1005,7 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
                     if answer_log is not None:
                         from bots.brain.llm_log import log_answer
                         usage = getattr(response, "usage", None)
-                        usage_row = None
+                        usage_row = turn_usage
                         if usage is not None:
                             usage_row = {
                                 "prompt_tokens": getattr(usage, "prompt_tokens", None),
@@ -938,12 +1019,17 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
                     messages.append({"role": "user", "content":
                         "Your previous reply was not the required JSON object. "
                         "Return ONLY the complete valid JSON object now, without markdown or surrounding text."})
+                    session_prompt = (
+                        "Your previous reply was not the required JSON object. "
+                        "Return ONLY the complete valid JSON object now, without markdown or surrounding text."
+                    )
                     continue
                 error = {"error": "Copilot did not return a JSON object", "raw": content[-1500:]}
                 if answer_log is not None:
                     from bots.brain.llm_log import log_answer
                     log_answer(answer_log, role, model or "", content, parsed=error, extra={"turn": turn})
                 return error
+            tool_result_messages = []
             messages.append({"role": "assistant", "content": content, "tool_calls": [
                 {"id": call.id, "type": "function", "function": {
                     "name": call.function.name,
@@ -951,6 +1037,7 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
                     else json.dumps(call.function.arguments),
                 }} for call in calls
             ]})
+            budget_reached = False
             for call in calls:
                 name = call.function.name
                 try:
@@ -958,25 +1045,45 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
                     result = handlers[name](args) if name in handlers else {"error": f"unknown tool {name!r}"}
                 except (ValueError, TypeError) as exc:
                     result = {"error": str(exc)[:300]}
-                messages.append({
+                tool_message = {
                     "role": "tool",
                     "tool_call_id": call.id,
                     "content": _clip_copilot_tool_result(result),
-                })
+                }
+                messages.append(tool_message)
+                tool_result_messages.append(
+                    f"Tool result for {name} ({call.id}):\n"
+                    f"{_clip_copilot_tool_result(result)}"
+                )
                 _compact_copilot_history(messages)
                 tool_call_count += 1
                 if tool_call_count >= tool_budget:
                     forced_finish = True
+                    budget_reached = True
                     finish_label = "fix" if edits else "review"
                     messages.append({"role": "user", "content":
                         f"Tool budget reached. Stop inspecting and return ONLY the required JSON {finish_label} "
                         "result now. Do not call any tools."})
+                    session_prompt = (
+                        f"Tool budget reached. Stop inspecting and return ONLY the required JSON {finish_label} "
+                        "result now. Do not call any tools."
+                    )
                     break
+            if not budget_reached and tool_result_messages:
+                session_prompt = "\n\n".join(tool_result_messages)
         return {"error": f"Copilot exceeded the {max_turns}-turn tool limit"}
     except Exception as exc:
         return {"error": f"Copilot request failed: {str(exc)[:500]}"}
     finally:
         if client is not None:
+            if persistent_session:
+                try:
+                    client.close_session()
+                except Exception as exc:
+                    import logging
+                    logging.getLogger(__name__).exception(
+                        "Could not close persistent Copilot watchdog session: %s", exc
+                    )
             usage_summary = getattr(client, "usage_summary", None)
             if callable(usage_summary):
                 state["usage"] = usage_summary()
@@ -1416,6 +1523,10 @@ class Watchdog:
                           answer_log=d if os.environ.get("FACTORIOAI_STORE_LLM_ANSWERS") == "1" else None,
                           role="watchdog-review")
         write_status(last_review_usage=state.get("usage"), last_review_model=self.a.model or COPILOT_WATCHDOG_MODEL)
+        out["usage"] = state.get("usage")
+        out["usage_turns"] = state.get("usage_turns")
+        out["usage_role"] = "watchdog-review"
+        out["usage_model"] = self.a.model or COPILOT_WATCHDOG_MODEL
         if "error" not in out and out.get("verdict") in ("problems", "stuck"):
             out["findings"] = _review_findings(out)
         (REVIEWS / f"{stamp}-{d.name}-verdict.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
@@ -1437,10 +1548,13 @@ class Watchdog:
             if open_:
                 update_alert(open_[-1]["id"], kind=kind, title=title[:80], summary=(out.get("summary") or "")[:300],
                              analysis=out.get("analysis") or "", findings=out.get("findings") or [],
-                             updated=now_iso())
+                             updated=now_iso(), usage=out.get("usage"), usage_turns=out.get("usage_turns"),
+                             usage_role=out.get("usage_role"), usage_model=out.get("usage_model"))
             else:
                 new_alert(d.name, kind, title, out.get("summary") or "", out.get("analysis") or "",
-                          findings=out.get("findings") or [])
+                          findings=out.get("findings") or [], usage=out.get("usage"),
+                          usage_turns=out.get("usage_turns"), usage_role=out.get("usage_role"),
+                          usage_model=out.get("usage_model"))
         if verdict == "problems":
             return "ok"                               # the organizer decides; the next review comes on schedule
         return verdict if verdict != "stuck" or out.get("certain") else "unsure"
@@ -1560,15 +1674,31 @@ class Watchdog:
                           timeout_seconds=COPILOT_REQUEST_TIMEOUT_SECONDS,
                           answer_log=d if os.environ.get("FACTORIOAI_STORE_LLM_ANSWERS") == "1" else None,
                           role="watchdog-fix")
+        fix_usage = state.get("usage")
+        fix_usage_turns = state.get("usage_turns")
+        fix_usage_model = self.a.model or COPILOT_WATCHDOG_MODEL
+        out["usage"] = fix_usage
+        out["usage_turns"] = fix_usage_turns
+        out["usage_role"] = "watchdog-fix"
+        out["usage_model"] = fix_usage_model
+        usage_details = {
+            "usage": fix_usage,
+            "usage_turns": fix_usage_turns,
+            "usage_role": "watchdog-fix",
+            "usage_model": fix_usage_model,
+        }
         (REVIEWS / f"{time.strftime('%Y%m%d-%H%M%S')}-{d.name}-fix.json").write_text(json.dumps(out, indent=2),
                                                                                      encoding="utf-8")
+        update_alert(al["id"], usage=fix_usage, usage_turns=fix_usage_turns,
+                     usage_role="watchdog-fix", usage_model=fix_usage_model)
         if "error" in out:
             _restore_copilot_changes(ROOT, state)
             update_alert(al["id"], status="closed", result="Fix session failed: " + out["error"][:300])
             new_alert(d.name, "failed", "Fix session failed", out["error"][:200],
                       f"The fix session did not finish.\n\n```\n{out.get('raw') or out['error']}\n```\n\n"
                       f"Copilot's uncommitted edits were discarded. Fix it = retry with your text. "
-                      f"Let it run = {run_option}.", can_resume=can_resume, restart=not can_resume)
+                      f"Let it run = {run_option}.", can_resume=can_resume, restart=not can_resume,
+                      **usage_details)
             return
         update_alert(al["id"], status="closed", result=out.get("summary", ""))
         if out.get("needs_approval"):
@@ -1578,14 +1708,16 @@ class Watchdog:
                       f"## Asks to change, beyond what you approved\n{out['needs_approval']}\n\n"
                       f"## What it found so far\n{out.get('report') or ''}\n\n---\n"
                       "Copilot's uncommitted edits were discarded. Fix it = approve this (add limits in the text). "
-                      f"Let it run = no; {run_option}.", can_resume=can_resume, restart=not can_resume)
+                      f"Let it run = no; {run_option}.", can_resume=can_resume, restart=not can_resume,
+                      **usage_details)
             return
         if not out.get("fixed"):
             _restore_copilot_changes(ROOT, state)
             new_alert(d.name, "failed", "Could not fix it: needs you", out.get("summary", ""),
                       (out.get("report") or "Copilot did not complete the approved fix.")
                       + f"\n\nUncommitted edits were discarded. Fix it = another round with your text; "
-                      f"Let it run = {run_option}.", can_resume=can_resume, restart=not can_resume)
+                      f"Let it run = {run_option}.", can_resume=can_resume, restart=not can_resume,
+                      **usage_details)
             return
         number = stats()["upgrades"]
         commit, commit_error = _commit_copilot_fix(ROOT, state, number, out.get("summary", ""), out.get("report", ""))
@@ -1594,12 +1726,13 @@ class Watchdog:
                 new_alert(d.name, "failed", "Self-upgrade needs Git recovery", commit_error,
                           f"{commit_error}\n\nA commit may have been created. Changes were preserved; inspect "
                           "the parent and submodule Git status and complete recovery before retrying or resuming.",
-                          can_resume=False)
+                          can_resume=False, **usage_details)
             else:
                 _restore_copilot_changes(ROOT, state)
                 new_alert(d.name, "failed", "Self-upgrade not committed", commit_error,
                           f"{commit_error}\n\nCopilot's uncommitted edits were discarded. Fix it = retry after resolving "
-                          f"the cause; Let it run = {run_option}.", can_resume=can_resume, restart=not can_resume)
+                          f"the cause; Let it run = {run_option}.", can_resume=can_resume, restart=not can_resume,
+                          **usage_details)
             return
         out["report"] = (out.get("report") or "") + f"\n\nCommitted on the current branch as `{commit}`."
         if state.get("submodule_commits"):
@@ -1616,7 +1749,7 @@ class Watchdog:
                   (out.get("report") or "")
                   + f"\n\n## Restart or continue\n**Recommendation: {how}.** {reason}\n\n---\n"
                   f"Let it run = {how}, then back to Live. {choices}Fix it = another round with your text.",
-                  can_resume=can_resume, restart=restart)
+                  can_resume=can_resume, restart=restart, **usage_details)
         update_alert(al["id"], restart=restart)
 
     def start_fresh(self, d: Path, quiet: bool = False) -> str:

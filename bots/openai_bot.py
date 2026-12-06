@@ -319,6 +319,28 @@ class CopilotAdapter:
         self._usage_credits_reported = False
         self._usage_models: dict[str, int] = {}
         self._requested_model = ""
+        self._usage_prompt_tokens = 0
+        self._usage_cached_input_tokens = 0
+        self._usage_cache_write_tokens = 0
+        self._usage_completion_tokens = 0
+        self._usage_reasoning_tokens = 0
+        self._usage_accepted_prediction_tokens = 0
+        self._usage_rejected_prediction_tokens = 0
+        self._usage_prompt_tokens_reported = False
+        self._usage_cached_input_tokens_reported = False
+        self._usage_cache_write_tokens_reported = False
+        self._usage_completion_tokens_reported = False
+        self._usage_reasoning_tokens_reported = False
+        self._usage_accepted_prediction_tokens_reported = False
+        self._usage_rejected_prediction_tokens_reported = False
+        self._usage_cost = 0.0
+        self._usage_cost_reported = False
+        self._usage_duration_ms = 0.0
+        self._usage_duration_reported = False
+        self._usage_token_details: dict[str, int] = {}
+        self._persistent_session = None
+        self._persistent_session_unsubscribe = None
+        self._persistent_session_calls: list[Call] = []
         runtime = RuntimeConnection.for_default(base_directory=str(Path.home() / ".copilot"))
         self._client = CopilotClient(mode="coding-agent", runtime=runtime, github={"use_logged_in_user": True})
         self._loop = asyncio.new_event_loop()
@@ -369,6 +391,26 @@ class CopilotAdapter:
         ) if candidate and not (isinstance(candidate, str) and candidate.strip().lower() == "auto")), None)
         nano_aiu = getattr(copilot_usage, "total_nano_aiu", None)
         with self._usage_lock:
+            if not hasattr(self, "_usage_prompt_tokens"):
+                self._usage_prompt_tokens = 0
+                self._usage_cached_input_tokens = 0
+                self._usage_cache_write_tokens = 0
+                self._usage_completion_tokens = 0
+                self._usage_reasoning_tokens = 0
+                self._usage_accepted_prediction_tokens = 0
+                self._usage_rejected_prediction_tokens = 0
+                self._usage_prompt_tokens_reported = False
+                self._usage_cached_input_tokens_reported = False
+                self._usage_cache_write_tokens_reported = False
+                self._usage_completion_tokens_reported = False
+                self._usage_reasoning_tokens_reported = False
+                self._usage_accepted_prediction_tokens_reported = False
+                self._usage_rejected_prediction_tokens_reported = False
+                self._usage_cost = 0.0
+                self._usage_cost_reported = False
+                self._usage_duration_ms = 0.0
+                self._usage_duration_reported = False
+                self._usage_token_details = {}
             self._requested_model = requested_model
             self._usage_api_calls += 1
             if model:
@@ -377,15 +419,176 @@ class CopilotAdapter:
                 # The SDK reports nano-AIU; 1 AI credit is 1,000,000,000 nano-AIU.
                 self._usage_credits += float(nano_aiu) / 1_000_000_000
                 self._usage_credits_reported = True
+            exact_fields = (
+                ("input_tokens", "_usage_prompt_tokens", "_usage_prompt_tokens_reported"),
+                ("cache_read_tokens", "_usage_cached_input_tokens", "_usage_cached_input_tokens_reported"),
+                ("cache_write_tokens", "_usage_cache_write_tokens", "_usage_cache_write_tokens_reported"),
+                ("output_tokens", "_usage_completion_tokens", "_usage_completion_tokens_reported"),
+                ("reasoning_tokens", "_usage_reasoning_tokens", "_usage_reasoning_tokens_reported"),
+                ("accepted_prediction_tokens", "_usage_accepted_prediction_tokens",
+                 "_usage_accepted_prediction_tokens_reported"),
+                ("rejected_prediction_tokens", "_usage_rejected_prediction_tokens",
+                 "_usage_rejected_prediction_tokens_reported"),
+            )
+            for data_field, total_field, reported_field in exact_fields:
+                value = getattr(data, data_field, None)
+                if value is not None:
+                    setattr(self, total_field, getattr(self, total_field) + int(value))
+                    setattr(self, reported_field, True)
+            cost = getattr(data, "cost", None)
+            if cost is not None:
+                self._usage_cost += float(cost)
+                self._usage_cost_reported = True
+            duration = getattr(data, "duration", None)
+            if duration is not None:
+                try:
+                    ms = float(duration.total_seconds() * 1000)
+                except (AttributeError, TypeError, ValueError):
+                    ms = float(duration) if isinstance(duration, (int, float)) else None
+                if ms is not None:
+                    self._usage_duration_ms += ms
+                    self._usage_duration_reported = True
+            token_details = getattr(copilot_usage, "_token_details", None)
+            if token_details is None:
+                token_details = getattr(copilot_usage, "token_details", None)
+            if token_details:
+                for detail in token_details:
+                    count = getattr(detail, "token_count", None)
+                    token_type = getattr(detail, "token_type", None)
+                    detail_model = getattr(detail, "model", None)
+                    if count is not None and token_type:
+                        key = f"{token_type}:{detail_model}" if detail_model else str(token_type)
+                        self._usage_token_details[key] = self._usage_token_details.get(key, 0) + int(count)
 
     def usage_summary(self) -> dict:
         with self._usage_lock:
-            return {
+            summary = {
                 "api_calls": self._usage_api_calls,
                 "credits": round(self._usage_credits, 9) if self._usage_credits_reported else None,
                 "models": dict(self._usage_models),
                 "requested_model": self._requested_model,
             }
+            optional_totals = (
+                ("prompt_tokens", "_usage_prompt_tokens", "_usage_prompt_tokens_reported"),
+                ("cached_input_tokens", "_usage_cached_input_tokens",
+                 "_usage_cached_input_tokens_reported"),
+                ("cache_write_tokens", "_usage_cache_write_tokens",
+                 "_usage_cache_write_tokens_reported"),
+                ("completion_tokens", "_usage_completion_tokens",
+                 "_usage_completion_tokens_reported"),
+                ("reasoning_tokens", "_usage_reasoning_tokens",
+                 "_usage_reasoning_tokens_reported"),
+                ("accepted_prediction_tokens", "_usage_accepted_prediction_tokens",
+                 "_usage_accepted_prediction_tokens_reported"),
+                ("rejected_prediction_tokens", "_usage_rejected_prediction_tokens",
+                 "_usage_rejected_prediction_tokens_reported"),
+            )
+            for output_field, total_field, reported_field in optional_totals:
+                summary[output_field] = (
+                    getattr(self, total_field)
+                    if getattr(self, reported_field, False)
+                    else None
+                )
+            summary["cost"] = round(self._usage_cost, 9) if getattr(self, "_usage_cost_reported", False) else None
+            summary["duration_ms"] = (
+                round(self._usage_duration_ms)
+                if getattr(self, "_usage_duration_reported", False)
+                else None
+            )
+            summary["token_details"] = dict(getattr(self, "_usage_token_details", {}))
+            return summary
+
+    def open_session(self, model: str, system_message: str, tools: list[dict],
+                     parallel_tool_calls: bool = False) -> None:
+        """Open one Copilot SDK session for a multi-turn watchdog review/fix."""
+        return self._submit(self._open_persistent_session(
+            model, system_message, tools, bool(parallel_tool_calls)
+        ))
+
+    async def _open_persistent_session(self, model: str, system_message: str,
+                                       tools: list[dict], parallel_tool_calls: bool) -> None:
+        if self._persistent_session is not None:
+            raise RuntimeError("Copilot persistent session is already open")
+        calls: list[Call] = []
+        sdk_tools = _copilot_tools(tools, calls, self._tool_type, self._tool_result_type)
+        session_options = {
+            "model": model,
+            "system_message": {"mode": "append", "content": system_message},
+            "inference": {"allow_multiple_tool_calls": parallel_tool_calls},
+            "tools": {
+                "available_tools": self._tool_set_type().add_custom("*"),
+                "definitions": sdk_tools,
+            },
+        }
+        if model.casefold() == "fusion":
+            session_options["github"] = {"capi": {"fusion_tier": "standard"}}
+        session = await self._client.create_session(**session_options)
+        with self._usage_lock:
+            self._requested_model = model
+        unsubscribe = session.on(lambda event: self._record_usage(event, model))
+        self._persistent_session = session
+        self._persistent_session_unsubscribe = unsubscribe
+        self._persistent_session_calls = calls
+
+    def send_session(self, prompt: str, timeout_seconds: float = 600.0) -> Any:
+        """Send the next turn in an already-open Copilot SDK session."""
+        return self._submit(self._send_persistent_session(prompt, float(timeout_seconds)))
+
+    async def _send_persistent_session(self, prompt: str, timeout_seconds: float) -> Any:
+        session = self._persistent_session
+        if session is None:
+            raise RuntimeError("Copilot persistent session is not open")
+        calls = self._persistent_session_calls
+        calls.clear()
+        cancelled = False
+        try:
+            response = await session.send_and_wait(prompt, timeout=timeout_seconds)
+            content = getattr(getattr(response, "data", None), "content", None) or ""
+        except asyncio.CancelledError:
+            cancelled = True
+            await asyncio.wait_for(session.abort(), timeout=5)
+            raise
+        tool_calls = [
+            SimpleNamespace(
+                id=call.id,
+                type="function",
+                function=SimpleNamespace(
+                    name=call.name,
+                    arguments=call.raw_args if isinstance(call.raw_args, str) else json.dumps(call.raw_args),
+                ),
+            )
+            for call in calls
+        ]
+        message = SimpleNamespace(content=content, tool_calls=tool_calls or None)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=message, finish_reason="tool_calls" if tool_calls else "stop")],
+            usage=None,
+        )
+
+    def close_session(self) -> None:
+        """Disconnect and delete the persistent watchdog SDK session."""
+        if self._persistent_session is None:
+            return
+        self._submit(self._close_persistent_session())
+
+    async def _close_persistent_session(self) -> None:
+        session = self._persistent_session
+        unsubscribe = self._persistent_session_unsubscribe
+        self._persistent_session = None
+        self._persistent_session_unsubscribe = None
+        self._persistent_session_calls = []
+        if unsubscribe is not None:
+            unsubscribe()
+        if session is None:
+            return
+        try:
+            await asyncio.wait_for(session.disconnect(), timeout=5)
+        except (RuntimeError, TimeoutError):
+            logging.getLogger(__name__).exception("Could not disconnect the Copilot session")
+        try:
+            await asyncio.wait_for(self._client.delete_session(session.session_id), timeout=5)
+        except (RuntimeError, TimeoutError):
+            logging.getLogger(__name__).exception("Could not delete the Copilot session")
 
     async def _create(self, model: str, messages: list[dict], tools: list[dict],
                       parallel_tool_calls: bool, timeout_seconds: float = 120.0,
@@ -483,6 +686,8 @@ class CopilotAdapter:
             for result in results:
                 if isinstance(result, Exception):
                     logging.getLogger(__name__).error("Copilot request cleanup failed: %s", result)
+        if self._persistent_session is not None:
+            await self._close_persistent_session()
         await self._client.stop()
 
     def close(self) -> None:

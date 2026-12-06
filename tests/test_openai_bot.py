@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+from datetime import timedelta
 from types import ModuleType
 
 import pytest
@@ -284,12 +285,24 @@ def test_copilot_adapter_returns_captured_calls_to_arena_loop(model, fusion_conf
             self.handler(NS(
                 type=NS(value="assistant.usage"),
                 data=NS(model="auto", response_model="copilot-model-x",
-                        copilot_usage=NS(model="copilot-model-x", total_nano_aiu=1_250_000_000)),
+                        input_tokens=100, cache_read_tokens=40, cache_write_tokens=5,
+                        output_tokens=30, reasoning_tokens=12,
+                        accepted_prediction_tokens=3, rejected_prediction_tokens=2,
+                        cost=0.125, duration=timedelta(milliseconds=150),
+                        copilot_usage=NS(model="copilot-model-x", total_nano_aiu=1_250_000_000,
+                                         token_details=[NS(token_type="input", token_count=100,
+                                                           model="copilot-model-x")])),
             ))
             self.handler(NS(
                 type=NS(value="assistant.usage"),
                 data=NS(model="auto", response_model=None,
-                        copilot_usage=NS(model=None, total_nano_aiu=250_000_000)),
+                        input_tokens=50, cache_read_tokens=10, cache_write_tokens=0,
+                        output_tokens=20, reasoning_tokens=4,
+                        accepted_prediction_tokens=1, rejected_prediction_tokens=1,
+                        cost=0.025, duration=timedelta(milliseconds=50),
+                        copilot_usage=NS(model=None, total_nano_aiu=250_000_000,
+                                         token_details=[NS(token_type="output", token_count=20,
+                                                           model=None)])),
             ))
             tool = options["tools"]["definitions"][0]
             tool.handler(Invocation())
@@ -338,11 +351,107 @@ def test_copilot_adapter_returns_captured_calls_to_arena_loop(model, fusion_conf
     assert result.choices[0].message.tool_calls[0].function.name == "observe"
     assert json.loads(result.choices[0].message.tool_calls[0].function.arguments) == {"radius": 9}
     assert adapter.usage_summary() == {
-        "api_calls": 2, "credits": 1.5, "models": {"copilot-model-x": 1}, "requested_model": model,
+        "api_calls": 2,
+        "credits": 1.5,
+        "models": {"copilot-model-x": 1},
+        "requested_model": model,
+        "prompt_tokens": 150,
+        "cached_input_tokens": 50,
+        "cache_write_tokens": 5,
+        "completion_tokens": 50,
+        "reasoning_tokens": 16,
+        "accepted_prediction_tokens": 4,
+        "rejected_prediction_tokens": 3,
+        "cost": 0.15,
+        "duration_ms": 200,
+        "token_details": {"input:copilot-model-x": 100, "output": 20},
     }
     assert session.disconnected is True
     assert session.handler is None
     assert adapter._client.deleted_session == "session"
+
+
+def test_copilot_persistent_session_reuses_one_sdk_session():
+    class FakeTool:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class FakeToolResult:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class FakeToolSet:
+        def add_custom(self, name):
+            self.name = name
+            return self
+
+    class FakeSession:
+        session_id = "persistent"
+
+        def __init__(self):
+            self.sent = []
+            self.disconnected = False
+            self.deleted = False
+
+        def on(self, handler):
+            self.handler = handler
+            return lambda: setattr(self, "handler", None)
+
+        async def send_and_wait(self, prompt, timeout):
+            self.sent.append((prompt, timeout))
+            return NS(data=NS(content='{"ok": true}' if len(self.sent) > 1 else "working"))
+
+        async def disconnect(self):
+            self.disconnected = True
+
+    class FakeClient:
+        def __init__(self):
+            self.session = FakeSession()
+            self.deleted_session = None
+
+        async def create_session(self, **kwargs):
+            self.options = kwargs
+            return self.session
+
+        async def delete_session(self, session_id):
+            self.deleted_session = session_id
+
+    session = FakeSession()
+    client = FakeClient()
+    adapter = object.__new__(openai_bot.CopilotAdapter)
+    adapter._closed = False
+    adapter._submit = lambda awaitable: asyncio.run(awaitable)
+    adapter._client = client
+    adapter._tool_set_type = FakeToolSet
+    adapter._tool_type = FakeTool
+    adapter._tool_result_type = FakeToolResult
+    adapter._usage_lock = openai_bot.threading.Lock()
+    adapter._usage_api_calls = 0
+    adapter._usage_credits = 0.0
+    adapter._usage_credits_reported = False
+    adapter._usage_models = {}
+    adapter._requested_model = ""
+    adapter._persistent_session = None
+    adapter._persistent_session_unsubscribe = None
+    adapter._persistent_session_calls = []
+
+    adapter.open_session(
+        "mai-code-2-flash",
+        "System rules",
+        [{"function": {"name": "read_file", "description": "Read",
+                       "parameters": {"type": "object", "properties": {}}}}],
+        parallel_tool_calls=False,
+    )
+    first = adapter.send_session("First prompt", 600)
+    second = adapter.send_session("Tool result", 600)
+    adapter.close_session()
+
+    assert first.choices[0].message.content == "working"
+    assert second.choices[0].message.content == '{"ok": true}'
+    assert client.session.sent == [("First prompt", 600), ("Tool result", 600)]
+    assert client.session.disconnected is True
+    assert client.deleted_session == "persistent"
+    assert client.options["model"] == "mai-code-2-flash"
 
 
 def test_copilot_adapter_accepts_json_response_format():

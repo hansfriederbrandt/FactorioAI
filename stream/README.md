@@ -54,6 +54,8 @@ Use the monitor page on the same PC (`http://127.0.0.1:8730`) to respond:
 - **Review now:** runs the normal review immediately on the newest run, even if a review report is open. The next
   interval starts when it finishes; an upgrade or approval in progress must finish first. The tab shows the countdown,
   configured model, and the last review's SDK-reported AI credits and model. The next review's cost is not known in advance.
+  Review and fix sessions reuse one SDK conversation, and exact SDK-reported input/output/reasoning token fields,
+  cache usage, duration, credits, and available cost fields are displayed on the Upgrades tab.
 - **Let it run:** the alert closes and the bot carries on.
 - **Fix this problem (+ instructions):** each finding has its own description and button. Selecting one immediately
   marks every other finding in that review "Not selected" and removes its button. An active bot saves and stops

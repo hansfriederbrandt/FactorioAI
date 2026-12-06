@@ -26,6 +26,86 @@ def test_fix_sessions_have_a_bounded_tool_budget():
     assert w.COPILOT_FIX_TURNS <= 64
 
 
+def test_fix_session_reuses_one_persistent_copilot_session(tmp_path, monkeypatch):
+    import watchdog as w
+    from bots import openai_bot
+    from types import SimpleNamespace
+
+    (tmp_path / "bots").mkdir()
+
+    class Client:
+        def __init__(self):
+            self.opened = []
+            self.sent = []
+            self.closed = 0
+            self.api_calls = 0
+            self.prompt_tokens = 0
+            self.completion_tokens = 0
+
+        def open_session(self, model, system_message, tools, parallel_tool_calls=False):
+            self.opened.append((model, system_message, tools, parallel_tool_calls))
+
+        def send_session(self, prompt, timeout):
+            self.sent.append((prompt, timeout))
+            self.api_calls += 1
+            self.prompt_tokens += 100
+            self.completion_tokens += 20
+            if len(self.sent) == 1:
+                call = SimpleNamespace(
+                    id="call-1",
+                    function=SimpleNamespace(
+                        name="search_code",
+                        arguments='{"query":"needle","path":"bots"}',
+                    ),
+                )
+                message = SimpleNamespace(content="", tool_calls=[call])
+            else:
+                message = SimpleNamespace(
+                    content=json.dumps({
+                        "fixed": True,
+                        "restart": False,
+                        "restart_reason": "The fix is localized.",
+                        "needs_approval": None,
+                        "summary": "Applied a bounded fix.",
+                        "report": "Tests pass.",
+                    }),
+                    tool_calls=None,
+                )
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=None)
+
+        def close_session(self):
+            self.closed += 1
+
+        def usage_summary(self):
+            return {
+                "api_calls": self.api_calls,
+                "credits": None,
+                "models": {},
+                "requested_model": "mai-code-2-flash",
+                "prompt_tokens": self.prompt_tokens,
+                "completion_tokens": self.completion_tokens,
+            }
+
+        def close(self):
+            pass
+
+    client = Client()
+    monkeypatch.setattr(openai_bot, "make_client", lambda *_args: client)
+    state = {"originals": {}, "changed": set(), "tests_run": False, "tests_passed": False}
+
+    out = w.run_copilot(
+        "Fix", "mai-code-2-flash", True, root=tmp_path, state=state,
+        max_turns=w.COPILOT_FIX_TURNS,
+    )
+
+    assert out["fixed"] is True
+    assert len(client.opened) == 1
+    assert len(client.sent) == 2
+    assert client.closed == 1
+    assert state["usage"]["api_calls"] == 2
+    assert len(state["usage_turns"]) == 2
+
+
 def test_fix_sessions_stop_after_the_tool_budget(tmp_path, monkeypatch):
     import watchdog as w
     from bots import openai_bot

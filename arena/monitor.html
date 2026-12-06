@@ -416,6 +416,20 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const fmtMin = m => m == null ? "–" : (m >= 600 ? `${(m / 60).toFixed(1)} h` : `${Math.floor(m)}:${String(Math.round((m % 1) * 60)).padStart(2, "0")}`);
 const ago = t => { if (!t) return "–"; const s = Math.max(0, Date.now() / 1000 - t); return s < 60 ? `${s.toFixed(0)} s ago` : `${(s / 60).toFixed(1)} min ago`; };
+const fmtWatchdogUsage = u => {
+  if (!u || typeof u !== "object") return "";
+  const parts = [];
+  if (Number.isFinite(Number(u.api_calls))) parts.push(`${Number(u.api_calls)} SDK call${Number(u.api_calls) === 1 ? "" : "s"}`);
+  if (u.prompt_tokens != null) parts.push(`${Number(u.prompt_tokens).toLocaleString()} input tokens`);
+  if (u.cached_input_tokens != null) parts.push(`${Number(u.cached_input_tokens).toLocaleString()} cached input`);
+  if (u.cache_write_tokens != null) parts.push(`${Number(u.cache_write_tokens).toLocaleString()} cache-write tokens`);
+  if (u.completion_tokens != null) parts.push(`${Number(u.completion_tokens).toLocaleString()} output tokens`);
+  if (u.reasoning_tokens != null) parts.push(`${Number(u.reasoning_tokens).toLocaleString()} reasoning tokens`);
+  if (u.credits != null) parts.push(`${Number(u.credits).toFixed(6)} AI credits`);
+  if (u.cost != null) parts.push(`SDK cost ${Number(u.cost).toPrecision(6)}`);
+  if (u.duration_ms != null) parts.push(`${(Number(u.duration_ms) / 1000).toFixed(1)} s model time`);
+  return parts.join(" · ");
+};
 const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
 const PACK = { "automation-science-pack": ["red", "#c0392b"], "logistic-science-pack": ["green", "#2f7d32"], "chemical-science-pack": ["blue", "#2d6cdf"],
   "production-science-pack": ["purple", "#8e44ad"], "utility-science-pack": ["yellow", "#c9a400"], "military-science-pack": ["grey", "#7f8c8d"], "space-science-pack": ["white", "#bbb"] };
@@ -469,9 +483,9 @@ function renderWatchdog() {
     : s.reviewing ? "Review in progress" : "Next review: " + countdown;
   $("reviewSchedule").textContent = `${schedule} · latest run: ${s.run_id || "none"} · model: ${s.model || "not reported"}`;
   const u = s.last_review_usage;
-  const credits = u && u.credits != null ? `${Number(u.credits).toFixed(6)} AI credits` : "not reported";
   const models = u && Object.keys(u.models || {}).join(", ");
-  $("reviewUsage").textContent = `Last review cost: ${credits} · model: ${models || s.last_review_model || "not reported"}. Next review cost varies and is not known in advance.`;
+  const usage = fmtWatchdogUsage(u);
+  $("reviewUsage").textContent = `${usage ? `Last review cost: ${usage}` : "Last review cost: not reported"} · model: ${models || s.last_review_model || "not reported"}. Next review cost varies and is not known in advance.`;
 }
 
 $("reviewNow").addEventListener("click", async () => {
@@ -570,10 +584,12 @@ function renderUpgrades(alerts) {
         <button class="btn primary" data-upgrade="${esc(a.id)}" data-decision="fix">Fix it</button>
         <span class="savemsg" id="upgrade-msg-${esc(a.id)}" role="status"></span>
       </div>`;
+    const usage = fmtWatchdogUsage(a.usage);
     return `<article class="card">
       <div class="h"><span>${esc(a.title || "Watchdog report")} · ${esc(a.kind || "")}</span>
         <span class="upgrade-status">${esc(status)} · ${esc(a.created || "")}</span></div>
       <div>${esc(a.summary || "")}</div>
+      ${usage ? `<div class="muted" style="font-size:12px;margin-top:6px">Copilot cost: ${esc(usage)}${a.usage_model ? ` · model: ${esc(a.usage_model)}` : ""}</div>` : ""}
       ${hasFindings ? findingFields : `<details data-upgrade-detail="${esc(a.id)}" style="margin-top:8px"><summary class="muted" style="cursor:pointer">Analysis and proposed changes</summary>
         <div class="upgrade-analysis" data-upgrade-analysis="${esc(a.id)}">${esc(a.analysis || "No detailed analysis.")}</div>
         ${a.result ? `<div class="upgrade-analysis" data-upgrade-analysis="${esc(a.id)}-result">${esc(a.result)}</div>` : ""}
