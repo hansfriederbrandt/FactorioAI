@@ -761,9 +761,9 @@ class ScriptedStrategist:
             steps.append((self._count(rep, "labs") >= 1,
                           {"do": "build", "module": "labs", "count": 2}))
         steps.extend([
-            (self._standing_mine_drills(rep, "coal") + self._pending_mine_drills(rep, "coal") >= 2,
+            (self._standing_mine_drills(rep, "coal") + self._pending_mine_drills(rep, "coal") >= 4,
              # fuel from chests from the start; standing and in-hand capacity count together
-             {"do": "build", "module": "burner_mine", "resource": "coal", "count": 2}),
+             {"do": "build", "module": "burner_mine", "resource": "coal", "count": 4}),
             (self._count(rep, "burner_mine", resource="iron-ore") >= 2,
              self._opening_plate_goal(rep, "iron-plate", plate_supply_ready)),
             (self._standing_mine_drills(rep, "stone") + self._pending_mine_drills(rep, "stone") >= 1,
@@ -928,7 +928,7 @@ the first research) or what nothing can make yet. A research goal whose packs no
 factory first (red and green with the factory module, the rest with a workshop), then lets the labs run on its
 output: so asking for research is fine, but a science factory you plan anyway is best built before it.
 Automation is the point of the game: prefer building something that makes an item over the crew gathering it
-by hand. A coal mine comes first (2 burner drills into chests): every drill, furnace and boiler is then fuelled
+by hand. A coal mine comes first (4 burner drills into chests): every drill, furnace and boiler is then fuelled
 from its chests instead of from trees (which run out near the base and cost a long walk) or hand-mining. The crew
 builds one on its own before anything that burns fuel, and waits for its own drills before mining by hand.
 Burner mines are a bootstrap. About 8 to 12 burner drills give enough plates to build power, labs and the first

@@ -201,7 +201,7 @@ def test_steel_is_smelted_not_blocked():
 def test_opening_book_goes_on_to_oil_after_steel():
     from brain.brain import ScriptedStrategist
     rep = {"base": [{"kind": "burner_mine", "resource": r, "count": n} for r, n in
-                    (("iron-ore", 9), ("coal", 2), ("stone", 1), ("copper-ore", 4))]
+                    (("iron-ore", 9), ("coal", 4), ("stone", 1), ("copper-ore", 4))]
            + [{"kind": "steam_power"}, {"kind": "steam_power"}, {"kind": "labs", "count": 2},
               {"kind": "factory", "item": "automation-science-pack", "per_minute": 6.0},
               {"kind": "factory", "item": "logistic-science-pack", "per_minute": 12.0}],

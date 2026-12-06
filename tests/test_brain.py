@@ -45,11 +45,11 @@ def test_opening_book_order():
     rep = {"base": [], "researched": [], "recent_results": [], "research": {}}
     s = ScriptedStrategist()
     first = s.plan(rep)["goals"][0]
-    assert first == {"do": "build", "module": "burner_mine", "resource": "coal", "count": 2}   # fuel first
+    assert first == {"do": "build", "module": "burner_mine", "resource": "coal", "count": 4}   # fuel first
     rep["recent_results"] = [{"goal": first, "ok": False}]          # a failed step is skipped, not looped
     assert s.plan(rep)["goals"][0]["resource"] == "iron-ore"
     rep = {"base": [{"kind": "burner_mine", "resource": r, "count": n} for r, n in
-                    (("iron-ore", 9), ("coal", 2), ("stone", 1), ("copper-ore", 4))]
+                    (("iron-ore", 9), ("coal", 4), ("stone", 1), ("copper-ore", 4))]
            + [{"kind": "steam_power"}, {"kind": "labs", "count": 2}],
            "researched": ["automation", "electric-mining-drill", "logistics"], "recent_results": [], "research": {}}
     assert s.plan(rep)["goals"][0] == {"do": "build", "module": "factory", "item": "automation-science-pack",
@@ -77,7 +77,7 @@ def test_opening_book_measures_iron_and_caps_failed_burner_mines():
     rep["base"].extend([
         {"kind": "steam_power", "count": 1},
         {"kind": "labs", "count": 2},
-        {"kind": "burner_mine", "resource": "coal", "count": 2},
+        {"kind": "burner_mine", "resource": "coal", "count": 4},
         {"kind": "burner_mine", "resource": "stone", "count": 1},
     ])
     rep["researched"] = ["steam-power", "automation-science-pack", "automation"]
@@ -93,7 +93,7 @@ def test_opening_book_sizes_iron_and_copper_plate_mines_from_the_live_gap():
     s = ScriptedStrategist()
     rep = {
         "base": [
-            {"kind": "burner_mine", "resource": "coal", "count": 2},
+            {"kind": "burner_mine", "resource": "coal", "count": 4},
             {"kind": "burner_mine", "resource": "stone", "count": 1},
             {"kind": "steam_power", "count": 1},
             {"kind": "labs", "count": 2},
@@ -360,7 +360,7 @@ def test_roadmap_prerequisites_wait_for_bootstrap_resources():
 
     s = ScriptedStrategist()
     rep = {
-        "base": [{"kind": "burner_mine", "resource": "coal", "count": 2}],
+        "base": [{"kind": "burner_mine", "resource": "coal", "count": 4}],
         "bootstrap_resources_done": False,
         "researched": ["steam-power"],
         "recent_results": [],
@@ -543,7 +543,7 @@ def test_llm_strategist_does_not_plan_past_a_resource_blocker():
 
     client = Fake()
     rep = {
-        "base": [{"kind": "burner_mine", "resource": "coal", "count": 2}],
+        "base": [{"kind": "burner_mine", "resource": "coal", "count": 4}],
         "researched": [],
         "recent_results": [],
         "research": {},

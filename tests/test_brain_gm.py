@@ -120,10 +120,11 @@ def _crew():
     return Crew(StubWorld(StubKn()), log=lambda *a: None)
 
 
-def _mine(crew, resource, plate=None, depleted=False):
-    s = Site("burner_mine", {"resource": resource, "count": 2}, (0, 0),
-             entities=[("burner-mining-drill", 1, 1, "north"), ("burner-mining-drill", 3, 1, "north"),
-                       ("stone-furnace", 1, -1, "north"), ("small-electric-pole", 5, 5, "north")])
+def _mine(crew, resource, plate=None, depleted=False, count=None):
+    count = 2 if count is None else count
+    drills = [("burner-mining-drill", 1 + 2 * i, 1, "north") for i in range(count)]
+    s = Site("burner_mine", {"resource": resource, "count": count}, (0, 0),
+             entities=drills + [("stone-furnace", 1, -1, "north"), ("small-electric-pole", 5, 5, "north")])
     if plate:
         s.plate_furnaces = [(1, -1, plate)]
     if depleted:
@@ -215,7 +216,7 @@ def test_book_tries_smaller_then_drops_a_failing_step():
     import json as _j
     from brain.brain import ScriptedStrategist
     base = [{"kind": "burner_mine", "resource": r, "count": n} for r, n in
-            (("iron-ore", 5), ("coal", 2), ("stone", 1), ("copper-ore", 2))]
+            (("iron-ore", 5), ("coal", 4), ("stone", 1), ("copper-ore", 2))]
     rep = {"base": base, "researched": [], "recent_results": [], "research": {}}
     big = {"do": "build", "module": "steam_power", "engines": 2}
     assert ScriptedStrategist().plan(rep)["goals"][0] == big
@@ -251,7 +252,7 @@ def test_blocker_points_past_burner_mines():
         _mine(crew, "iron-ore", "iron-plate")                   # 10 burner drills, no coal mine, no power
     assert crew.blocker()["resource"] == "coal"                 # fuel from a chest before anything else
     assert "no coal mine yet" in crew.hints()[0]
-    _mine(crew, "coal")
+    _mine(crew, "coal", count=4)
     assert crew.blocker()["resource"] == "stone"
     _mine(crew, "stone")
     assert crew.blocker()["resource"] == "copper-ore"
@@ -267,7 +268,7 @@ def test_blocker_points_past_burner_mines():
 
 def test_blocker_does_not_return_stone_mine_when_one_is_pending():
     crew = _crew()
-    _mine(crew, "coal")
+    _mine(crew, "coal", count=4)
     _mine(crew, "iron-ore", "iron-plate")
     crew.plan_queue = [
         {"do": "build", "module": "burner_mine", "resource": "stone", "count": 1},

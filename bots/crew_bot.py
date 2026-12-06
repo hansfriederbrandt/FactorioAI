@@ -54,8 +54,8 @@ SKILLS = {
     "power": "Build the steam power station at the nearest water (pump, boiler, steam engine, coal chest) and "
              "a pole line to block N. Needed once. args: {\"block\": N}",
     "connect_power": "Run a pole line from an already powered block to block N. args: {\"block\": N}",
-    "coal_mine": "Put 2 burner drills on the nearest coal, each into a chest. The foreman then restocks your coal "
-                 "from them (~25 coal/min). The kit's 1,000 coal runs one block and the power station; a second "
+    "coal_mine": "Put 4 burner drills on the nearest coal, each into a chest. The foreman then restocks your coal "
+                 "from them (~50 coal/min). The kit's 1,000 coal runs one block and the power station; a second "
                  "block needs about 400 more. args: {}",
     "factory": "Design and build a whole factory for an item at a rate with the layout engine: electric drills "
                "and furnaces on iron and copper, an assembler for every intermediate, belts, undergrounds, poles. "

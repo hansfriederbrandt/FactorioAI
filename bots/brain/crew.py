@@ -3488,7 +3488,7 @@ class Crew:
         self._in_coal_first = True
         try:
             self.log("[crew] no coal mine yet: building one first, so fuel comes from a chest")
-            done = self.build({"do": "build", "module": "burner_mine", "resource": "coal", "count": 2})
+            done = self.build({"do": "build", "module": "burner_mine", "resource": "coal", "count": 4})
             return f"first {done}; then "
         except BuildError as exc:         # no coal near, no room: the build goes on with what fuel we can get
             self.foreman.note(f"coal mine first failed: {str(exc)[:100]}")
@@ -4028,7 +4028,7 @@ class Crew:
             goals.append({"do": "build", "module": "burner_mine", "resource": ore, "count": 3})
         if self.w.fuel_units() < 50 and not [s for s in self.base.of("burner_mine")
                                               if s.params.get("resource") == "coal" and not _depleted(s)]:
-            goals.insert(0, {"do": "build", "module": "burner_mine", "resource": "coal", "count": 2})
+            goals.insert(0, {"do": "build", "module": "burner_mine", "resource": "coal", "count": 4})
         blk = self.blocker()
         if blk and self.burner_drills() >= 6:
             goals.insert(0, blk)
@@ -4210,8 +4210,8 @@ class Crew:
         capacity = lambda resource: (
             _standing_mine_drills(self, resource) + _pending_mine_drills(self, resource)
         )
-        if capacity("coal") < 2:                   # fuel from a chest, not from trees or hands
-            return {"do": "build", "module": "burner_mine", "resource": "coal", "count": 2}
+        if capacity("coal") < 4:                   # fuel from a chest, not from trees or hands
+            return {"do": "build", "module": "burner_mine", "resource": "coal", "count": 4}
         if not b.of("steam_power"):
             if capacity("iron-ore") < 2:
                 return {"do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 2,
