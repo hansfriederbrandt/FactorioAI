@@ -579,7 +579,10 @@ AGENT_READ_ROOTS = {"bots", "tests", "docs"}
 AGENT_WRITE_ROOTS = {"bots", "tests", "docs"}
 COPILOT_REVIEW_TURNS = 24
 COPILOT_REVIEW_TOOL_CALLS = 12
-COPILOT_FIX_TURNS = 128
+COPILOT_FIX_TURNS = 64
+COPILOT_FIX_TOOL_CALLS = 32
+COPILOT_TOOL_RESULT_MAX_CHARS = 20000
+COPILOT_HISTORY_KEEP_TOOL_RESULTS = 4
 COPILOT_REQUEST_TIMEOUT_SECONDS = 600
 COPILOT_REQUEST_RETRIES = 1
 COPILOT_WATCHDOG_MODEL = "mai-code-2-flash"
@@ -807,6 +810,25 @@ def _create_copilot_response(client, model: str, messages: list[dict], tools: li
     raise AssertionError("unreachable")
 
 
+def _clip_copilot_tool_result(result: object) -> str:
+    text = json.dumps(result, default=str)
+    if len(text) <= COPILOT_TOOL_RESULT_MAX_CHARS:
+        return text
+    return json.dumps({
+        "truncated": True,
+        "preview": text[:COPILOT_TOOL_RESULT_MAX_CHARS],
+    })
+
+
+def _compact_copilot_history(messages: list[dict]) -> None:
+    tool_indexes = [index for index, message in enumerate(messages) if message.get("role") == "tool"]
+    keep = COPILOT_HISTORY_KEEP_TOOL_RESULTS
+    for index in tool_indexes[:-keep] if keep else tool_indexes:
+        messages[index]["content"] = json.dumps({
+            "omitted": "Earlier tool result omitted to reduce watchdog context size.",
+        })
+
+
 def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
                 state: dict | None = None, max_turns: int = COPILOT_REVIEW_TURNS,
                 timeout_seconds: float = COPILOT_REQUEST_TIMEOUT_SECONDS,
@@ -831,9 +853,10 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
             {"role": "user", "content": prompt},
         ]
         tool_call_count = 0
-        forced_review_finish = False
+        tool_budget = COPILOT_FIX_TOOL_CALLS if edits else COPILOT_REVIEW_TOOL_CALLS
+        forced_finish = False
         for turn in range(max_turns):
-            request_tools = [] if forced_review_finish else tools
+            request_tools = [] if forced_finish else tools
             response = _create_copilot_response(client, model, messages, request_tools, timeout_seconds)
             message = response.choices[0].message
             calls = list(message.tool_calls or [])
@@ -935,13 +958,19 @@ def run_copilot(prompt: str, model: str | None, edits: bool, root: Path = ROOT,
                     result = handlers[name](args) if name in handlers else {"error": f"unknown tool {name!r}"}
                 except (ValueError, TypeError) as exc:
                     result = {"error": str(exc)[:300]}
-                messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(result, default=str)})
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": _clip_copilot_tool_result(result),
+                })
+                _compact_copilot_history(messages)
                 tool_call_count += 1
-                if not edits and tool_call_count >= COPILOT_REVIEW_TOOL_CALLS:
-                    forced_review_finish = True
+                if tool_call_count >= tool_budget:
+                    forced_finish = True
+                    finish_label = "fix" if edits else "review"
                     messages.append({"role": "user", "content":
-                        "Tool budget reached. Stop inspecting and return ONLY the required JSON review verdict now. "
-                        "Do not call any tools."})
+                        f"Tool budget reached. Stop inspecting and return ONLY the required JSON {finish_label} "
+                        "result now. Do not call any tools."})
                     break
         return {"error": f"Copilot exceeded the {max_turns}-turn tool limit"}
     except Exception as exc:
@@ -1174,6 +1203,7 @@ Use read_file/search_code to confirm root cause; use read_file's start_line and 
 long files. Use replace_text/create_test to make the approved changes, and run_tests \
 for relevant tests. These tools enforce that edits are limited to bots/, tests/ and docs/, and tests are restricted \
 to tests/test_*.py. You have no shell, git, stream, arena, lua or secrets access. Never start a real Factorio game.
+After at most 32 tool calls, stop inspecting and return ONLY the required JSON fix result.
 Only make changes covered by the approved plan and organizer's instructions. If the real fix needs another subsystem, \
 a larger redesign, a deletion or anything not approved, stop with "needs_approval" set and describe exactly what you \
 need and why. The changes will be discarded until that scope is approved.

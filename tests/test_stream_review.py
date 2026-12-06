@@ -18,6 +18,87 @@ def test_watchdog_copilot_default_is_mai_code_2_flash():
     assert w.COPILOT_WATCHDOG_MODEL == "mai-code-2-flash"
 
 
+def test_fix_sessions_have_a_bounded_tool_budget():
+    import watchdog as w
+
+    assert hasattr(w, "COPILOT_FIX_TOOL_CALLS")
+    assert w.COPILOT_FIX_TOOL_CALLS <= 32
+    assert w.COPILOT_FIX_TURNS <= 64
+
+
+def test_fix_sessions_stop_after_the_tool_budget(tmp_path, monkeypatch):
+    import watchdog as w
+    from bots import openai_bot
+    from types import SimpleNamespace
+
+    (tmp_path / "bots").mkdir()
+
+    class Completions:
+        calls = 0
+
+        def create(self, **kwargs):
+            self.calls += 1
+            if kwargs["tools"]:
+                call = SimpleNamespace(
+                    id=f"call-{self.calls}",
+                    function=SimpleNamespace(
+                        name="search_code",
+                        arguments='{"query":"needle","path":"bots"}',
+                    ),
+                )
+                message = SimpleNamespace(content="", tool_calls=[call])
+            else:
+                message = SimpleNamespace(
+                    content=json.dumps({
+                        "fixed": True,
+                        "restart": False,
+                        "restart_reason": "The fix is localized.",
+                        "needs_approval": None,
+                        "summary": "Applied a bounded fix.",
+                        "report": "Tests pass.",
+                    }),
+                    tool_calls=None,
+                )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=message)],
+                usage=None,
+            )
+
+    completions = Completions()
+
+    class Client:
+        chat = SimpleNamespace(completions=completions)
+
+        def usage_summary(self):
+            return {"api_calls": completions.calls, "credits": None, "models": {}}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(openai_bot, "make_client", lambda *_args: Client())
+    state = {"originals": {}, "changed": set(), "tests_run": False, "tests_passed": False}
+    out = w.run_copilot(
+        "Fix", "fusion", True, root=tmp_path, state=state, max_turns=w.COPILOT_FIX_TURNS
+    )
+
+    assert out["fixed"] is True
+    assert completions.calls == w.COPILOT_FIX_TOOL_CALLS + 1
+
+
+def test_copilot_history_keeps_only_recent_tool_results():
+    import watchdog as w
+
+    messages = [{"role": "system", "content": "system"}]
+    messages += [{"role": "tool", "tool_call_id": f"call-{number}", "content": "x" * 1000}
+                 for number in range(6)]
+
+    w._compact_copilot_history(messages)
+
+    tool_messages = [message for message in messages if message["role"] == "tool"]
+    assert all("omitted" in tool_messages[number]["content"] for number in range(2))
+    assert all(tool_messages[number]["content"] == "x" * 1000 for number in range(2, 6))
+
+
 def test_copilot_request_retries_one_idle_timeout():
     import watchdog as w
 
