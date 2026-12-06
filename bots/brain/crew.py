@@ -3818,8 +3818,17 @@ class Crew:
         tech = goal["tech"]
         if tech not in self.kn.techs:
             raise BuildError(f"unknown technology {tech}")
+        reflex = str(goal.get("reflex", ""))
+        gate = getattr(self, "_science_chain_health_gate", None)
+        if callable(gate) and not reflex.startswith("overseer"):
+            blocked, stage = gate()
+            if blocked:
+                raise BuildError(
+                    f"science chain health gate holds research: {stage} is persistently blocked; "
+                    "repair sustained production and feeding before retrying"
+                )
         from .era_research import drop_off_era
-        dropped = None if str(goal.get("reflex", "")).startswith("overseer") else drop_off_era(self, tech)
+        dropped = None if reflex.startswith("overseer") else drop_off_era(self, tech)
         if dropped:
             return dropped
         # research() decides: automate the packs it lacks, or (only when that is cheap or impossible) hand-feed
@@ -8681,6 +8690,42 @@ class Crew:
         if red_made > 0:
             return True, "sustained"
         return None, "unmeasured"
+
+    SCIENCE_CHAIN_HEALTH_SAMPLES = 2
+
+    def _science_chain_health_gate(self) -> tuple[bool, str]:
+        """Persist a two-sample verdict before local reflexes restart dependent research.
+
+        A single bad reading is not enough to stop the run; two consecutive bad readings persist a block.
+        Sustained output also needs two consecutive healthy readings before the block clears.
+        """
+        ok, stage = self._red_science_chain_status()
+        state = self.__dict__.setdefault("_science_chain_health", {
+            "blocked": False,
+            "bad": 0,
+            "good": 0,
+            "stage": "unmeasured",
+        })
+        if ok is False:
+            state["bad"] = int(state.get("bad") or 0) + 1
+            state["good"] = 0
+            state["stage"] = stage
+            if state["bad"] >= self.SCIENCE_CHAIN_HEALTH_SAMPLES:
+                state["blocked"] = True
+        elif ok is True:
+            state["good"] = int(state.get("good") or 0) + 1
+            state["bad"] = 0
+            if state["blocked"]:
+                if state["good"] >= self.SCIENCE_CHAIN_HEALTH_SAMPLES:
+                    state["blocked"] = False
+                    state["stage"] = "sustained"
+            else:
+                state["stage"] = "sustained"
+                state["good"] = 0
+        else:
+            state["bad"] = 0
+            state["good"] = 0
+        return bool(state["blocked"]), str(state["stage"] if state["blocked"] else "sustained")
 
     def _science_chain_build_eta(self) -> float:
         chain_ok, _ = self._red_science_chain_status()

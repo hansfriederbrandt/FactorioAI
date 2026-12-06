@@ -10,6 +10,7 @@ from brain.crew import Crew
 from brain.era_research import drop_off_era, hold
 from brain.knowledge import Knowledge
 from brain.modules import Base, Site
+from brain.world import BuildError
 
 RED, GREEN, BLUE = "automation-science-pack", "logistic-science-pack", "chemical-science-pack"
 # tech: (prerequisites, recipes it unlocks, packs it costs)
@@ -91,6 +92,26 @@ def test_labs_never_idle_for_the_rule_when_the_eras_road_has_nothing_the_packs_c
     assert hold(crew)("battery")                                       # off the road: held by the rule
     pick = crew.auto_research()
     assert pick == "battery" and asked[-1]["technologies"] == ["battery"]
+
+
+def test_research_execution_holds_local_goals_but_not_overseer_goals(monkeypatch):
+    import brain.era_research as er
+    monkeypatch.setattr(er, "furnaces_short", lambda crew: False)
+    crew, asked, logged = _crew(made=(RED, GREEN))
+    crew.w.stats = {"items": {
+        "copper-plate": {"made_per_min": 2.0, "used_per_min": 1.0},
+        "iron-gear-wheel": {"made_per_min": 1.0, "used_per_min": 1.0},
+        "automation-science-pack": {"made_per_min": 0.0, "used_per_min": 0.5},
+    }}
+    crew.research = lambda tech, wait=False: f"researching {tech}"
+
+    assert crew._science_chain_health_gate()[0] is False
+    assert crew._science_chain_health_gate()[0] is True
+    with pytest.raises(BuildError, match="science chain health gate"):
+        crew.research_goal({"do": "research", "tech": "battery", "reflex": "assessor: x"})
+    assert crew.research_goal({
+        "do": "research", "tech": "battery", "reflex": "overseer: repair chain first",
+    }) == "researching battery"
 
 
 def test_research_the_overseer_orders_is_not_dropped_by_the_era_rule(monkeypatch):

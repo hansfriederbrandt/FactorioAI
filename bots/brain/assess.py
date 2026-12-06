@@ -239,6 +239,11 @@ def labs_idle_fix(crew) -> dict | None:
         return {"do": "build", "module": "labs", "count": 2, "reflex": "rules:labs-missing"}
     if (w.research or {}).get("current"):
         return None
+    gate = getattr(crew, "_science_chain_health_gate", None)
+    if callable(gate):
+        blocked, _ = gate()
+        if blocked:
+            return None
     tech = crew.next_research()
     if tech:
         return {"do": "research", "tech": tech, "reflex": "rules:labs-idle"}
@@ -1559,6 +1564,13 @@ class Supervisor:
             if f is not None:                            # refused when it ran anyway: not queued at all
                 refuse(g, f"vetoed by the overseer: {str(f.get('why') or '')[:100]}")
                 continue
+            if who != "overseer" and g.get("do") == "research":
+                gate = getattr(crew, "_science_chain_health_gate", None)
+                if callable(gate):
+                    blocked, stage = gate()
+                    if blocked:
+                        refuse(g, f"science chain blocked at {stage}; repair sustained output before research")
+                        continue
             if (who == "assessor" and g.get("do") == "build" and g.get("module") == "labs"
                     and not crew.base.of("labs") and opening_without_power(crew)):
                 refuse(g, "labs left to the opening plan until power is established")

@@ -551,6 +551,43 @@ def test_pole_groups_split_a_site_into_wired_parts():
     assert sorted(len(g) for g in groups) == [1, 2, 2]
 
 
+def test_science_chain_gate_requires_two_blocked_samples_and_two_healthy_samples():
+    crew = _crew()
+    crew.w.stats = {"items": {
+        "copper-plate": {"made_per_min": 2.0, "used_per_min": 1.0},
+        "iron-gear-wheel": {"made_per_min": 1.0, "used_per_min": 1.0},
+        "automation-science-pack": {"made_per_min": 0.0, "used_per_min": 0.5},
+    }}
+
+    assert crew._science_chain_health_gate()[0] is False
+    blocked, stage = crew._science_chain_health_gate()
+    assert blocked is True and stage == "red-science factory"
+
+    crew.w.stats["items"]["automation-science-pack"] = {
+        "made_per_min": 1.0,
+        "used_per_min": 0.5,
+    }
+    assert crew._science_chain_health_gate()[0] is True
+    assert crew._science_chain_health_gate()[0] is False
+
+
+def test_idle_lab_reflex_stops_after_the_science_chain_is_blocked():
+    from brain.assess import labs_idle_fix
+
+    crew = _crew()
+    crew.w.research = {}
+    crew.w.stats = {"items": {
+        "copper-plate": {"made_per_min": 2.0, "used_per_min": 1.0},
+        "iron-gear-wheel": {"made_per_min": 1.0, "used_per_min": 1.0},
+        "automation-science-pack": {"made_per_min": 0.0, "used_per_min": 0.5},
+    }}
+    crew.base.add(Site("labs", {"count": 2}, (0, 0)))
+
+    assert crew._science_chain_health_gate()[0] is False
+    assert crew._science_chain_health_gate()[0] is True
+    assert labs_idle_fix(crew) is None
+
+
 def test_idle_labs_get_research_even_while_a_build_runs():
     """run 20261119-202811: builds ran back to back for 35 game minutes and the labs stood empty, because only
     the full patrol queued research; a research goal for a finished tech did nothing either."""

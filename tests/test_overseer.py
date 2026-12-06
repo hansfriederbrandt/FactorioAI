@@ -385,6 +385,32 @@ def test_its_drop_of_someone_elses_fix_is_a_drop_even_with_work_in_it():
     assert crew.drop_current
 
 
+def test_the_assessor_cannot_start_research_while_the_science_chain_is_blocked():
+    crew = _crew()
+    crew.w.stats = {"items": {
+        "copper-plate": {"made_per_min": 2.0, "used_per_min": 1.0},
+        "iron-gear-wheel": {"made_per_min": 1.0, "used_per_min": 1.0},
+        "automation-science-pack": {"made_per_min": 0.0, "used_per_min": 0.5},
+    }}
+    sup = Supervisor(None, log=lambda *a: None)
+
+    sup.apply(crew, {"note": "first look", "urgent_goals": [
+        {"do": "research", "tech": "electric-mining-drill"},
+    ]}, who="assessor")
+    assert crew.urgent[0]["do"] == "research"
+
+    crew.urgent = []
+    sup.apply(crew, {"note": "second look", "urgent_goals": [
+        {"do": "research", "tech": "electric-mining-drill"},
+    ]}, who="assessor")
+    assert crew.urgent == []
+
+    sup.apply(crew, {"note": "overseer repair", "urgent_goals": [
+        {"do": "research", "tech": "electric-mining-drill", "override": True},
+    ]}, who="overseer")
+    assert crew.urgent[0]["do"] == "research"
+
+
 def test_the_assessor_moves_a_queued_job_up_instead_of_queueing_it_twice():
     crew = _crew()
     crew.w.research = {"current": None}
