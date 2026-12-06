@@ -81,7 +81,7 @@ RESEARCH_BUDGET_MIN = 25.0
 ELECTRIC_SWAP_EXTRA_MIN = 15.0   # an electric furnace swap's budget on top: crafting its furnaces (advanced circuits)
 # (scout: 20 minutes, so one oil search ring ~700 tiles out is walked whole; a ring cut short is walked again)
 MODULE_BUDGET_MIN = {"outpost": 45.0, "workshop": 40.0, "silo": 60.0, "factory": 30.0, "steam_power": 15.0,
-                     "research_station": 15.0, "electric_mine": 12.0, "burner_mine": 8.0, "pumpjack": 15.0,
+                     "research_station": 15.0, "electric_mine": 12.0, "burner_mine": 10.0, "pumpjack": 15.0,
                      "smelter_column": 15.0, "labs": 8.0, "oil_zone": 90.0}   # oil_zone: ~1000-2400 pieces
 COURIER_GAP_S = 45         # game seconds between the courier's rounds of the workshop
 COURIER_BUFFER_MIN = 8.0   # each cell's input chest holds this many minutes of its inputs
