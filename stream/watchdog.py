@@ -33,6 +33,7 @@ import os
 import random
 import re
 import secrets as pysecrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -583,6 +584,46 @@ COPILOT_READ_MAX_CHARS = 50000
 COPILOT_READ_MAX_LINES = 500
 
 
+def _python_command_for_module(module: str) -> list[str] | None:
+    candidates: list[list[str]] = []
+    if sys.executable:
+        candidates.append([str(Path(sys.executable).resolve())])
+
+    for name in ("python", "python3", "python.exe", "python3.exe"):
+        found = shutil.which(name)
+        if found:
+            candidates.append([str(Path(found).resolve())])
+
+    if sys.platform == "win32":
+        py_launcher = shutil.which("py")
+        if py_launcher:
+            candidates.append([str(Path(py_launcher).resolve()), "-3"])
+
+    unique: list[list[str]] = []
+    seen: set[tuple[str, ...]] = set()
+    for candidate in candidates:
+        key = tuple(candidate)
+        if key not in seen:
+            seen.add(key)
+            unique.append(candidate)
+
+    for candidate in unique:
+        try:
+            result = subprocess.run(
+                [*candidate, "-c", f"import {module}"],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            return candidate
+    return None
+
+
 def _agent_path(root: Path, raw: str, write: bool = False) -> Path:
     root = root.resolve()
     rel = Path(str(raw))
@@ -751,7 +792,10 @@ def _copilot_tool_handlers(root: Path, edits: bool, state: dict) -> dict:
                 if not path.is_file():
                     raise ValueError(f"test file does not exist: {relative}")
                 checked.append(str(relative))
-            result = subprocess.run(["uv", "run", "--no-sync", "python", "-m", "pytest", "-q", "-x", *checked],
+            python = _python_command_for_module("pytest")
+            if python is None:
+                raise RuntimeError("pytest is unavailable in the current or system Python interpreter")
+            result = subprocess.run([*python, "-m", "pytest", "-q", "-x", *checked],
                                     cwd=str(root), capture_output=True, text=True, encoding="utf-8", timeout=300)
         except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
             state["tests_run"], state["tests_passed"] = True, False

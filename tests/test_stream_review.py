@@ -740,6 +740,43 @@ def test_watchdog_does_not_skip_new_run_for_alert_from_an_old_run(tmp_path, monk
     assert dog.review() == "ok"
 
 
+def test_watchdog_test_runner_falls_back_to_system_python(tmp_path, monkeypatch):
+    import subprocess
+    import watchdog as w
+
+    test_file = tmp_path / "tests" / "test_upgrade.py"
+    test_file.parent.mkdir()
+    test_file.write_text("def test_upgrade(): pass\n", encoding="utf-8")
+    state = {"originals": {}, "changed": set(), "tests_run": False, "tests_passed": False}
+    handlers = w._copilot_tool_handlers(tmp_path, True, state)
+
+    venv_python = str(tmp_path / ".venv" / "Scripts" / "python.exe")
+    system_python = r"C:\Python311\python.exe"
+    monkeypatch.setattr(w.sys, "executable", venv_python)
+    monkeypatch.setattr(
+        w.shutil,
+        "which",
+        lambda name: system_python if name in ("python", "python.exe") else None,
+    )
+
+    calls = []
+
+    def fake_run(command, **_kwargs):
+        calls.append(command)
+        if "-c" in command:
+            return subprocess.CompletedProcess(command, 1 if command[0] == venv_python else 0)
+        return subprocess.CompletedProcess(command, 0, stdout="1 passed\n", stderr="")
+
+    monkeypatch.setattr(w.subprocess, "run", fake_run)
+
+    result = handlers["run_tests"]({"paths": ["tests/test_upgrade.py"]})
+
+    assert result["ok"]
+    assert state["tests_run"] and state["tests_passed"]
+    assert calls[-1][0] == system_python
+    assert calls[-1][1:5] == ["-m", "pytest", "-q", "-x"]
+
+
 def test_copilot_review_tools_are_read_only_and_fixer_edits_are_scoped(tmp_path):
     import watchdog as w
 
