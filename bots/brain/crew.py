@@ -170,6 +170,7 @@ class Crew:
         self._link_fails: dict[tuple, dict] = {}      # port end / science source -> {n, reason, minute, base}
         self._bad_belt: set[tuple[int, int]] = set()  # tiles the game refused a link's belt on
         self._patch_full: dict[str, tuple] = {}         # resource -> (minute, base) a mine found no room on its patches
+        self._mine_replace_failed: dict[tuple, dict] = {}  # mine replacement -> {minute, patch, base}
         self.sealed: dict[int, float] = {}            # site id -> minute it was sealed (ran on its own; upkeep.py)
         self.healthy_since: dict[int, float] = {}     # site id -> minute since it runs on its own
         self.last_interrupt = -1e9                    # game minute the supervisor last paused a goal
@@ -517,6 +518,9 @@ class Crew:
             old = self.base.get(goal.get("site"))
             if old is None:
                 raise BuildError(f"there is no site {goal.get('site')}")
+            guarded = self.mine_replacement_guard(goal)
+            if guarded is not None:
+                raise BuildError(guarded)
             producing = None if goal.get("override") else self.producing_blocker(old)
             if producing:                                 # health by output: only an overseer override replaces it
                 raise BuildError(f"not replacing site {old.id} ({old.kind}): {producing}")
@@ -1880,6 +1884,9 @@ class Crew:
         burner to electric), forced replaces and rebuilds of depleted mines are never dropped. Run 20261122-133537:
         "relocate red science" was queued at minute 75 while a relink was running; the relink fed both ports, and
         the replace still ran four minutes later and left a duplicate factory."""
+        guarded = self.mine_replacement_guard(goal)
+        if guarded is not None:
+            return guarded
         bus = self.bus_superseded(goal) if hasattr(self, "bus_superseded") else None
         if bus is not None:
             return bus                                # even forced: the bus makes it now, a move only duplicates it
@@ -1917,6 +1924,107 @@ class Crew:
             return None
         return (f"site {site.id} no longer needs moving: all {len(ports)} of its input ports are fed and it has "
                 "power (fixed in place since the replace was queued)")
+
+    MINE_REPLACEMENT_COOLDOWN_MIN = 10.0
+
+    def mine_replacement_guard(self, goal: dict) -> str | None:
+        """Validate live replacement targets and bound repeated mine conversions."""
+        if not isinstance(goal, dict) or goal.get("do") != "replace":
+            return None
+        old = self.base.get(goal.get("site"))
+        new = goal.get("with") or {}
+        new_module = str(new.get("module") or "")
+        old_mine = old is not None and old.kind in ("burner_mine", "electric_mine", "outpost")
+        new_mine = new_module in ("burner_mine", "electric_mine", "outpost")
+        if old_mine or new_mine:
+            if old is None:
+                return f"replacement target site {goal.get('site')} no longer exists"
+            resource = str(new.get("resource") or old.params.get("resource") or "")
+            if resource and new.get("resource") is not None \
+                    and str(new.get("resource")) != str(old.params.get("resource") or ""):
+                return (f"replacement target site {old.id} is {old.params.get('resource') or 'unknown'} ore, "
+                        f"not {resource}")
+
+            patch = self._mine_replacement_patch(resource)
+            base = self._mine_replacement_base()
+            key = (old.id, resource, old.kind, patch)
+            failed = getattr(self, "_mine_replace_failed", {}).get(key)
+            if failed:
+                now = self._mine_replacement_minute()
+                old_patch = failed.get("patch")
+                old_base = failed.get("base")
+                changed = patch != old_patch or base != old_base
+                if not changed and now - float(failed.get("minute", -1e9)) < self.MINE_REPLACEMENT_COOLDOWN_MIN:
+                    return (f"mine replacement for site {old.id} remains unchanged; "
+                            f"cooldown {self.MINE_REPLACEMENT_COOLDOWN_MIN:.0f} game minutes")
+                getattr(self, "_mine_replace_failed", {}).pop(key, None)
+
+            if old_mine and new_mine:
+                try:
+                    age = self._mine_replacement_minute() - float(old.built_minute or 0)
+                except (TypeError, ValueError, AttributeError):
+                    age = 1e9
+                working = bool(old.health and old.health.get("working"))
+                count = int(new.get("count") or 0)
+                try:
+                    old_count = int(old.params.get("count") or 0)
+                except (TypeError, ValueError):
+                    old_count = 0
+                depleted = _depleted(old)
+                patch_full = bool(resource and hasattr(self, "patch_full") and self.patch_full(resource))
+                grows = count > old_count
+                if age < 10.0 and working and not (depleted or patch_full or grows):
+                    return (f"mine site {old.id} was built recently and is still working; "
+                            "wait for a measured capacity or patch need")
+        return None
+
+    def _mine_replacement_patch(self, resource: str) -> tuple:
+        try:
+            return tuple(self._patch_sig(resource))
+        except (AttributeError, TypeError, ValueError):
+            return ()
+
+    def _mine_replacement_base(self) -> tuple:
+        try:
+            return tuple(self._base_sig())
+        except (AttributeError, TypeError, ValueError):
+            return ()
+
+    def _mine_replacement_minute(self) -> float:
+        try:
+            return float(self._minute())
+        except (AttributeError, TypeError, ValueError):
+            try:
+                return float(self.w.now_tick()) / 3600
+            except (AttributeError, TypeError, ValueError):
+                return 0.0
+
+    def mine_replacement_signature(self, goal: dict) -> tuple:
+        old = self.base.get(goal.get("site")) if isinstance(goal, dict) else None
+        new = (goal or {}).get("with") or {}
+        resource = str(new.get("resource") or (old.params.get("resource") if old else "") or "")
+        patch = self._mine_replacement_patch(resource)
+        base = self._mine_replacement_base()
+        return (old.id if old else goal.get("site"), resource, old.kind if old else "", patch, base)
+
+    def note_mine_replacement_failure(self, goal: dict, _msg: str) -> None:
+        """Record a failed mine replacement briefly, but release it on a patch or base change."""
+        if not isinstance(goal, dict) or goal.get("do") != "replace":
+            return
+        old = self.base.get(goal.get("site"))
+        new = goal.get("with") or {}
+        if old is None:
+            return
+        if old.kind not in ("burner_mine", "electric_mine", "outpost") \
+                and new.get("module") not in ("burner_mine", "electric_mine", "outpost"):
+            return
+        resource = str(new.get("resource") or old.params.get("resource") or "")
+        key = (old.id, resource, old.kind, self._mine_replacement_patch(resource))
+        getattr(self, "_mine_replace_failed", {})[key] = {
+            "minute": self._mine_replacement_minute(),
+            "patch": self._mine_replacement_patch(resource),
+            "base": self._mine_replacement_base(),
+        }
 
     SMALL_NEED_MAX = 20            # an item needed fewer times than this is made by the crew, not by a factory
     SMALL_NEED_DEFAULT = {"pump": 2}   # wanted in handfuls whatever asks: one per 200 tiles of a fluid line

@@ -239,6 +239,10 @@ def test_patrol_heals_the_powered_flag_once_the_game_shows_power():
 class ReplaceCrew:
     stale_replace = Crew.stale_replace
     _undo_replacement = Crew._undo_replacement
+    mine_replacement_guard = Crew.mine_replacement_guard
+    _mine_replacement_patch = Crew._mine_replacement_patch
+    _mine_replacement_base = Crew._mine_replacement_base
+    _mine_replacement_minute = Crew._mine_replacement_minute
 
     def __init__(self):
         self.base = Base()
@@ -289,6 +293,65 @@ def test_a_move_whose_cause_is_gone_is_dropped_but_upgrades_never():
     swap = {"do": "replace", "site": burner.id, "with": {"do": "build", "module": "electric_mine",
                                                          "resource": "iron-ore", "count": 4}}
     assert crew.stale_replace(swap) is None and crew.stale_replace({**move, "force": True}) is None
+
+
+class MineReplaceCrew:
+    MINE_REPLACEMENT_COOLDOWN_MIN = Crew.MINE_REPLACEMENT_COOLDOWN_MIN
+    stale_replace = Crew.stale_replace
+    mine_replacement_guard = Crew.mine_replacement_guard
+    _mine_replacement_patch = Crew._mine_replacement_patch
+    _mine_replacement_base = Crew._mine_replacement_base
+    _mine_replacement_minute = Crew._mine_replacement_minute
+    mine_replacement_signature = Crew.mine_replacement_signature
+    note_mine_replacement_failure = Crew.note_mine_replacement_failure
+    bus_superseded = Crew.bus_superseded
+
+    def __init__(self, now=100.0):
+        self.base = Base()
+        self.removals = 0
+        self._now = now
+        self._mine_replace_failed = {}
+        self.w = SimpleNamespace(now_tick=lambda: self._now * 3600)
+
+    def _minute(self):
+        return self._now
+
+    def _patch_sig(self, resource):
+        return tuple(sorted(s.id for s in self.base.sites
+                            if s.params.get("resource") == resource
+                            and s.kind in ("electric_mine", "burner_mine", "outpost")))
+
+    def _base_sig(self):
+        return len(self.base.sites), self.removals
+
+    def inputs_stuck(self, site_id):
+        return False
+
+
+def test_mine_replacements_validate_targets_and_cool_down_unchanged_failures():
+    crew = MineReplaceCrew()
+    missing = {"do": "replace", "site": 404,
+               "with": {"do": "build", "module": "electric_mine", "resource": "coal", "count": 2}}
+    assert "no longer exists" in crew.stale_replace(missing)
+
+    mine = crew.base.add(Site("burner_mine", {"resource": "coal", "count": 2}, (3, 3),
+                              built_minute=95.0))
+    mine.health = {"working": 2}
+    wrong = {"do": "replace", "site": mine.id,
+             "with": {"do": "build", "module": "electric_mine", "resource": "iron-ore", "count": 2}}
+    assert "not iron-ore" in crew.stale_replace(wrong)
+
+    goal = {"do": "replace", "site": mine.id,
+            "with": {"do": "build", "module": "electric_mine", "resource": "coal", "count": 2}}
+    assert "built recently" in crew.stale_replace(goal)
+
+    mine.built_minute = 10.0
+    crew.note_mine_replacement_failure(goal, "miner was still working")
+    assert "cooldown" in crew.stale_replace(goal)
+
+    crew.base.add(Site("electric_mine", {"resource": "coal", "count": 2}, (12, 12),
+                       built_minute=100.0))
+    assert crew.stale_replace(goal) is None
 
 
 # ------------------------------------------------------------------ 5. measured science

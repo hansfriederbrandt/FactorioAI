@@ -563,6 +563,10 @@ def play(run: Run, client: ArenaClient, task: dict, strategist=None, log=print, 
                             + [(repr(same_target(goal)), round(world.now_tick() / 3600, 1), bool(ok and not paused))])[-80:]
             if not ok:                                  # structural failures are held whoever asks (futile_block)
                 note_failure(crew, goal, msg)
+                try:
+                    crew.note_mine_replacement_failure(goal, msg)
+                except Exception as exc:  # noqa: BLE001 - bookkeeping never stops the run
+                    log(f"[bot] mine-replacement failure count failed: {str(exc)[:120]}")
                 try:                                    # the same reason FAIL_HOLD_N times: held until near changes
                     hold = agenda_of(crew).note_failed(crew, goal, msg)
                 except Exception as exc:  # noqa: BLE001 - bookkeeping never stops the run
