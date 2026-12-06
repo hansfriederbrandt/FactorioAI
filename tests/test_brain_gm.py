@@ -781,6 +781,31 @@ def test_the_crews_smelter_stays_small_for_a_small_shortfall_and_hand_mines_last
     assert mined == [("iron-ore", 30)]                                  # by hand, as a small batch
 
 
+def test_copper_shortfall_builds_a_burner_mine_before_temporary_hand_smelting(monkeypatch):
+    crew, line, ore_row, inserted, mined = _smelting_crew(monkeypatch)
+    crew.fuel_item = lambda: "coal"
+    crew.can_obtain = lambda item, count=1: True
+    built = []
+    crew.build = lambda goal: built.append(goal) or "built copper mine"
+
+    assert crew.mine_before_hand_smelt("copper-plate", "copper-ore", 800)
+    assert built and built[0]["module"] == "burner_mine"
+    assert built[0]["resource"] == "copper-ore"
+    assert built[0]["into"] == "furnace"
+    assert 2 <= built[0]["count"] <= 8
+
+
+def test_copper_shortfall_keeps_hand_smelting_when_the_burner_mine_kit_is_not_available(monkeypatch):
+    crew, line, ore_row, inserted, mined = _smelting_crew(monkeypatch)
+    crew.fuel_item = lambda: "coal"
+    crew.can_obtain = lambda item, count=1: item != "burner-mining-drill"
+    built = []
+    crew.build = lambda goal: built.append(goal) or "built copper mine"
+
+    assert not crew.mine_before_hand_smelt("copper-plate", "copper-ore", 800)
+    assert built == []
+
+
 def test_a_wait_that_brings_nothing_turns_to_smelting(monkeypatch):
     # the crew's rate is planned from link budgets; when the belts take it all anyway, waiting is hopeless
     crew, line, ore_row, inserted, mined = _smelting_crew(monkeypatch)

@@ -9404,7 +9404,8 @@ class Crew:
             if self._ensure_depot(plate):
                 dry.clear()
                 continue
-            self.hand_smelt(plate, ore, short)
+            if not self.mine_before_hand_smelt(plate, ore, short):
+                self.hand_smelt(plate, ore, short)
         raise BuildError(f"could not get {total} {plate} in time")
 
     DEPOT_RETRY_MIN = 30.0
@@ -9579,6 +9580,51 @@ class Crew:
                 raise BuildError(f"no known {item} patch: scout or repair the mine route before gathering by hand")
             self.w.mine(item, min(want, 40) - have)
         return self.w.inventory.get(item, 0)
+
+    def mine_before_hand_smelt(self, plate: str, ore: str, n: int) -> bool:
+        """Prefer a real copper burner mine over growing the crew's temporary smelter.
+
+        This is deliberately the opening-phase fallback: once electric drills are available, the shared supply
+        planner chooses a dense field or electric mine instead. The mine is attempted only when its complete kit
+        (drills, furnaces and fuel) can be obtained, and supply_goal prevents duplicate standing/pending capacity.
+        """
+        if plate != "copper-plate" or ore != "copper-ore":
+            return False
+        if getattr(self, "_in_burner_mine_first", False):
+            return False
+        from .modules import MODULES
+        from .supply import supply_goal
+
+        try:
+            goal = supply_goal(self, plate, max(1.0, n / MINE_WAIT_MIN), headroom=1.3)
+        except Exception:  # noqa: BLE001 - a stub or a supply preflight can lack planner state
+            return False
+        if not isinstance(goal, dict) or goal.get("module") != "burner_mine" \
+                or goal.get("resource") != ore:
+            return False
+
+        params = {k: v for k, v in goal.items() if k not in ("do", "module", "reflex")}
+        try:
+            kit = MODULES["burner_mine"].kit(self.w, self.base, params)
+        except Exception:  # noqa: BLE001 - a missing patch or build design means hand smelting remains the fallback
+            return False
+        fuel = self.fuel_item()
+        drills = int(kit.get("burner-mining-drill", 0))
+        furnaces = int(kit.get("stone-furnace", 0))
+        kit = {**kit, fuel: kit.get(fuel, 0) + 8 * drills + 5 * furnaces}
+        if not all(self.can_obtain(item, count) for item, count in kit.items() if count > 0):
+            return False
+
+        self._in_burner_mine_first = True
+        try:
+            note = self.build(goal)
+            self.log(f"[crew] copper burner mine built before temporary hand smelting: {str(note)[:160]}")
+            return True
+        except BuildError as exc:
+            self.foreman.note(f"could not build copper burner mine before hand smelting: {str(exc)[:160]}")
+            return False
+        finally:
+            self._in_burner_mine_first = False
 
     def hand_smelt(self, plate: str, ore: str, n: int) -> None:
         """Smelt up to `n` plates for the crew, in the crew's own furnaces only: never a mine's, line's or
