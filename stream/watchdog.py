@@ -33,7 +33,6 @@ import os
 import random
 import re
 import secrets as pysecrets
-import shutil
 import subprocess
 import sys
 import threading
@@ -47,6 +46,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "stream"))
 from arena.monitor import Runs, _json, _running, _tail_lines, request_control, request_resume, saves  # noqa: E402
+from launcher_common import find_system_python  # noqa: E402
 
 RUNS = ROOT / "runs"
 WATCH = RUNS / "watch"                      # runs/ is git-ignored
@@ -158,7 +158,10 @@ def vet_seed(seed: int, task: str = "freeplay-open") -> tuple[bool, str]:
     """Boot the map once (about a minute) and keep it only if iron, copper, coal and stone are near spawn
     (within 64 tiles), water within VET_MAX_WATER, and the map is not too hard (_hard_map: near coal patch big
     enough, crude oil within VET_MAX_CRUDE, enough iron within 150 tiles; the report's "survey" block)."""
-    out = _run([sys.executable, "-c", "import sys; from arena.cli import main; main(sys.argv[1:])",
+    python = _system_python_command("fastapi", "yaml", "httpx", "copilot")
+    if python is None:
+        return False, "system Python with watchdog dependencies is unavailable"
+    out = _run([*python, "-c", "import sys; from arena.cli import main; main(sys.argv[1:])",
                 "vet-seed", "--task", task, "--seed", str(seed)], timeout=300)
     try:
         rep = json.loads(out[out.index("{"): out.rindex("}") + 1])
@@ -584,44 +587,11 @@ COPILOT_READ_MAX_CHARS = 50000
 COPILOT_READ_MAX_LINES = 500
 
 
-def _python_command_for_module(module: str) -> list[str] | None:
-    candidates: list[list[str]] = []
-    if sys.executable:
-        candidates.append([str(Path(sys.executable).resolve())])
-
-    for name in ("python", "python3", "python.exe", "python3.exe"):
-        found = shutil.which(name)
-        if found:
-            candidates.append([str(Path(found).resolve())])
-
-    if sys.platform == "win32":
-        py_launcher = shutil.which("py")
-        if py_launcher:
-            candidates.append([str(Path(py_launcher).resolve()), "-3"])
-
-    unique: list[list[str]] = []
-    seen: set[tuple[str, ...]] = set()
-    for candidate in candidates:
-        key = tuple(candidate)
-        if key not in seen:
-            seen.add(key)
-            unique.append(candidate)
-
-    for candidate in unique:
-        try:
-            result = subprocess.run(
-                [*candidate, "-c", f"import {module}"],
-                cwd=str(ROOT),
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        if result.returncode == 0:
-            return candidate
-    return None
+def _system_python_command(*required_modules: str) -> list[str] | None:
+    try:
+        return [find_system_python(required_modules)]
+    except RuntimeError:
+        return None
 
 
 def _agent_path(root: Path, raw: str, write: bool = False) -> Path:
@@ -792,7 +762,7 @@ def _copilot_tool_handlers(root: Path, edits: bool, state: dict) -> dict:
                 if not path.is_file():
                     raise ValueError(f"test file does not exist: {relative}")
                 checked.append(str(relative))
-            python = _python_command_for_module("pytest")
+            python = _system_python_command("pytest")
             if python is None:
                 raise RuntimeError("pytest is unavailable in the current or system Python interpreter")
             result = subprocess.run([*python, "-m", "pytest", "-q", "-x", *checked],
@@ -1635,7 +1605,11 @@ class Watchdog:
         log_path = WATCH / f"fresh-{time.strftime('%Y%m%d-%H%M%S')}.log"
         flags = HIDDEN
         with open(log_path, "ab") as fh:
-            subprocess.Popen([sys.executable, "-c", "import sys; from arena.cli import main; main(sys.argv[1:])",
+            python = _system_python_command("fastapi", "yaml", "httpx", "copilot")
+            if python is None:
+                log("could not start fresh run: system Python with watchdog dependencies is unavailable")
+                return "Could not start a fresh run: system Python is unavailable."
+            subprocess.Popen([*python, "-c", "import sys; from arena.cli import main; main(sys.argv[1:])",
                               *argv, "--monitor", "0"], cwd=str(ROOT), stdout=fh, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, **flags)
         self.check_comeback("starting a fresh run", d.name, fresh=True, alert_id=self._answering)

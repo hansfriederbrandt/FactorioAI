@@ -149,6 +149,8 @@ def test_the_page_asks_a_playing_bot_to_save_and_resumes_a_stopped_run(tmp_path,
     (d / "bot_live.json").write_text(json.dumps({"status": "finished", "updated": time.time()}))
     assert not monitor.request_control(d, "save")["ok"]               # nothing to ask
     started = []
+    monkeypatch.setattr(monitor, "find_system_python",
+                        lambda _required_modules=(): r"C:\Python311\python.exe")
     monkeypatch.setattr(monitor.subprocess, "Popen", lambda cmd, **kw: started.append(cmd))
     assert not monitor.request_resume(d, "../../etc")["ok"]
     r = monitor.request_resume(d, "m00100-auto-1")

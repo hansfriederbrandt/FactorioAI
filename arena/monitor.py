@@ -39,6 +39,8 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from launcher_common import find_system_python
+
 PAGE = Path(__file__).with_name("monitor.html")
 OVERLAY = Path(__file__).with_name("overlay.html")      # the stream overlay (an OBS browser source)
 SCREENS = Path(__file__).with_name("screens.html")      # full-screen stream cards: /screen?mode=upgrading|bugs|...
@@ -343,8 +345,12 @@ def request_resume(d: Path, save: str) -> dict:
     argv = [a for a in launch.get("argv") or [] if isinstance(a, str)]
     if "local-run" not in argv:
         return {"ok": False, "error": "this run has no launch.json (start it with arena local-run)"}
+    try:
+        python = find_system_python(("fastapi", "yaml", "httpx", "copilot"))
+    except (ImportError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
     log_path = d / f"resume-{time.strftime('%Y%m%d-%H%M%S')}.log"
-    cmd = [sys.executable, "-c", "import sys; from arena.cli import main; main(sys.argv[1:])",
+    cmd = [python, "-c", "import sys; from arena.cli import main; main(sys.argv[1:])",
            *argv, "--resume", f"{d.name}:{save}", "--monitor", "0"]
     # no console window (DETACHED_PROCESS made every console child, like docker, open its own window)
     flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000} \

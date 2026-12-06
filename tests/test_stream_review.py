@@ -741,7 +741,6 @@ def test_watchdog_does_not_skip_new_run_for_alert_from_an_old_run(tmp_path, monk
 
 
 def test_watchdog_test_runner_falls_back_to_system_python(tmp_path, monkeypatch):
-    import subprocess
     import watchdog as w
 
     test_file = tmp_path / "tests" / "test_upgrade.py"
@@ -750,22 +749,18 @@ def test_watchdog_test_runner_falls_back_to_system_python(tmp_path, monkeypatch)
     state = {"originals": {}, "changed": set(), "tests_run": False, "tests_passed": False}
     handlers = w._copilot_tool_handlers(tmp_path, True, state)
 
-    venv_python = str(tmp_path / ".venv" / "Scripts" / "python.exe")
     system_python = r"C:\Python311\python.exe"
-    monkeypatch.setattr(w.sys, "executable", venv_python)
-    monkeypatch.setattr(
-        w.shutil,
-        "which",
-        lambda name: system_python if name in ("python", "python.exe") else None,
-    )
+    monkeypatch.setattr(w, "find_system_python", lambda required_modules: system_python)
 
     calls = []
 
     def fake_run(command, **_kwargs):
         calls.append(command)
-        if "-c" in command:
-            return subprocess.CompletedProcess(command, 1 if command[0] == venv_python else 0)
-        return subprocess.CompletedProcess(command, 0, stdout="1 passed\n", stderr="")
+        class Result:
+            returncode = 0
+            stdout = "1 passed\n"
+            stderr = ""
+        return Result()
 
     monkeypatch.setattr(w.subprocess, "run", fake_run)
 

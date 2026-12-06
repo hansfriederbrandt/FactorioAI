@@ -27,6 +27,50 @@ def fail(message: str) -> None:
     raise SystemExit(1)
 
 
+def find_system_python(required_modules: tuple[str, ...] = ()) -> str:
+    candidates: list[list[str]] = []
+
+    for name in ("python", "python3", "python.exe", "python3.exe"):
+        found = shutil.which(name)
+        if found:
+            candidates.append([str(Path(found).resolve())])
+
+    if sys.platform == "win32":
+        py_launcher = shutil.which("py")
+        if py_launcher:
+            candidates.append([str(Path(py_launcher).resolve()), "-3"])
+
+    unique: list[list[str]] = []
+    seen: set[tuple[str, ...]] = set()
+    for candidate in candidates:
+        key = tuple(candidate)
+        if key not in seen:
+            seen.add(key)
+            unique.append(candidate)
+
+    probe = "; ".join(f"import {module}" for module in required_modules)
+    for candidate in unique:
+        executable = candidate[0]
+        if ".venv" in Path(executable).parts or "venv" in Path(executable).parts:
+            continue
+        try:
+            result = subprocess.run(
+                [*candidate, "-c", probe] if probe else [*candidate, "-c", "import sys"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            return str(Path(executable).resolve())
+
+    requirements = f" ({', '.join(required_modules)})" if required_modules else ""
+    raise RuntimeError(f"Could not find a usable system Python{requirements}.")
+
+
 def require_python_dependencies(executable: str, require_copilot: bool = True, require_openai: bool = False) -> None:
     imports = "import fastapi, yaml, httpx" \
         + (", copilot" if require_copilot else "") \
@@ -197,6 +241,10 @@ def ensure_monitor(executable: str) -> None:
         except (URLError, TimeoutError, json.JSONDecodeError) as exc:
             raise RuntimeError(f"Port {MONITOR_PORT} is occupied but the monitor API did not respond.") from exc
 
+    try:
+        executable = find_system_python(("fastapi", "yaml", "httpx"))
+    except RuntimeError as exc:
+        raise RuntimeError(str(exc)) from exc
     WATCH_DIR.mkdir(parents=True, exist_ok=True)
     args = [executable, "-c", "import sys; from arena.cli import main; main(['monitor'])"]
     creationflags = getattr(subprocess, "DETACHED_PROCESS", 0)
@@ -304,6 +352,10 @@ def start_watchdog(executable: str, interval_minutes: float) -> None:
             _reuse_watchdog(interval_minutes)
             return
 
+        try:
+            executable = find_system_python(("fastapi", "yaml", "httpx", "copilot", "pytest"))
+        except RuntimeError as exc:
+            fail(str(exc))
         args = [executable, str(ROOT / "stream" / "watchdog.py"), "--interval", str(interval_minutes)]
         creationflags = getattr(subprocess, "DETACHED_PROCESS", 0)
         with (WATCH_DIR / "watchdog.out").open("a", encoding="utf-8") as stdout, \

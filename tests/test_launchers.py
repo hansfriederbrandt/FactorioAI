@@ -415,6 +415,8 @@ def test_starting_bot_starts_a_missing_watchdog(monkeypatch):
     launched = []
 
     monkeypatch.setattr(launcher_common, "watchdog_status", lambda **_kwargs: next(statuses))
+    monkeypatch.setattr(launcher_common, "find_system_python",
+                        lambda _required_modules=(): "python.exe")
     monkeypatch.setattr(
         launcher_common.subprocess,
         "Popen",
