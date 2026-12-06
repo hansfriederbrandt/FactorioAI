@@ -25,7 +25,7 @@ import time
 from typing import Any
 
 from .crew import Crew
-from .modules import MODULES
+from .modules import MODULES, opening_lab_count, pending_lab_count
 
 PLAN_DROP_MAX = 8              # entries of a plan's "drop" list read at most
 
@@ -394,6 +394,44 @@ class ScriptedStrategist:
         return n
 
     @staticmethod
+    def _pending_lab_count(rep: dict) -> int:
+        goals = []
+        if isinstance(rep.get("pending_goals"), list):
+            goals.extend(rep["pending_goals"])
+        current = rep.get("current_goal")
+        if isinstance(current, dict):
+            nested = current.get("goal")
+            goals.append(nested if isinstance(nested, dict) else current)
+        for key in ("urgent_goals", "plan_goals", "closeout_goals", "plan_queue", "urgent_queue"):
+            value = rep.get(key)
+            if isinstance(value, list):
+                goals.extend(g for g in value if isinstance(g, dict))
+        return pending_lab_count(goals)
+
+    @staticmethod
+    def _lab_capacity(rep: dict) -> int:
+        return ScriptedStrategist._count(rep, "labs") + ScriptedStrategist._pending_lab_count(rep)
+
+    @staticmethod
+    def _opening_lab_goal(rep: dict) -> dict | None:
+        goals = []
+        if isinstance(rep.get("pending_goals"), list):
+            goals.extend(rep["pending_goals"])
+        current = rep.get("current_goal")
+        if isinstance(current, dict):
+            nested = current.get("goal")
+            goals.append(nested if isinstance(nested, dict) else current)
+        for key in ("urgent_goals", "plan_goals", "closeout_goals", "plan_queue", "urgent_queue"):
+            value = rep.get(key)
+            if isinstance(value, list):
+                goals.extend(g for g in value if isinstance(g, dict))
+        count = opening_lab_count(ScriptedStrategist._count(rep, "labs"), goals)
+        if count <= 0:
+            return None
+        return {"do": "build", "module": "labs", "count": count,
+                "reflex": "roadmap-prerequisite:labs"}
+
+    @staticmethod
     def _engines(rep: dict) -> int:
         """Steam engines in the base: the book asks for power by engines, since a station grows in place."""
         return sum(int(s.get("engines", 1)) for s in rep["base"] if s["kind"] == "steam_power")
@@ -606,15 +644,14 @@ class ScriptedStrategist:
             return None
         base = rep.get("base") or []
         steam = any(s.get("kind") == "steam_power" for s in base)
-        labs = any(s.get("kind") == "labs" for s in base)
         if "steam-power" not in done:
             return None
         if not steam:
             return {"do": "build", "module": "steam_power", "engines": 1,
                     "reflex": "roadmap-prerequisite:steam-power"}
-        if not labs:
-            return {"do": "build", "module": "labs", "count": 2,
-                    "reflex": "roadmap-prerequisite:labs"}
+        lab_goal = ScriptedStrategist._opening_lab_goal(rep)
+        if lab_goal is not None:
+            return lab_goal
 
         research = rep.get("research") or {}
         queue = set(research.get("queue") or [])
@@ -657,6 +694,8 @@ class ScriptedStrategist:
                     bootstrap = self._bootstrap_resource_goal(rep)
                     if bootstrap is not None and json.dumps(bootstrap, sort_keys=True) not in failed:
                         g = bootstrap
+                if g and g.get("module") == "labs":
+                    g = self._opening_lab_goal(rep)
             if g and str(g.get("reflex") or "").startswith("plate-supply:"):
                 base = rep.get("base") or []
                 power_ready = any(s.get("kind") == "steam_power" for s in base)
@@ -758,8 +797,8 @@ class ScriptedStrategist:
         if steam_reached:
             steps.append((self._count(rep, "steam_power") >= 1,
                           {"do": "build", "module": "steam_power", "engines": 2}))
-            steps.append((self._count(rep, "labs") >= 1,
-                          {"do": "build", "module": "labs", "count": 2}))
+            steps.append((self._lab_capacity(rep) >= 2,
+                          self._opening_lab_goal(rep) or {"do": "build", "module": "labs", "count": 2}))
         steps.extend([
             (self._standing_mine_drills(rep, "coal") + self._pending_mine_drills(rep, "coal") >= 4,
              # fuel from chests from the start; standing and in-hand capacity count together
@@ -771,7 +810,8 @@ class ScriptedStrategist:
             (coal_constrained or self._count(rep, "burner_mine", resource="copper-ore") >= 2,
              self._opening_plate_goal(rep, "copper-plate", plate_supply_ready)),
             (self._count(rep, "steam_power") >= 1, {"do": "build", "module": "steam_power", "engines": 2}),
-            (self._count(rep, "labs") >= 1, {"do": "build", "module": "labs", "count": 2}),
+            (self._lab_capacity(rep) >= 2,
+             self._opening_lab_goal(rep) or {"do": "build", "module": "labs", "count": 2}),
             ("automation" in done, {"do": "research", "tech": "automation"}),
             ("electric-mining-drill" in done, {"do": "research", "tech": "electric-mining-drill"}),
             (self._count(rep, "burner_mine", resource="copper-ore") >= 4,

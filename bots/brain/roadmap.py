@@ -443,8 +443,16 @@ def next_step(crew, science: dict, power: dict, path: list[str]) -> dict | None:
             if goal is not None:
                 goal["reflex"] = f"plate-supply:{item}"
                 return goal
-    if not base.of("labs"):
-        return {"do": "build", "module": "labs", "count": 2}
+    from .modules import opening_lab_count
+    goals = list(getattr(crew, "urgent", []) or []) + list(getattr(crew, "plan_queue", []) or []) \
+        + list(getattr(crew, "closeout_queue", []) or [])
+    if isinstance(getattr(crew, "current", None), dict):
+        goal = crew.current.get("goal")
+        if isinstance(goal, dict):
+            goals.append(goal)
+    lab_count = opening_lab_count(base.count("labs"), goals)
+    if lab_count > 0:
+        return {"do": "build", "module": "labs", "count": lab_count}
     # Once power and labs exist, seed the opening red-science prerequisite before expanding
     # resource and science factories.  Later technologies stay in the existing roadmap order.
     rs = getattr(crew.w, "research", None) or {}

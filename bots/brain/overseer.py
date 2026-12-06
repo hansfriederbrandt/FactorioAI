@@ -1027,8 +1027,16 @@ def roadmap_resume_goals(crew) -> list[dict]:
     if not base.of("steam_power"):
         return [{"do": "build", "module": "steam_power", "engines": 1,
                  "reflex": "overseer-roadmap:steam-power"}]
-    if not base.of("labs"):
-        return [{"do": "build", "module": "labs", "count": 2,
+    from .modules import opening_lab_count
+    goals = list(getattr(crew, "urgent", []) or []) + list(getattr(crew, "plan_queue", []) or []) \
+        + list(getattr(crew, "closeout_queue", []) or [])
+    if isinstance(getattr(crew, "current", None), dict):
+        goal = crew.current.get("goal")
+        if isinstance(goal, dict):
+            goals.append(goal)
+    lab_count = opening_lab_count(base.count("labs"), goals)
+    if lab_count > 0:
+        return [{"do": "build", "module": "labs", "count": lab_count,
                  "reflex": "overseer-roadmap:labs"}]
     research = getattr(crew.w, "research", None) or {}
     if research.get("current"):

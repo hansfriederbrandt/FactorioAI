@@ -4153,8 +4153,16 @@ class Crew:
         """The alternate next goal after an identical target has started repeatedly without progress."""
         if not isinstance(goal, dict):
             return {"do": "wait", "seconds": 60, "reflex": "agenda: repeated target"}
-        if not self.base.of("labs"):
-            return {"do": "build", "module": "labs", "count": 2,
+        from .modules import opening_lab_count
+        goals = list(getattr(self, "urgent", []) or []) + list(getattr(self, "plan_queue", []) or []) \
+            + list(getattr(self, "closeout_queue", []) or [])
+        if isinstance(getattr(self, "current", None), dict):
+            current_goal = self.current.get("goal")
+            if isinstance(current_goal, dict):
+                goals.append(current_goal)
+        lab_count = opening_lab_count(self.base.count("labs"), goals)
+        if lab_count > 0:
+            return {"do": "build", "module": "labs", "count": lab_count,
                     "reflex": "agenda: repeated target redirected to labs"}
         if not self.base.of("steam_power"):
             return {"do": "build", "module": "steam_power", "engines": 2,
@@ -4205,6 +4213,7 @@ class Crew:
         """The next tier of the base that everything after it waits on (power, labs, the research that
         unlocks automation, the first automated science), as a goal; None once all of it stands."""
         from .supply import _standing_mine_drills, _pending_mine_drills
+        from .modules import opening_lab_count
 
         b, kn = self.base, self.kn
         capacity = lambda resource: (
@@ -4224,8 +4233,15 @@ class Crew:
                         "into": "furnace"}
         if not b.of("steam_power"):
             return {"do": "build", "module": "steam_power", "engines": 1}
-        if not b.of("labs"):
-            return {"do": "build", "module": "labs", "count": 2}
+        goals = list(getattr(self, "urgent", []) or []) + list(getattr(self, "plan_queue", []) or []) \
+            + list(getattr(self, "closeout_queue", []) or [])
+        if isinstance(getattr(self, "current", None), dict):
+            goal = self.current.get("goal")
+            if isinstance(goal, dict):
+                goals.append(goal)
+        lab_count = opening_lab_count(b.count("labs"), goals)
+        if lab_count > 0:
+            return {"do": "build", "module": "labs", "count": lab_count}
         for tech in ("automation", "electric-mining-drill"):
             if tech in kn.techs and tech not in kn.researched:
                 return {"do": "research", "tech": tech}
@@ -5709,7 +5725,15 @@ class Crew:
                 if pick:
                     return f"{tech} already researched; the labs were idle, so queued {pick}"
             return f"{tech} already researched"
-        if not self.base.of("labs"):
+        from .modules import opening_lab_count, pending_lab_count
+        goals = list(getattr(self, "urgent", []) or []) + list(getattr(self, "plan_queue", []) or []) \
+            + list(getattr(self, "closeout_queue", []) or [])
+        if isinstance(getattr(self, "current", None), dict):
+            current_goal = self.current.get("goal")
+            if isinstance(current_goal, dict):
+                goals.append(current_goal)
+        lab_count = opening_lab_count(self.base.count("labs"), goals)
+        if lab_count > 0:
             # labs first, like power, plates and feeders first: run 20261126-test (seed 515151) asked for red
             # science before any labs; the factory goal crafted for 5.4 minutes, then failed on this, and three
             # more goals after it
@@ -5724,12 +5748,14 @@ class Crew:
                 if not self.base.of("steam_power"):    # labs draw power: the first station before them (the
                     self.log("[crew] power first: labs need a steam station")   # zones test, seed 626262)
                     self.build({"do": "build", "module": "steam_power", "engines": 1})
-                self.build({"do": "build", "module": "labs", "count": 2})
+                self.build({"do": "build", "module": "labs", "count": lab_count})
             except BuildError as exc:
                 raise BuildError(f"research {tech} needs labs, and building them first failed: {str(exc)[:160]}")                     from None
             finally:
                 self._in_labs_first = False
             self.safe_point("the labs stand")
+        elif pending_lab_count(goals) > 0 and self.base.count("labs") < 2:
+            raise BuildError(f"research {tech} waits for the opening labs already pending")
         # every pack the path costs: made by a factory already, automated now, or (only if that is cheap or
         # impossible) hand-crafted within a budget; packs by hand mean the labs need the crew, so it waits
         notes = []

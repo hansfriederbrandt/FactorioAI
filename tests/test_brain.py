@@ -149,6 +149,29 @@ def test_plate_supply_subtracts_standing_and_pending_mines():
     }
 
 
+def test_opening_lab_goal_subtracts_standing_and_pending_capacity():
+    from brain.brain import ScriptedStrategist
+
+    s = ScriptedStrategist()
+    rep = {
+        "base": [{"kind": "steam_power", "count": 1}, {"kind": "labs", "count": 1}],
+        "researched": ["steam-power"],
+        "recent_results": [],
+        "research": {},
+        "bootstrap_resources_done": True,
+    }
+    assert s._opening_lab_goal(rep) == {
+        "do": "build",
+        "module": "labs",
+        "count": 1,
+        "reflex": "roadmap-prerequisite:labs",
+    }
+
+    rep["base"] = [{"kind": "steam_power", "count": 1}]
+    rep["pending_goals"] = [{"do": "build", "module": "labs", "count": 2}]
+    assert s._opening_lab_goal(rep) is None
+
+
 def test_bootstrap_stone_does_not_duplicate_pending_mine_goals():
     from brain.brain import ScriptedStrategist
 

@@ -27,6 +27,32 @@ from fab.grid import Grid
 from . import design_memory
 from .world import BuildError, FreeWorld
 
+
+def pending_lab_count(goals: list[dict]) -> int:
+    """Lab capacity committed by unique queued/running lab goals, excluding replacements and removals."""
+    committed: dict[tuple, int] = {}
+    for goal in goals:
+        if not isinstance(goal, dict) or goal.get("do") in ("replace", "remove"):
+            continue
+        with_goal = goal.get("with") if isinstance(goal.get("with"), dict) else {}
+        module = goal.get("module") or with_goal.get("module")
+        if module not in ("labs", "research_station"):
+            continue
+        count = goal.get("count") or with_goal.get("count") or (2 if module == "labs" else 6)
+        try:
+            count = max(1, int(count))
+        except (TypeError, ValueError):
+            count = 2 if module == "labs" else 6
+        target = (goal.get("do"), goal.get("site"), module)
+        committed[target] = max(committed.get(target, 0), count)
+    return sum(committed.values())
+
+
+def opening_lab_count(standing: int, goals: list[dict], target: int = 2) -> int:
+    """How many opening labs still need to be built, counting standing and pending capacity once."""
+    return max(0, target - max(0, int(standing)) - pending_lab_count(goals))
+
+
 class SlotBlocked(BuildError):
     """A floorplan slot that must hold this build has buildings on its ground. Labs and science never go
     free-form for it: the crew takes up what it safely can there and builds again (Crew._clear_slot), and the

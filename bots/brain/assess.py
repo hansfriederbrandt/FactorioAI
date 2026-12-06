@@ -232,11 +232,20 @@ def labs_idle_fix(crew) -> dict | None:
     a lab exists, or use the opening blocker as the fallback. This closes the impossible research state before
     the assessor has to wait for the foreman's patrol."""
     base, w = crew.base, crew.w
-    if not base.of("labs"):
+    from .modules import opening_lab_count
+    goals = list(getattr(crew, "urgent", []) or []) + list(getattr(crew, "plan_queue", []) or []) \
+        + list(getattr(crew, "closeout_queue", []) or [])
+    if isinstance(getattr(crew, "current", None), dict):
+        goal = crew.current.get("goal")
+        if isinstance(goal, dict):
+            goals.append(goal)
+    standing = base.count("labs")
+    remaining = opening_lab_count(standing, goals)
+    if remaining > 0:
         copper = bootstrap_copper_fix(crew)
         if copper is not None:
             return copper
-        return {"do": "build", "module": "labs", "count": 2, "reflex": "rules:labs-missing"}
+        return {"do": "build", "module": "labs", "count": remaining, "reflex": "rules:labs-missing"}
     if (w.research or {}).get("current"):
         return None
     gate = getattr(crew, "_science_chain_health_gate", None)
@@ -1123,7 +1132,15 @@ def detect(crew) -> list[dict]:
         out.append({"level": "urgent", "key": f"labs-feed-{lab.id if lab else 0}",
                     "what": "labs wait for science packs that are on hand or in chests: taken to them now",
                     "fix": {"do": "feed", "site": lab.id if lab else None, "item": "automation-science-pack"}})
-    if not base.of("labs"):
+    from .modules import opening_lab_count
+    lab_goals = list(getattr(crew, "urgent", []) or []) + list(getattr(crew, "plan_queue", []) or []) \
+        + list(getattr(crew, "closeout_queue", []) or [])
+    if isinstance(getattr(crew, "current", None), dict):
+        lab_goal = crew.current.get("goal")
+        if isinstance(lab_goal, dict):
+            lab_goals.append(lab_goal)
+    lab_remaining = opening_lab_count(base.count("labs"), lab_goals)
+    if lab_remaining > 0:
         if not opening_without_power(crew):
             out.append({"level": "urgent", "key": "labs-missing",
                         "what": "research cannot start because the base has no labs",
