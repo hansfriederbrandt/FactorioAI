@@ -265,6 +265,18 @@ def test_a_finished_job_takes_its_waiting_copies_out_of_the_queues():
     assert len(gone) == 1 and [g.get("per_minute") for g in plan] == [300, None]
 
 
+def test_a_finished_mine_takes_similar_waiting_mine_copies_out_of_the_plan():
+    done = {"do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 2, "reflex": "rules"}
+    plan = [
+        {"do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 2},
+        {"do": "build", "module": "burner_mine", "resource": "copper-ore", "count": 5},
+        {"do": "build", "module": "burner_mine", "resource": "iron-ore", "count": 2},
+    ]
+    gone = nodes.drop_done_copies(done, plan)
+    assert len(gone) == 1
+    assert plan[-1]["resource"] == "iron-ore"
+
+
 def test_a_relink_survives_a_replan_while_its_port_is_unfed():
     from brain.overseer import carry_over
     w = GridWorld()

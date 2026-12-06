@@ -467,16 +467,6 @@ class ScriptedStrategist:
         return sum(committed_by_target.values())
 
     @staticmethod
-    def _normalize_bootstrap_mine_goals(rep: dict, goals: list[dict]) -> list[dict]:
-        """Cap scripted and model-emitted burner bootstrap builds to the opening resource targets."""
-        from .supply import normalize_bootstrap_mine_goals
-        return normalize_bootstrap_mine_goals(
-            goals,
-            lambda resource: ScriptedStrategist._standing_mine_drills(rep, resource),
-            lambda resource: ScriptedStrategist._pending_mine_drills(rep, resource),
-        )
-
-    @staticmethod
     def _plate_supply_goal(rep: dict, plate: str, bootstrap: bool = False) -> dict | None:
         """One plate-mine sizing path for iron and copper, subtracting standing and committed drills."""
         ore = {"iron-plate": "iron-ore", "copper-plate": "copper-ore"}[plate]
@@ -1146,9 +1136,6 @@ class LLMStrategist:
                   "priority", "link", "link_science", "relink", "upgrade", "grow", "scout", "repair", "repipe", "purge",
                   "trunk", "expand_slots",
                   "modules", "act")][:6]
-        goals = ScriptedStrategist._normalize_bootstrap_mine_goals(
-            rep, goals,
-        )
         if out.get("doctrine"):
             self.doctrine = str(out["doctrine"])[:800]
         drop = [d for d in out.get("drop") or [] if isinstance(d, (dict, str))][:PLAN_DROP_MAX] \

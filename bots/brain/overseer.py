@@ -1104,11 +1104,7 @@ def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> l
                 agenda_of(crew).record(now / 3600, "overseer", "roadmap resume", g, note)
     busy = {_bare(g) for g in crew.urgent} | ({_bare(crew.current["goal"])} if crew.current else set())
     orders = []
-    from .supply import normalize_bootstrap_mine_goals_for_crew
-    overseer_orders = normalize_bootstrap_mine_goals_for_crew(
-        crew, [g for g in (d.get("orders") or []) if isinstance(g, dict)]
-    )
-    for g in overseer_orders:
+    for g in (d.get("orders") or []):
         if not (isinstance(g, dict) and g.get("do") in GOAL_DOS) or len(orders) >= ORDER_MAX:
             continue
         ov = _override(g)
@@ -1164,8 +1160,6 @@ def apply_orders(crew, d: dict, log=print, event=lambda kind, **data: None) -> l
                 _refused(crew, now, "overseer", g, plan_why)
                 continue
             goals.append(g)
-        from .supply import normalize_bootstrap_mine_goals_for_crew
-        goals = normalize_bootstrap_mine_goals_for_crew(crew, goals)
         goals = goals[:PLAN_MAX]
         resume_goals = roadmap_resume_goals(crew)
         if resume_goals:
